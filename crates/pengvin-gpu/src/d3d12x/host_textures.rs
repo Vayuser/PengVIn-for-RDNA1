@@ -30,8 +30,9 @@ const AHEAD_PREMADE_CAP: usize = 32;
 const AHEAD_PREMADE_MAX_BYTES: u64 = 256 << 20;
 const AHEAD_DEFAULT_PLACES: usize = 16384;
 
-/// `PENGVIN_TEXTURES_AHEAD` default OFF (die58 bisect: default-ON cost ~−9% route).
-/// Unset/`0`/`off`/`false` → off; any other set value (`1`/`on`/`true`/…) re-enables.
+/// `PENGVIN_TEXTURES_AHEAD` default ON (die58 dedup validated: ON route 16.39 vs OFF 15.67,
+/// snap 20261214165939; prior default-ON -9% was pre-dedup).
+/// Unset -> on; `0`/`off`/`false` kill-switch; `1`/`on`/`true` explicit on (identical).
 fn ahead_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("PENGVIN_TEXTURES_AHEAD") {
@@ -39,7 +40,7 @@ fn ahead_enabled() -> bool {
             let v = v.trim().to_ascii_lowercase();
             !(v == "0" || v == "off" || v == "false")
         }
-        Err(_) => false,
+        Err(_) => true,
     })
 }
 
