@@ -50,7 +50,7 @@ fn ahead_cap() -> usize {
         .map_or(AHEAD_DEFAULT_PLACES, |n| n.clamp(1024, 65536))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct DescKey {
     dxgi_format: u32,
     image_type: u32,
@@ -102,6 +102,9 @@ pub struct HostTextures {
     next_show: AtomicU64,
     ahead_tx: Option<std::sync::mpsc::SyncSender<AheadJob>>,
     premade: Mutex<Vec<(DescKey, Arc<HostTexture>)>>,
+    /// DescKeys with a job already on the ahead channel / Io worker.
+    /// Prevents N worker create_now for N try_sends of the same key.
+    ahead_pending: Mutex<std::collections::HashSet<DescKey>>,
     ahead_enqueued: AtomicU64,
     ahead_dropped: AtomicU64,
     ahead_made: AtomicU64,
@@ -232,6 +235,7 @@ impl HostTextures {
             next_show: AtomicU64::new(0),
             ahead_tx,
             premade: Mutex::new(Vec::new()),
+            ahead_pending: Mutex::new(std::collections::HashSet::new()),
             ahead_enqueued: AtomicU64::new(0),
             ahead_dropped: AtomicU64::new(0),
             ahead_made: AtomicU64::new(0),
@@ -253,6 +257,7 @@ impl HostTextures {
                             let _ = owner.ahead_made.fetch_add(1, Relaxed);
                             owner.push_premade(&desc, first, texture);
                         }
+                        owner.clear_ahead_pending(&desc, first);
                     }
                 },
             ) {
@@ -280,25 +285,58 @@ impl HostTextures {
     // because HostTexture::owner is Weak (see the field), and evict_premade
     // (called from Drop) drops whatever is left. Builds happen ahead on the
     // worker; failures are never stored. Duplicate-desc bursts are the hit case.
+    //
+    // Die58 −9% route (wave2 bisect): unique-texture streaming paid
+    // try_send+worker create_now *and* title create_now per create, and even
+    // premade hits still try_sent another job. Fix: pop first; enqueue only if
+    // that DescKey is not already pending (refill-on-hit still allowed).
     pub fn create_ahead(
         self: &Arc<Self>,
         full: &NativeImageDesc,
         first: u32,
     ) -> Result<Arc<HostTexture>, VkError> {
         if let Some(tx) = &self.ahead_tx {
-            match tx.try_send((Arc::downgrade(self), *full, first)) {
-                Ok(()) => {
-                    let _ = self.ahead_enqueued.fetch_add(1, Relaxed);
-                }
-                Err(_) => {
-                    let _ = self.ahead_dropped.fetch_add(1, Relaxed);
-                }
-            }
             if let Some(texture) = self.pop_premade(full, first) {
+                // Refill a spare for the next burst of this DescKey when idle.
+                self.try_enqueue_ahead(tx, full, first);
                 return Ok(texture);
             }
+            self.try_enqueue_ahead(tx, full, first);
         }
         self.create_now(full, first)
+    }
+
+    /// Enqueue one ahead job for `full`/`first` unless that DescKey is already
+    /// pending. Drop-on-full still increments `ahead_dropped` and clears the
+    /// pending reservation so a later create can retry.
+    fn try_enqueue_ahead(
+        self: &Arc<Self>,
+        tx: &std::sync::mpsc::SyncSender<AheadJob>,
+        full: &NativeImageDesc,
+        first: u32,
+    ) {
+        let key = DescKey::new(full, first);
+        {
+            let mut pending = self.ahead_pending.lock().unwrap_or_else(|e| e.into_inner());
+            if !pending.insert(key) {
+                return;
+            }
+        }
+        match tx.try_send((Arc::downgrade(self), *full, first)) {
+            Ok(()) => {
+                let _ = self.ahead_enqueued.fetch_add(1, Relaxed);
+            }
+            Err(_) => {
+                self.clear_ahead_pending(full, first);
+                let _ = self.ahead_dropped.fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    fn clear_ahead_pending(&self, full: &NativeImageDesc, first: u32) {
+        let key = DescKey::new(full, first);
+        let mut pending = self.ahead_pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.remove(&key);
     }
 
     fn create_now(
