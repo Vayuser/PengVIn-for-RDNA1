@@ -87,6 +87,10 @@ impl Origin {
             base: Some(Arc::clone(base)),
         })
     }
+
+    pub(crate) fn id(&self) -> [u8; 32] {
+        self.id
+    }
 }
 
 fn origin_id(kind: u8, payload: &[u8]) -> [u8; 32] {

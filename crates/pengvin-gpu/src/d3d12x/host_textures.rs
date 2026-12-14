@@ -22,6 +22,66 @@ use crate::vk::image::{NativeImage, NativeImageDesc, dxgi_format_info};
 use crate::vk::retile::{writes_directly, writes_staged};
 use crate::vk::texture_heap::{HeapImage, TextureHeap};
 
+type AheadJob = (std::sync::Weak<HostTextures>, NativeImageDesc, u32);
+
+const AHEAD_PREMADE_CAP: usize = 32;
+const AHEAD_DEFAULT_PLACES: usize = 16384;
+
+fn ahead_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("PENGVIN_TEXTURES_AHEAD") {
+        Ok(v) => {
+            let v = v.trim().to_ascii_lowercase();
+            !(v == "0" || v == "off" || v == "false")
+        }
+        Err(_) => true,
+    })
+}
+
+fn ahead_cap() -> usize {
+    std::env::var("PENGVIN_AHEAD_PLACES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map_or(AHEAD_DEFAULT_PLACES, |n| n.clamp(1024, 65536))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DescKey {
+    dxgi_format: u32,
+    image_type: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    mip_levels: u32,
+    array_layers: u32,
+    samples: u32,
+    usage: VkFlags,
+    flags: VkFlags,
+    is_cube: bool,
+    exclusive: bool,
+    first: u32,
+}
+
+impl DescKey {
+    fn new(full: &NativeImageDesc, first: u32) -> Self {
+        Self {
+            dxgi_format: full.dxgi_format,
+            image_type: full.image_type,
+            width: full.width,
+            height: full.height,
+            depth: full.depth,
+            mip_levels: full.mip_levels,
+            array_layers: full.array_layers,
+            samples: full.samples,
+            usage: full.usage,
+            flags: full.flags,
+            is_cube: full.is_cube,
+            exclusive: full.exclusive,
+            first,
+        }
+    }
+}
+
 pub type Model = Streamed<HostTexture, Staged>;
 pub type HostOp = Op<HostTexture, Staged>;
 
@@ -35,6 +95,11 @@ pub struct HostTextures {
     shows: Mutex<()>,
     show_moved: Condvar,
     next_show: AtomicU64,
+    ahead_tx: Option<std::sync::mpsc::SyncSender<AheadJob>>,
+    premade: Mutex<Vec<(DescKey, Arc<HostTexture>)>>,
+    ahead_enqueued: AtomicU64,
+    ahead_dropped: AtomicU64,
+    ahead_made: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -139,7 +204,13 @@ impl HostTextures {
         retire: Box<dyn Fn(Retiring) + Send + Sync>,
         title_lanes: bool,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        let (ahead_tx, rx) = if ahead_enabled() {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<AheadJob>(ahead_cap());
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let arc = Arc::new(Self {
             ctx,
             heap: TextureHeap::new(ctx),
             staging: staging::Pool::new(staging::VkBacking(ctx)),
@@ -149,7 +220,36 @@ impl HostTextures {
             shows: Mutex::new(()),
             show_moved: Condvar::new(),
             next_show: AtomicU64::new(0),
-        })
+            ahead_tx,
+            premade: Mutex::new(Vec::new()),
+            ahead_enqueued: AtomicU64::new(0),
+            ahead_dropped: AtomicU64::new(0),
+            ahead_made: AtomicU64::new(0),
+        });
+        if let Some(rx) = rx {
+            // The closure holds only the receiver; jobs carry a Weak, so it
+            // never keeps a HostTextures alive. When the owner drops, ahead_tx
+            // drops, the channel closes and this loop ends.
+            if let Err(why) = pengvin_linux::thread::spawn(
+                pengvin_linux::thread::Class::Io,
+                "pengvin-textures-ahead",
+                0,
+                move || {
+                    while let Ok((weak, desc, first)) = rx.recv() {
+                        let Some(owner) = weak.upgrade() else {
+                            continue;
+                        };
+                        if let Ok(texture) = owner.create_now(&desc, first) {
+                            let _ = owner.ahead_made.fetch_add(1, Relaxed);
+                            owner.push_premade(&desc, first, texture);
+                        }
+                    }
+                },
+            ) {
+                tracing::warn!(%why, "host textures: no ahead worker; textures made inline");
+            }
+        }
+        arc
     }
 
     pub fn after_submissions(ctx: &'static VkContext) -> Arc<Self> {
@@ -157,6 +257,39 @@ impl HostTextures {
     }
 
     pub fn create(
+        self: &Arc<Self>,
+        full: &NativeImageDesc,
+        first: u32,
+    ) -> Result<Arc<HostTexture>, VkError> {
+        self.create_ahead(full, first)
+    }
+
+    // The premade cache holds Arc strongly (bounded 32) because a Weak-only
+    // premade would retire immediately; the queue hand-over itself is
+    // Weak+try_send per blueprint. Builds happen ahead on the worker;
+    // failures are never stored. Duplicate-desc bursts are the hit case.
+    pub fn create_ahead(
+        self: &Arc<Self>,
+        full: &NativeImageDesc,
+        first: u32,
+    ) -> Result<Arc<HostTexture>, VkError> {
+        if let Some(tx) = &self.ahead_tx {
+            match tx.try_send((Arc::downgrade(self), *full, first)) {
+                Ok(()) => {
+                    let _ = self.ahead_enqueued.fetch_add(1, Relaxed);
+                }
+                Err(_) => {
+                    let _ = self.ahead_dropped.fetch_add(1, Relaxed);
+                }
+            }
+            if let Some(texture) = self.pop_premade(full, first) {
+                return Ok(texture);
+            }
+        }
+        self.create_now(full, first)
+    }
+
+    fn create_now(
         self: &Arc<Self>,
         full: &NativeImageDesc,
         first: u32,
@@ -201,6 +334,28 @@ impl HostTextures {
             shown: AtomicU8::new(Shown::No as u8),
             unwritten: AtomicU8::new(WRITTEN),
         }))
+    }
+
+    fn push_premade(&self, full: &NativeImageDesc, first: u32, texture: Arc<HostTexture>) {
+        let key = DescKey::new(full, first);
+        let mut premade = self.premade.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = premade.iter_mut().find(|(k, _)| *k == key) {
+            slot.1 = texture;
+            return;
+        }
+        if premade.len() >= AHEAD_PREMADE_CAP {
+            premade.remove(0);
+        }
+        premade.push((key, texture));
+    }
+
+    fn pop_premade(&self, full: &NativeImageDesc, first: u32) -> Option<Arc<HostTexture>> {
+        let key = DescKey::new(full, first);
+        let mut premade = self.premade.lock().unwrap_or_else(|e| e.into_inner());
+        premade
+            .iter()
+            .position(|(k, _)| *k == key)
+            .map(|i| premade.remove(i).1)
     }
 
     pub fn heap(&self) -> &TextureHeap {

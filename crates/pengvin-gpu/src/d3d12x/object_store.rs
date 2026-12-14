@@ -435,6 +435,12 @@ pub(crate) fn resolve_object_store_dir() -> PathBuf {
     crate::settings::settings().cache.join("shader-objects")
 }
 
+/// Warm Manifest v2 lives beside the identity-sharded object store root, never
+/// inside a single identity shard (its own header carries the global identity).
+pub(crate) fn warm_manifest_path() -> PathBuf {
+    resolve_object_store_dir().join(super::pipeline::manifest::FILE_NAME)
+}
+
 pub(crate) fn shaders_dir() -> PathBuf {
     shaders_in(&crate::settings::settings().cache)
 }

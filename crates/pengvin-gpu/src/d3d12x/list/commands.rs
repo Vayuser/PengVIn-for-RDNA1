@@ -819,8 +819,11 @@ impl CommandList {
             return None;
         }
         let args = kernels::RecordArgs { source: to_gpu_va(va), destination: to_gpu_va(out), count: to_gpu_va(count_va), stats: to_gpu_va(stats), stride, max, words: 3, pad: 0 };
-        self.run_records(Kernel::DispatchRecords, bytes_of(&args), max)
-            .then_some(out)
+        if !self.run_records(Kernel::DispatchRecords, bytes_of(&args), max) {
+            return None;
+        }
+        self.clamp_records_in_place(out, 12, max, kernels::CLAMP_MOST_GROUPS);
+        Some(out)
     }
 
     pub(super) fn draw_records(&mut self, va: u64, stride: u32, max: u32, count_va: u64, words: u32) -> Option<u64> {
@@ -830,8 +833,32 @@ impl CommandList {
             return None;
         }
         let args = kernels::RecordArgs { source: to_gpu_va(va), destination: to_gpu_va(out), count: to_gpu_va(count_va), stats: to_gpu_va(stats), stride, max, words, pad: 0 };
-        self.run_records(Kernel::DrawRecords, bytes_of(&args), max)
-            .then_some(out)
+        if !self.run_records(Kernel::DrawRecords, bytes_of(&args), max) {
+            return None;
+        }
+        self.clamp_records_in_place(out, kernels::DRAW_RECORD as u32, max, kernels::CLAMP_MOST_DRAW);
+        Some(out)
+    }
+
+    /// Wave2 lead wiring: clamp garbage per-record counts in the records buffer just
+    /// written, in place, before the indirect issue reads it. The batch/post barrier in
+    /// `run_batch` (or `run_records_here`) orders compute -> draw-indirect; failure is
+    /// ignored (the unclamped records remain valid). Mesh records are never clamped.
+    fn clamp_records_in_place(&mut self, records: u64, stride: u32, max: u32, most: u32) {
+        if max == 0 || !crate::d3d12x::indirect::clamp_enabled() {
+            return;
+        }
+        let args = kernels::ClampArgs {
+            source: to_gpu_va(records),
+            destination: to_gpu_va(records),
+            count: 0,
+            stats: 0,
+            stride,
+            max,
+            most,
+            pad: 0,
+        };
+        let _ = self.run_records(Kernel::ClampRecords, bytes_of(&args), max);
     }
 
     pub(super) fn mesh_records(&mut self, va: u64, stride: u32, max: u32, count_va: u64) -> Option<u64> {
