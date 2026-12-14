@@ -134,17 +134,24 @@ pub(crate) fn execute_indirect(
     };
     // Refuse (rather than issue into RADV) a span overflow: `stride * max_count` wrapping in
     // u32, or the record range running off the address space, means a garbage count/stride.
-    let Some(bytes) = checked_record_bytes(stride, max_count) else {
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        WARNED.call_once(|| tracing::warn!("ExecuteIndirect record span overflows the address space: not run"));
-        return;
-    };
-    if base_va.checked_add(bytes).is_none() {
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        WARNED.call_once(|| {
-            tracing::warn!("ExecuteIndirect record range overflows the address space: not run")
-        });
-        return;
+    // Gated on clamp_enabled so PENGVIN_INDIRECT_CLAMP=0 is the exact legacy passthrough;
+    // the checked base add above stays unconditional (an overflowing offset can never be a
+    // legitimate title VA, and wrapping it was never a behavior worth preserving).
+    if clamp_enabled() {
+        let Some(bytes) = checked_record_bytes(stride, max_count) else {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!("ExecuteIndirect record span overflows the address space: not run")
+            });
+            return;
+        };
+        if base_va.checked_add(bytes).is_none() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!("ExecuteIndirect record range overflows the address space: not run")
+            });
+            return;
+        }
     }
     let count_va = match resource::made(count_buffer) {
         None => 0,

@@ -18,15 +18,17 @@
 //! single VkCommandBuffer to the title list and queue.rs submits only that
 //! list's cmd/gates (recorded_gates), so a worker-owned hidden list's cmd
 //! would never be submitted without queue changes (out of scope). Safety:
-//! while a chunk is in flight the title thread only appends snapshots (reads
-//! API state; it must not mutate list state without draining first, which the
-//! list() choke point enforces for every non-shim extern entry), and all
-//! inline recording paths drain before touching the command buffer. Residual
-//! Phase-1 risk, accepted for an OFF-by-default experiment: a title-thread
-//! snapshot capture can read API-state fields while a worker applies an older
-//! snapshot to the same list; setters cannot advance state in that window
-//! (they drain), so captures see a frozen API state, but recorder caches are
-//! worker-owned (below). A hidden-list or split-state follow-up removes this.
+//! the title thread never touches CommandList fields while a chunk is in
+//! flight. Every record_* shim calls before_capture first, which waits for
+//! any in-flight chunk to ack before capture reads (or mark_used_range in
+//! record_indirect writes) list state; every non-shim extern entry drains
+//! the whole stream at the list() choke point before mutating; and
+//! free_list (from CommandList::drop) tombstones the stream, discards the
+//! queue and waits for the ack before the Box is freed, so list storage is
+//! never touched after free and a reused address gets a fresh stream. The
+//! cost is that a title draw that finds a chunk in flight stalls until it
+//! acks (chunks stay ordered and one-at-a-time per list); a hidden-list or
+//! split-state follow-up removes that stall.
 //!
 //! Omitted from snapshots, deliberately (recorder-owned, coherent because one
 //! thread records at a time): cmd_pushed / cmd_pushed_bytes / applied_dynamic,
@@ -64,7 +66,7 @@ static SNAPSHOTS_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static REPLAYING: Cell<bool> = const { Cell::new(false) };
-    static SUPPRESS_DRAIN: Cell<bool> = const { Cell::new(false) };
+    static SUPPRESS_DRAIN: Cell<u32> = const { Cell::new(0) };
 }
 
 pub(crate) fn enabled() -> bool {
@@ -94,12 +96,26 @@ fn replaying() -> bool {
     REPLAYING.with(|c| c.get())
 }
 
-pub(crate) fn suppress_drain(on: bool) {
-    SUPPRESS_DRAIN.with(|c| c.set(on));
+/// RAII drain suppression for the record_* extern shims: while alive, the
+/// list() choke point skips its full drain (before_capture inside the shim
+/// still waits for any in-flight chunk before touching list state). Drop
+/// restores the previous depth, so nesting or a panic cannot strand the
+/// thread left suppressed (the old set-true/set-false bool could).
+pub(crate) struct DrainSuppressor;
+
+impl Drop for DrainSuppressor {
+    fn drop(&mut self) {
+        SUPPRESS_DRAIN.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
+pub(crate) fn suppress_drain() -> DrainSuppressor {
+    SUPPRESS_DRAIN.with(|c| c.set(c.get() + 1));
+    DrainSuppressor
 }
 
 pub(crate) fn drain_suppressed() -> bool {
-    SUPPRESS_DRAIN.with(|c| c.get())
+    SUPPRESS_DRAIN.with(|c| c.get() > 0)
 }
 
 #[allow(dead_code)]
@@ -315,6 +331,9 @@ struct Inner {
     queue: VecDeque<Snapshot>,
     in_flight_gen: Option<u64>,
     generation: u64,
+    /// Set by free_list: replay drops every remaining snapshot without
+    /// dereferencing the (being-freed) list.
+    dead: bool,
 }
 
 struct Stream {
@@ -356,6 +375,14 @@ fn stream_get(ptr: usize) -> Option<Arc<Stream>> {
     registry().lock().unwrap_or_else(|e| e.into_inner()).get(&ptr).cloned()
 }
 
+fn stream_remove(ptr: usize) -> Option<Arc<Stream>> {
+    registry().lock().unwrap_or_else(|e| e.into_inner()).remove(&ptr)
+}
+
+fn stream_dead(stream: &Stream) -> bool {
+    lock_inner(stream).dead
+}
+
 fn lock_inner(stream: &Stream) -> std::sync::MutexGuard<'_, Inner> {
     stream.inner.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -370,7 +397,9 @@ pub(crate) fn append(list: &CommandList, snap: Snapshot) {
 /// flight, blocks on the drained condvar first: at most one chunk per list is
 /// ever in flight (bounded backpressure; the pool channel send below is the
 /// second backpressure point, taken only at chunk boundaries and never while
-/// holding the stream lock, which the worker needs to ack).
+/// holding the stream lock, which the worker needs to ack). A returned
+/// in-flight chunk may still be running; the title thread next touches list
+/// state only after before_capture or a full drain waits for its ack.
 pub(crate) fn maybe_hand_over(list: &CommandList) {
     if replaying() {
         return;
@@ -419,6 +448,63 @@ pub(crate) fn drain_ptr(ptr: usize) {
     drain_stream(&stream);
 }
 
+/// Waits only for an in-flight chunk to ack (queued snapshots stay queued).
+/// Called by every record_* shim before it reads or writes any list field,
+/// so capture never races a worker apply on the same list.
+pub(crate) fn before_capture(list: &CommandList) {
+    if !enabled() || replaying() {
+        return;
+    }
+    let Some(stream) = stream_get(list_ptr(list)) else {
+        return;
+    };
+    loop {
+        let mut inner = lock_inner(&stream);
+        if inner.in_flight_gen.is_none() {
+            return;
+        }
+        inner = stream.drained.wait(inner).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Free-without-close cleanup, called from CommandList::drop: tombstones the
+/// stream, discards queued snapshots and unregisters it (a later list at the
+/// same address gets a fresh stream), then waits for any in-flight chunk to
+/// ack so no worker touches the list after its Box is freed. Queued snapshots
+/// are discarded rather than replayed: a list freed without close is never
+/// submitted, matching abandon(). When called on a replay worker itself (a
+/// list released from within a replayed draw) it tombstones only and returns
+/// without waiting, which would deadlock on its own ack; that stream's
+/// remaining snapshots then drop via the dead check in replay_one.
+pub(crate) fn free_list(ptr: usize) {
+    if !enabled() {
+        return;
+    }
+    let Some(stream) = stream_remove(ptr) else {
+        return;
+    };
+    {
+        let mut inner = lock_inner(&stream);
+        inner.dead = true;
+        let dropped = inner.queue.len() as u64;
+        inner.queue.clear();
+        if dropped > 0 {
+            SNAPSHOTS_DROPPED.fetch_add(dropped, Ordering::Relaxed);
+        }
+    }
+    stream.drained.notify_all();
+    if replaying() {
+        return;
+    }
+    loop {
+        let mut inner = lock_inner(&stream);
+        if inner.in_flight_gen.is_none() {
+            return;
+        }
+        inner = stream.drained.wait(inner).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 fn drain_stream(stream: &Arc<Stream>) {
     let mut counted = false;
     loop {
@@ -461,13 +547,13 @@ fn send_job(stream: Arc<Stream>, generation: u64, chunk: Vec<Snapshot>) {
             Ok(()) => {}
             Err(err) => {
                 let job = err.0;
-                run_chunk_guarded(job.chunk);
+                run_chunk_guarded(&stream, job.chunk);
                 ack(&stream, job.generation);
             }
         },
         None => {
-            run_chunk_guarded(job.chunk);
-            ack(&stream, generation);
+            run_chunk_guarded(&stream, job.chunk);
+            ack(&stream, job.generation);
         }
     }
 }
@@ -512,15 +598,15 @@ fn worker_loop(rx: Arc<Mutex<mpsc::Receiver<Job>>>) {
         let Ok(job) = job else {
             break;
         };
-        run_chunk_guarded(job.chunk);
+        run_chunk_guarded(&job.stream, job.chunk);
         ack(&job.stream, job.generation);
     }
 }
 
-fn run_chunk_guarded(chunk: Vec<Snapshot>) {
+fn run_chunk_guarded(stream: &Stream, chunk: Vec<Snapshot>) {
     REPLAYING.with(|c| c.set(true));
     for snap in chunk {
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay_one(snap)));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay_one(stream, snap)));
         if r.is_err() {
             SNAPSHOTS_DROPPED.fetch_add(1, Ordering::Relaxed);
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -530,16 +616,25 @@ fn run_chunk_guarded(chunk: Vec<Snapshot>) {
     REPLAYING.with(|c| c.set(false));
 }
 
-fn replay_one(snap: Snapshot) {
+fn replay_one(stream: &Stream, snap: Snapshot) {
+    // Checked before any dereference of the list pointer: free_list
+    // tombstones first and only then waits for this chunk's ack, so a
+    // snapshot that starts after the free drops here instead of touching
+    // freed storage, and one already running finishes before the free
+    // completes.
+    if stream_dead(stream) {
+        SNAPSHOTS_DROPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     let (ptr, cmd) = match &snap {
         Snapshot::Draw { state, .. } | Snapshot::Dispatch { state, .. } | Snapshot::Indirect { state, .. } => {
             (state.list_ptr, state.cmd)
         }
     };
     // SAFETY (original-list fallback): the drain protocol guarantees the title
-    // thread is blocked in drain (or only appending snapshots) while this chunk
-    // replays, and REPLAYING suppresses nested drains on the worker. The list
-    // outlives in-flight chunks because close/reset drain before finalizing.
+    // thread is blocked in drain/before_capture (never touching list fields)
+    // while this chunk replays, REPLAYING suppresses nested drains on the
+    // worker, and free_list waits for the ack before the Box is freed.
     let target = unsafe { &mut *(ptr as *mut CommandList) };
     if target.cmd != cmd || target.closed {
         SNAPSHOTS_DROPPED.fetch_add(1, Ordering::Relaxed);

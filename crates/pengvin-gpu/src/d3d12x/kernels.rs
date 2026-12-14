@@ -618,7 +618,9 @@ fn mesh_records(tabled: bool) -> Vec<u32> {
 /// unchanged. Records at or past the live count (`count` at `ClampArgs.count` when non-zero,
 /// capped at `max`; `max` itself when `count == 0`) are zeroed in the destination, mirroring
 /// the records kernels above. `stride` is the caller's real record stride (a multiple of 4:
-/// 12 for dispatch/mesh, 20 for indexed draws).
+/// 12 for dispatch/mesh, 20 for indexed draws); a zero stride copies nothing (the divisor is
+/// guarded, UDIV by zero being undefined). A dead record's word is loaded from the destination
+/// instead of the source and discarded, so no source word past the live count is ever read.
 fn clamp_records() -> Vec<u32> {
     let mut k = K::new(&RECORD_FIELDS, 64);
     let body = k.id();
@@ -665,7 +667,9 @@ fn clamp_records() -> Vec<u32> {
     let record = k.add64(source, bytes);
     let out = k.add64(destination, bytes);
     let four = k.u32c(4);
-    let words = k.op(OP_UDIV, k.t_u32, &[stride, four]);
+    let stride_zero = k.op(OP_IEQUAL_K, k.t_bool, &[stride, zero]);
+    let safe_stride = k.op(OP_SELECT, k.t_u32, &[stride_zero, four, stride]);
+    let words = k.op(OP_UDIV, k.t_u32, &[safe_stride, four]);
     k.b.inst(OP_STORE, &[j_var, zero]);
     k.branch(header);
     k.label(header);
@@ -679,7 +683,8 @@ fn clamp_records() -> Vec<u32> {
     let wide_j = k.widen(j);
     let four64 = k.u64c(4);
     let delta = k.op(OP_IMUL, k.t_u64, &[wide_j, four64]);
-    let from = k.add64(record, delta);
+    let from_base = k.op(OP_SELECT, k.t_u64, &[live, record, out]);
+    let from = k.add64(from_base, delta);
     let word = k.load32(from);
     let over = k.op(OP_UGREATER_THAN, k.t_bool, &[word, most]);
     let word0_clamped = k.op(OP_SELECT, k.t_u32, &[over, most, word]);

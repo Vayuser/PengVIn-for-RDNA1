@@ -26,7 +26,7 @@ pub(crate) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("PENGVIN_WARM_MANIFEST") {
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "0" | "off" => Mode::Off,
+            "0" | "off" | "false" => Mode::Off,
             "verify" => Mode::Verify,
             _ => Mode::On,
         },
@@ -117,20 +117,31 @@ fn identity_digest(identity: Option<&ObjectStoreIdentity>) -> [u8; 32] {
 }
 
 /// Global identity for callers that hold an ObjectStoreIdentity (driver
-/// cache UUID + version via dir_name, translator and layout hashes).
+/// shader-binary cache UUID + version, translator and layout hashes).
+/// This digest is written only into the file header (bytes 24..56); records
+/// carry key+scope only, and scope_for mixes in neither the UUID nor the
+/// version, so driver-cache identity is strictly a header property: a
+/// different driver invalidates the whole manifest at load, never an entry.
 /// Phase 1 create-time wiring uses default_identity instead; see there.
 #[allow(dead_code)]
 pub(crate) fn global_identity(identity: &ObjectStoreIdentity) -> [u8; 32] {
     identity_digest(Some(identity))
 }
 
-/// Phase 1 default identity: exe fingerprint + sorted non-exempt
-/// PENGVIN_* env + SOURCE_HASH (+ CARGO_ENCODED_RUSTFLAGS), with no
-/// ObjectStoreIdentity mixed in. Mixing that in is one call away once
-/// backend wiring can pass one at create time (out of Phase 1 scope).
+/// Phase 1 default identity: the attached backend's ObjectStoreIdentity
+/// (shader-binary UUID + version + translator + layout hashes, the same
+/// identity that shards the object store) mixed with the exe fingerprint,
+/// sorted non-exempt PENGVIN_* env, SOURCE_HASH and
+/// CARGO_ENCODED_RUSTFLAGS. Falls back to no-ObjectStoreIdentity only when
+/// no backend is attached yet (initialized() peeks; it never forces backend
+/// init from manifest code). Cached once: the backend attaches once per
+/// process before any PSO creation reaches the manifest.
 pub(crate) fn default_identity() -> [u8; 32] {
     static ID: OnceLock<[u8; 32]> = OnceLock::new();
-    *ID.get_or_init(|| identity_digest(None))
+    *ID.get_or_init(|| match crate::d3d12x::backend::initialized() {
+        Some(backend) => identity_digest(Some(&backend.object_store_identity())),
+        None => identity_digest(None),
+    })
 }
 
 pub(crate) fn scope_for(kind: u8, key: &[u8; 32], extra: &[u8]) -> [u8; SCOPE_LEN] {
@@ -157,11 +168,15 @@ static WARM_SAVED: AtomicU64 = AtomicU64::new(0);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn note_hit() {
-    WARM_HITS.fetch_add(1, Ordering::Relaxed);
+    if mode() != Mode::Off {
+        WARM_HITS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 pub(crate) fn note_miss() {
-    WARM_MISSES.fetch_add(1, Ordering::Relaxed);
+    if mode() != Mode::Off {
+        WARM_MISSES.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 pub(crate) fn stats_line() -> String {

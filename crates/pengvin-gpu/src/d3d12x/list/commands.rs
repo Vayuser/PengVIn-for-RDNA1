@@ -738,6 +738,18 @@ impl CommandList {
             backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
         );
         for run in batch.records.chunk_by(|a, b| a.kernel as usize == b.kernel as usize) {
+            // A ClampRecords chunk reads the previous chunk's records buffer in
+            // place: the batch's bracketing barriers do not order producer ->
+            // clamp (chunks were independent until now), so scope one here.
+            if run.first().is_some_and(|r| matches!(r.kernel, Kernel::ClampRecords)) {
+                barriers::emit(
+                    cmd,
+                    backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                    backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                );
+            }
             if !self.run_tabled(cmd, vk, run) {
                 run_each(cmd, vk, run);
             }
@@ -841,9 +853,12 @@ impl CommandList {
     }
 
     /// Wave2 lead wiring: clamp garbage per-record counts in the records buffer just
-    /// written, in place, before the indirect issue reads it. The batch/post barrier in
-    /// `run_batch` (or `run_records_here`) orders compute -> draw-indirect; failure is
-    /// ignored (the unclamped records remain valid). Mesh records are never clamped.
+    /// written, in place, before the indirect issue reads it. `run_batch` scopes a
+    /// compute-write -> compute-read barrier before each ClampRecords chunk (producer
+    /// -> clamp) and its post barrier orders compute -> draw-indirect;
+    /// `run_records_here` brackets inline runs the same way. Failure is ignored (the
+    /// unclamped records remain valid). Mesh records are never clamped, and
+    /// PENGVIN_INDIRECT_CLAMP=0 returns above before the kernel is ever bound.
     fn clamp_records_in_place(&mut self, records: u64, stride: u32, max: u32, most: u32) {
         if max == 0 || !crate::d3d12x::indirect::clamp_enabled() {
             return;

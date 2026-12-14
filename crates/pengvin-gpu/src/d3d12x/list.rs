@@ -1040,6 +1040,11 @@ fn warn_once(what: &'static str) {
 
 impl Drop for CommandList {
     fn drop(&mut self) {
+        // Free-without-close path (list_release to the last ref): tombstone
+        // and unregister the thin stream and wait out any in-flight chunk
+        // before abandon/free, so no worker touches this storage after free.
+        // No-op when thin lists are disabled.
+        thin::free_list(self as *mut CommandList as usize);
         self.abandon();
     }
 }
@@ -1102,6 +1107,9 @@ impl CommandList {
     }
 
     fn reset_state(&mut self, alloc: This, initial_pso: This) {
+        // Belt and braces beside the reset extern's list() drain: no thin
+        // snapshot for the old recording may survive into the new one.
+        thin::drain(self);
         self.abandon();
         self.gates.clear();
         self.readback.clear();
@@ -2560,6 +2568,7 @@ impl CommandList {
     }
 
     pub(crate) fn record_draw(&mut self, vertex_count: u32, instance_count: u32, start_vertex: u32, start_instance: u32) {
+        thin::before_capture(self);
         if thin::enabled() {
             thin::append(self, thin::Snapshot::Draw { mesh: false, call: DrawCall::Vertices { count: vertex_count, instances: instance_count, first: start_vertex, first_instance: start_instance }, state: thin::capture(self) });
             thin::maybe_hand_over(self);
@@ -2584,6 +2593,7 @@ impl CommandList {
         base_vertex: i32,
         start_instance: u32,
     ) {
+        thin::before_capture(self);
         if thin::enabled() {
             thin::append(self, thin::Snapshot::Draw { mesh: false, call: DrawCall::Indexed { count: index_count, instances: instance_count, first: start_index, base_vertex, first_instance: start_instance }, state: thin::capture(self) });
             thin::maybe_hand_over(self);
@@ -2602,6 +2612,7 @@ impl CommandList {
     }
 
     pub(crate) fn record_dispatch_threads(&mut self, threads: [u32; 3], wave32: bool) {
+        thin::before_capture(self);
         let pso = pipeline::inspect(self.compute.pso as This);
         if pso.is_some_and(|p| p.compute && p.wave32 != wave32) {
             static WARNED: std::sync::Once = std::sync::Once::new();
@@ -2618,6 +2629,7 @@ impl CommandList {
     }
 
     pub(crate) fn record_dispatch(&mut self, x: u32, y: u32, z: u32) {
+        thin::before_capture(self);
         if thin::enabled() {
             thin::append(self, thin::Snapshot::Dispatch { threads: None, call: DrawCall::Dispatch([x, y, z]), state: thin::capture(self) });
             thin::maybe_hand_over(self);
@@ -2627,6 +2639,7 @@ impl CommandList {
     }
 
     pub(crate) fn record_dispatch_mesh(&mut self, x: u32, y: u32, z: u32) {
+        thin::before_capture(self);
         if (y, z) != (1, 1) {
             warn_once("DispatchMesh with ThreadGroupCountY or Z not 1: run with 1, as the console does");
         }
@@ -2639,6 +2652,7 @@ impl CommandList {
     }
 
     pub(crate) fn record_indirect(&mut self, kind: u32, va: u64, stride: u32, max: u32, count_va: u64) {
+        thin::before_capture(self);
         self.mark_used_range(va, u64::from(stride) * u64::from(max.max(1)));
         if count_va != 0 {
             self.mark_used_range(count_va, 4);
@@ -3259,16 +3273,14 @@ extern "win64" fn clear_state(this: This, pipeline_ptr: This) {
 }
 
 extern "win64" fn draw(this: This, count: u32, instances: u32, first: u32, start: u32) {
-    thin::suppress_drain(true);
+    let _suppress = thin::suppress_drain();
     let l = list(this);
-    thin::suppress_drain(false);
     l.record_draw(count, instances, first, start);
 }
 
 extern "win64" fn draw_indexed(this: This, count: u32, instances: u32, first: u32, base: i32, start: u32) {
-    thin::suppress_drain(true);
+    let _suppress = thin::suppress_drain();
     let l = list(this);
-    thin::suppress_drain(false);
     l.record_draw_indexed(count, instances, first, base, start);
 }
 
@@ -3279,18 +3291,16 @@ extern "win64" fn draw_indexed_x(this: This, va: u64, format: u32, count: u32, o
 }
 
 extern "win64" fn dispatch(this: This, x: u32, y: u32, z: u32) {
-    thin::suppress_drain(true);
+    let _suppress = thin::suppress_drain();
     let l = list(this);
-    thin::suppress_drain(false);
     l.record_dispatch(x, y, z);
 }
 
 extern "win64" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     const USE_THREAD_DIMENSIONS: u32 = 0x20;
     const W32: u32 = 0x8000;
-    thin::suppress_drain(true);
+    let _suppress = thin::suppress_drain();
     let l = list(this);
-    thin::suppress_drain(false);
     if flags & USE_THREAD_DIMENSIONS != 0 {
         l.record_dispatch_threads([x, y, z], flags & W32 != 0);
     } else {
@@ -3299,9 +3309,8 @@ extern "win64" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 }
 
 extern "win64" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
-    thin::suppress_drain(true);
+    let _suppress = thin::suppress_drain();
     let l = list(this);
-    thin::suppress_drain(false);
     l.record_dispatch_mesh(x, y, z);
 }
 

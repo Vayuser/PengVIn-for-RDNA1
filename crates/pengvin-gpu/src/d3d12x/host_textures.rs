@@ -25,6 +25,9 @@ use crate::vk::texture_heap::{HeapImage, TextureHeap};
 type AheadJob = (std::sync::Weak<HostTextures>, NativeImageDesc, u32);
 
 const AHEAD_PREMADE_CAP: usize = 32;
+/// Hard byte bound on premade duplicates: 32 entries of unbounded size must
+/// not pin an unbounded slice of an 8 GiB HBM2 heap.
+const AHEAD_PREMADE_MAX_BYTES: u64 = 256 << 20;
 const AHEAD_DEFAULT_PLACES: usize = 16384;
 
 fn ahead_enabled() -> bool {
@@ -152,7 +155,12 @@ struct Placed {
 }
 
 pub struct HostTexture {
-    owner: Arc<HostTextures>,
+    // Weak, deliberately: the premade cache holds textures strongly
+    // (HostTextures -> premade -> texture), so a strong owner here would
+    // close an Arc cycle (texture -> owner) that keeps this HostTextures,
+    // its heap images and its ahead channel alive forever once external
+    // refs drop. Drop upgrades; see impl Drop for HostTexture.
+    owner: std::sync::Weak<HostTextures>,
     placed: Option<Placed>,
     first: u32,
     id: u64,
@@ -264,10 +272,12 @@ impl HostTextures {
         self.create_ahead(full, first)
     }
 
-    // The premade cache holds Arc strongly (bounded 32) because a Weak-only
-    // premade would retire immediately; the queue hand-over itself is
-    // Weak+try_send per blueprint. Builds happen ahead on the worker;
-    // failures are never stored. Duplicate-desc bursts are the hit case.
+    // The premade cache holds Arc strongly (bounded count and bytes) because
+    // a Weak-only premade would retire immediately; the queue hand-over
+    // itself is Weak+try_send per blueprint. That strong hold cannot cycle
+    // because HostTexture::owner is Weak (see the field), and evict_premade
+    // (called from Drop) drops whatever is left. Builds happen ahead on the
+    // worker; failures are never stored. Duplicate-desc bursts are the hit case.
     pub fn create_ahead(
         self: &Arc<Self>,
         full: &NativeImageDesc,
@@ -326,7 +336,7 @@ impl HostTextures {
         let id = self.counts[MADE].fetch_add(1, Relaxed);
         self.count(TEXTURE_BYTES, heap_image.requirements.size);
         Ok(Arc::new(HostTexture {
-            owner: self.clone(),
+            owner: Arc::downgrade(self),
             placed: Some(Placed { image, heap_image }),
             first,
             id,
@@ -343,10 +353,40 @@ impl HostTextures {
             slot.1 = texture;
             return;
         }
-        if premade.len() >= AHEAD_PREMADE_CAP {
-            premade.remove(0);
-        }
         premade.push((key, texture));
+        let mut bytes: u64 = premade.iter().map(|(_, t)| t.bytes()).sum();
+        while premade.len() > AHEAD_PREMADE_CAP
+            || (premade.len() > 1 && bytes > AHEAD_PREMADE_MAX_BYTES)
+        {
+            let (_, evicted) = premade.remove(0);
+            bytes = bytes.saturating_sub(evicted.bytes());
+        }
+    }
+
+    /// Drops every premade duplicate. A solely-premade texture (the normal
+    /// case: never handed out, never shown or recorded, so nothing is in
+    /// flight on it) is destroyed straight through the heap, mirroring
+    /// Retiring::drop; a shared one just loses this reference and retires
+    /// normally at its last drop. Called from Drop, and available to
+    /// explicit teardown.
+    pub fn evict_premade(&self) {
+        let mut taken: Vec<(DescKey, Arc<HostTexture>)> = {
+            let mut premade = self.premade.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *premade)
+        };
+        for (_, mut texture) in taken.drain(..) {
+            if let Some(tex) = Arc::get_mut(&mut texture)
+                && let Some(placed) = tex.placed.take()
+            {
+                let Placed { mut image, heap_image } = placed;
+                let bytes = heap_image.requirements.size;
+                image.image = VK_NULL_HANDLE;
+                drop(image);
+                self.heap.destroy(heap_image);
+                self.uncount(TEXTURE_BYTES, bytes);
+                self.count(DESTROYED, 1);
+            }
+        }
     }
 
     fn pop_premade(&self, full: &NativeImageDesc, first: u32) -> Option<Arc<HostTexture>> {
@@ -525,18 +565,42 @@ impl HostTexture {
     }
 }
 
+impl Drop for HostTextures {
+    fn drop(&mut self) {
+        // Evict premade duplicates first, while the heap field is still
+        // alive; ahead_tx drops with the fields, closing the channel and
+        // ending the ahead worker (its jobs' Weak upgrades then fail).
+        self.evict_premade();
+    }
+}
+
 impl Drop for HostTexture {
     fn drop(&mut self) {
+        if self.placed.is_none() {
+            // Already destroyed by evict_premade's direct heap path.
+            return;
+        }
+        let Some(owner) = self.owner.upgrade() else {
+            // Owner already gone: premade evicted from HostTextures::drop
+            // (strong count is 0 there, so upgrade fails by construction) or
+            // this texture outlived its owner. Placed drops normally here:
+            // NativeImage destroys its views and image, finishing before the
+            // heap's own fields drop in the eviction case. HeapImage is a
+            // plain record owned by the dead/dying heap, so nothing remains
+            // to give back; retire accounting dies with the owner.
+            drop(self.placed.take());
+            return;
+        };
         let bytes = self.bytes();
-        self.owner.uncount(TEXTURE_BYTES, bytes);
-        self.owner.count(RETIRING_BYTES, bytes);
+        owner.uncount(TEXTURE_BYTES, bytes);
+        owner.count(RETIRING_BYTES, bytes);
         let retiring = Retiring {
-            owner: self.owner.clone(),
+            owner: owner.clone(),
             placed: self.placed.take(),
             #[cfg(test)]
             id: self.id,
         };
-        (self.owner.retire)(retiring);
+        (owner.retire)(retiring);
     }
 }
 
