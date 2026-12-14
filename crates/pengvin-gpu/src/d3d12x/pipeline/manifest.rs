@@ -88,13 +88,13 @@ fn exe_fingerprint() -> [u8; 32] {
                     loop {
                         match file.read(&mut buf) {
                             Ok(0) => break,
-                            Ok(n) => h.update(&buf[..n]),
+                            Ok(n) => { h.update(&buf[..n]); },
                             Err(_) => break,
                         }
                     }
                 }
             }
-            Err(_) => h.update(b"no-exe"),
+            Err(_) => { h.update(b"no-exe"); },
         }
         *h.finalize().as_bytes()
     })

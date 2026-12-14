@@ -4,6 +4,10 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use pengvin_probe::Mutex;
 
 mod convolve;
@@ -38,12 +42,15 @@ pub(crate) struct StreamDesc {
     ir: *const f32,
 }
 
+/// The title-readable block (`XDspActivate` hands out its address): word
+/// layout unchanged, but written from worker threads once convolution runs
+/// async, so the live words are atomics (same size and alignment as `u32`).
 #[repr(C)]
 pub(crate) struct Status {
-    submitted: u32,
-    completed: u32,
+    submitted: AtomicU32,
+    completed: AtomicU32,
     reserved: u32,
-    result: HRESULT,
+    result: AtomicI32,
 }
 
 pub(crate) struct Stream {
@@ -53,6 +60,8 @@ pub(crate) struct Stream {
     passes: bool,
     convolver: Option<Box<convolve::Convolver>>,
     status: Box<Status>,
+    /// Blocks queued and not yet run: deactivation waits for them.
+    in_flight: AtomicU32,
 }
 
 #[repr(C)]
@@ -178,11 +187,12 @@ pub(crate) extern "win64" fn XDspActivate(
         passes,
         convolver,
         status: Box::new(Status {
-            submitted: 0,
-            completed: 0,
+            submitted: AtomicU32::new(0),
+            completed: AtomicU32::new(0),
             reserved: 0,
-            result: S_OK,
+            result: AtomicI32::new(S_OK),
         }),
+        in_flight: AtomicU32::new(0),
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -196,6 +206,11 @@ pub(crate) extern "win64" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     if stream.is_null() {
         return E_INVALIDARG;
     }
+    // Worker blocks still queued name this stream; drain them first.
+    // SAFETY: made by `XDspActivate`; deactivated once, so no new block can
+    // be submitted while this waits.
+    let live = unsafe { &*stream };
+    wait_until_none(&live.in_flight, "audio DSP");
     // SAFETY: made by `XDspActivate`; deactivated once.
     let stream = unsafe { Box::from_raw(stream) };
     // SAFETY: the connection outlives its streams.
@@ -243,6 +258,114 @@ fn convolver(desc: &StreamDesc) -> Option<Box<convolve::Convolver>> {
     Some(Box::new(convolver))
 }
 
+fn asynchronous() -> bool {
+    super::apu::asynchronous()
+}
+
+fn threads() -> usize {
+    super::apu::threads_for(
+        std::thread::available_parallelism().map_or(2, |n| n.get()),
+        8,
+        2,
+    )
+}
+
+pub(crate) fn wait_until_none(count: &AtomicU32, what: &str) {
+    let since = Instant::now();
+    let mut said = false;
+    while count.load(Ordering::Acquire) != 0 {
+        if !said && since.elapsed() > Duration::from_secs(5) {
+            said = true;
+            tracing::error!(what, "audio: still waiting after 5 s for worker threads to drain");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+struct Job {
+    stream: *const Stream,
+    /// The block's input, copied at submit (the title may reuse its buffer
+    /// as soon as the submit returns); `None` for a null input.
+    input: Option<Vec<f32>>,
+    output: *mut f32,
+    ticket: u32,
+}
+
+// SAFETY: the stream outlives its blocks (deactivation drains `in_flight`),
+// and `output` is the title's buffer for this block, held until completion
+// is signalled through the status block.
+unsafe impl Send for Job {}
+
+fn workers() -> &'static [Mutex<Sender<Job>>] {
+    static WORKERS: OnceLock<Vec<Mutex<Sender<Job>>>> = OnceLock::new();
+    WORKERS.get_or_init(|| {
+        (0..threads())
+            .filter_map(|i| {
+                let (tx, rx) = channel::<Job>();
+                // Audio workers keep the `Class::Audio` priority — never
+                // demote them onto a background/Io pool (crackling, the
+                // standing `f57e5a4` lesson).
+                pengvin_linux::thread::spawn(
+                    pengvin_linux::thread::Class::Audio,
+                    &format!("pengvin-dsp-{i}"),
+                    0,
+                    move || {
+                        super::apu::flush_denormals();
+                        while let Ok(job) = rx.recv() {
+                            run(job);
+                        }
+                    },
+                )
+                .ok()
+                .map(|_| Mutex::new(tx))
+            })
+            .collect()
+    })
+}
+
+fn run(job: Job) {
+    // SAFETY: deactivation drains `in_flight`, so the stream is live and
+    // untouched by the title thread for the whole block.
+    let stream = unsafe { &mut *job.stream.cast_mut() };
+    let samples = (stream.frames * stream.channels) as usize;
+    if let Some(convolver) = stream.convolver.as_mut() {
+        // Every block is convolved, output buffer or not, to keep the tails.
+        // Input is copied to scratch first: the title may name one buffer for both input and output.
+        let scratch = convolver.input_scratch_mut();
+        match &job.input {
+            Some(input) => scratch.copy_from_slice(input),
+            None => scratch.fill(0.0),
+        }
+        if job.output.is_null() {
+            convolver.process_scratch(None);
+        } else {
+            // SAFETY: the title's output buffer holds one block.
+            let output = unsafe { std::slice::from_raw_parts_mut(job.output, samples) };
+            convolver.process_scratch(Some(output));
+        }
+    } else if !job.output.is_null() {
+        census::dsp_block_undone();
+        match &job.input {
+            Some(input) if stream.passes => {
+                unsafe {
+                    std::ptr::copy(input.as_ptr(), job.output, samples);
+                    for sample in std::slice::from_raw_parts_mut(job.output, samples) {
+                        *sample = (*sample * PASS_GAIN).clamp(-1.0, 1.0);
+                    }
+                }
+            }
+            _ => {
+                // SAFETY: the title's output buffer holds one block of the stream.
+                unsafe { std::ptr::write_bytes(job.output, 0, samples) };
+            }
+        }
+    }
+    // The status block is read by title code on other threads; completion
+    // of this block's ticket lands here, on the worker that ran it.
+    stream.status.completed.store(job.ticket, Ordering::Relaxed);
+    stream.in_flight.fetch_sub(1, Ordering::AcqRel);
+}
+
 pub(crate) extern "win64" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -251,52 +374,53 @@ pub(crate) extern "win64" fn XDspSubmitCommand(
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
+    // Copy the block's input and take its ticket now, while the title's
+    // buffers are certainly still the title's; the convolution itself runs
+    // on the stream's worker (or inline when async is off).
     // SAFETY: a stream from `XDspActivate`, the title's command.
-    let (stream, command) = unsafe { (&mut *stream, &*command) };
-    let samples = (stream.frames * stream.channels) as usize;
-    if let Some(convolver) = stream.convolver.as_mut() {
-        // Every block is convolved, output buffer or not, to keep the tails.
-        // Input is copied to scratch first: the title may name one buffer for both input and output.
-        let scratch = convolver.input_scratch_mut();
-        if command.input.is_null() {
-            scratch.fill(0.0);
+    let (input, output, next) = {
+        let (live, wanted) = unsafe { (&*stream, &*command) };
+        let samples = (live.frames * live.channels) as usize;
+        let input = if wanted.input.is_null() {
+            None
         } else {
             // SAFETY: the title's input buffer holds one block.
-            let input = unsafe { std::slice::from_raw_parts(command.input, samples) };
-            scratch.copy_from_slice(input);
-        }
-        if command.output.is_null() {
-            convolver.process_scratch(None);
-        } else {
-            // SAFETY: the title's output buffer holds one block.
-            let output = unsafe { std::slice::from_raw_parts_mut(command.output, samples) };
-            convolver.process_scratch(Some(output));
-        }
-    } else if !command.output.is_null() {
-        census::dsp_block_undone();
-        if stream.passes && !command.input.is_null() {
-            unsafe {
-                std::ptr::copy(command.input, command.output, samples);
-                for sample in std::slice::from_raw_parts_mut(command.output, samples) {
-                    *sample = (*sample * PASS_GAIN).clamp(-1.0, 1.0);
-                }
-            }
-        } else {
-            // SAFETY: the title's output buffer holds one block of the stream.
-            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
-        }
-    }
-    let status = &mut *stream.status;
-    let next = status.submitted.wrapping_add(1);
-    // SAFETY: the status block is read by title code on other threads.
-    unsafe {
-        std::ptr::write_volatile(&mut status.submitted, next);
-        std::ptr::write_volatile(&mut status.result, S_OK);
-        std::ptr::write_volatile(&mut status.completed, next);
-    }
+            Some(unsafe { std::slice::from_raw_parts(wanted.input, samples) }.to_vec())
+        };
+        let next = live.status.submitted.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        live.status.result.store(S_OK, Ordering::Relaxed);
+        live.in_flight.fetch_add(1, Ordering::AcqRel);
+        (input, wanted.output, next)
+    };
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };
+    }
+    let mut job = Some(Job {
+        stream: stream.cast_const(),
+        input,
+        output,
+        ticket: next,
+    });
+    // Shard by stream so a stream's blocks always run in submit order (the
+    // convolver's tails depend on it); a failed send (or async off) runs
+    // inline, as the synchronous form did.
+    let mut sent = false;
+    if asynchronous() {
+        let workers = workers();
+        if !workers.is_empty() {
+            match workers[(stream as usize) % workers.len()]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send(job.take().unwrap())
+            {
+                Ok(()) => sent = true,
+                Err(error) => job = Some(error.0),
+            }
+        }
+    }
+    if !sent {
+        run(job.take().unwrap());
     }
     S_OK
 }
@@ -362,7 +486,12 @@ mod tests {
         let mut ticket = 0;
         assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
         // SAFETY: the stream's status block.
-        let (completed, result) = unsafe { ((*status).completed, (*status).result) };
+        let (completed, result) = unsafe {
+            (
+                (*status).completed.load(Ordering::Relaxed),
+                (*status).result.load(Ordering::Relaxed),
+            )
+        };
         assert_eq!((completed, result), (ticket, S_OK));
         assert!(output.iter().all(|&s| s == 1.0));
         assert_eq!(XDspDeactivate(stream), S_OK);

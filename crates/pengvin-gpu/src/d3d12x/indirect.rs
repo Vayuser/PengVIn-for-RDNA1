@@ -254,7 +254,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod tests_p0p1 {
     use super::indirect_extent_ok;
 
     #[test]

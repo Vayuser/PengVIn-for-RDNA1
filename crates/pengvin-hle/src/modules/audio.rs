@@ -603,6 +603,9 @@ fn wake_decoder() {
                 0,
                 || {
                     pengvin_gpu::topology::pin_background_worker();
+                    // Console float mode on this worker only (FTZ/DAZ unless
+                    // `PENGVIN_DENORMALS=keep`); priority stays `Class::Audio`.
+                    super::apu::flush_denormals();
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.

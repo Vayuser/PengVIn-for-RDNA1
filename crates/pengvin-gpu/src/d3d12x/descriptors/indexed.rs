@@ -392,6 +392,30 @@ fn dummy_view(binding: u32) -> (usize, u32, VkFormat, u32) {
     (r32 + image, view_type, format, 1)
 }
 
+/// (image, format, aspect, mip, layers) identity of a cached `VkImageView` (B12);
+/// `view_type` rides along because one image can be viewed as several types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ViewKey {
+    image: VkImage,
+    format: VkFormat,
+    aspect: u32,
+    base_mip: u32,
+    mip_count: u32,
+    base_layer: u32,
+    layer_count: u32,
+    view_type: u32,
+}
+
+/// `PENGVIN_VIEW_CACHE`: default off — enabling changes `placeholder` view ownership
+/// (cache-owned instead of caller-destroyed); `1` enables, `0`/unset is legacy.
+fn view_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os("PENGVIN_VIEW_CACHE") {
+        Some(v) => !v.is_empty() && v != "0",
+        None => false,
+    })
+}
+
 struct Slots {
     most: u32,
     next: HashMap<u32, u32>,
@@ -399,6 +423,9 @@ struct Slots {
     retired: Arc<Mutex<Vec<(u32, u32)>>>,
     views: HashMap<VkImageView, Vec<(u32, u32)>>,
     samplers: HashMap<crate::vk::SamplerDesc, (VkSampler, u32)>,
+    view_cache: HashMap<ViewKey, VkImageView>,
+    views_of: HashMap<VkImageView, Vec<ViewKey>>,
+    placeholder_views: Vec<VkImageView>,
     literals: HashMap<LiteralKey, u32>,
     next_literal: u32,
     live: HashMap<u32, u64>,
@@ -422,6 +449,9 @@ impl Slots {
             retired: Arc::default(),
             views: HashMap::new(),
             samplers: HashMap::new(),
+            view_cache: HashMap::new(),
+            views_of: HashMap::new(),
+            placeholder_views: Vec::new(),
             literals: HashMap::new(),
             next_literal: FIRST_LITERAL_SLOT,
             live: HashMap::new(),
@@ -500,7 +530,35 @@ impl Slots {
         if !moved.is_empty() {
             self.views.entry(new).or_default().extend(&moved);
         }
+        self.evict_view(old);
         moved
+    }
+
+    /// Memoized view creation (B12): a hit returns the cached view without calling
+    /// `make`; a miss creates under the slots lock (as `sampler_slot` does) and
+    /// remembers it. `cache_owned` views are this module's to destroy (kept in
+    /// `placeholder_views`); other views stay the caller's, who must evict on drop —
+    /// a destroyed image's handle can be reused and must never resurrect a stale view.
+    fn view_for(&mut self, key: ViewKey, make: impl FnOnce() -> Option<VkImageView>, cache_owned: bool) -> Option<VkImageView> {
+        if let Some(&view) = self.view_cache.get(&key) {
+            return Some(view);
+        }
+        let view = make()?;
+        self.view_cache.insert(key, view);
+        self.views_of.entry(view).or_default().push(key);
+        if cache_owned {
+            self.placeholder_views.push(view);
+        }
+        Some(view)
+    }
+
+    /// Drops every cache entry naming `view`; destroying the view itself is not done here.
+    fn evict_view(&mut self, view: VkImageView) {
+        if let Some(keys) = self.views_of.remove(&view) {
+            for key in keys {
+                self.view_cache.remove(&key);
+            }
+        }
     }
 
     fn retiring(&self, freed: Vec<(u32, u32)>) -> Retiring {
@@ -757,6 +815,10 @@ impl IndexedDescriptors {
             ledger: LiteralLedger::default(),
             rows,
         };
+        {
+            let mut slots = set_0.slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.placeholder_views.extend(std::mem::take(&mut made.placeholder_views));
+        }
         if let Some(literals) = literals {
             set_0.keep_literals(literals);
         }
@@ -957,6 +1019,7 @@ impl IndexedDescriptors {
     pub(crate) fn unregister_image_view(&self, view: VkImageView) {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         let freed = slots.release(view);
+        slots.evict_view(view);
         if freed.is_empty() {
             return;
         }
@@ -1040,7 +1103,7 @@ impl IndexedDescriptors {
         moved.len()
     }
 
-    /// A view of its array's dummy image of its own, for [`Self::repoint`] to point at a view made later; the caller's to destroy once it holds no slot.
+    /// A view of its array's dummy image of its own, for [`Self::repoint`] to point at a view made later; the caller's to destroy once it holds no slot. With `PENGVIN_VIEW_CACHE=1` the view is instead cache-owned (one per binding, kept in `Slots::placeholder_views`, never destroyed by the caller).
     pub(crate) fn placeholder(
         &self,
         key: ImageViewKey,
@@ -1050,7 +1113,23 @@ impl IndexedDescriptors {
         let dim = view_type_to_sdim(key.view_type, samples > 1);
         let binding = sampled_binding(dxgi_numeric_class(handle_format(key, vk_format)), dim);
         let image = *self.dummy_images.get(dummy_view(binding).0)?;
-        view_of_dummy(self.ctx, image, binding).ok()
+        if !view_cache_on() {
+            return view_of_dummy(self.ctx, image, binding).ok();
+        }
+        let (_, view_type, format, layers) = dummy_view(binding);
+        let key = ViewKey {
+            image,
+            format,
+            aspect: VK_IMAGE_ASPECT_COLOR_BIT,
+            base_mip: 0,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: layers,
+            view_type,
+        };
+        let ctx = self.ctx;
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots.view_for(key, || view_of_dummy(ctx, image, binding).ok(), true)
     }
 
     #[cfg(test)]
@@ -1661,6 +1740,7 @@ struct Made {
     keys: Option<VkBufferAlloc>,
     images: Vec<(VkImage, VkDeviceMemory)>,
     views: Vec<VkImageView>,
+    placeholder_views: Vec<VkImageView>,
     default_samplers: [VkSampler; 2],
 }
 
@@ -1934,6 +2014,9 @@ impl Made {
     fn destroy(&mut self, ctx: &VkContext) {
         unsafe {
             for view in self.views.drain(..) {
+                (ctx.dev.destroy_image_view)(ctx.device, view, std::ptr::null());
+            }
+            for view in self.placeholder_views.drain(..) {
                 (ctx.dev.destroy_image_view)(ctx.device, view, std::ptr::null());
             }
             for (image, memory) in self.images.drain(..) {

@@ -104,6 +104,51 @@ const LIST_IIDS: [Iid; 10] = [
 
 const UPLOAD_CHUNK: usize = 256 << 10;
 
+/// AMD small-copy packing (larp `copyheaps`): a copy of up to `PACK_MOST`
+/// bytes is packed into a shared `PACK_SLAB` slab with other small copies
+/// instead of taking a slab of its own. On an AMD card a committed buffer
+/// of 64 KiB takes a 256 KiB allocation, so per-copy slabs waste most of
+/// the card's memory (`PENGVIN_PACK_COPIES=0` restores legacy behaviour;
+/// there is no D3D12 residency-priority analogue on Vulkan/amdgpu).
+const PACK_SLAB: usize = 256 << 10;
+/// The step a copy is placed on in the D3D12 original
+/// (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`); PengVIn places by the
+/// caller's alignment instead, so this only bounds `PACK_MOST`.
+const PACK_STEP: usize = 64 << 10;
+/// The largest copy packed: one of a whole slab's bytes saves nothing.
+const PACK_MOST: usize = PACK_SLAB - PACK_STEP;
+
+fn pack_copies_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PENGVIN_PACK_COPIES").map_or(true, |v| v != "0"))
+}
+
+/// Take a recycled slab that fits `need`. Packed allocations prefer the
+/// smallest slab of at most `PACK_SLAB` (leaving larger slabs for larger
+/// allocations), then the smallest slab overall; unpacked allocations keep
+/// the legacy first-fit choice.
+fn take_recycled_slab(free: &mut Vec<(usize, usize)>, need: usize, packed: bool) -> Option<(usize, usize)> {
+    let idx = if packed {
+        let smallest = |limit: usize| {
+            free.iter()
+                .enumerate()
+                .filter(|(_, (_, cap))| *cap >= need && *cap <= limit)
+                .min_by_key(|(_, (_, cap))| *cap)
+                .map(|(i, _)| i)
+        };
+        smallest(PACK_SLAB).or_else(|| {
+            free.iter()
+                .enumerate()
+                .filter(|(_, (_, cap))| *cap >= need)
+                .min_by_key(|(_, (_, cap))| *cap)
+                .map(|(i, _)| i)
+        })
+    } else {
+        free.iter().position(|&(_, cap)| cap >= need)
+    };
+    idx.map(|i| free.swap_remove(i))
+}
+
 static UPLOAD_ARENA: UnifiedArena = UnifiedArena::new(true, UPLOAD_CHUNK);
 static UPLOAD_FREE_SLABS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
@@ -221,20 +266,21 @@ impl CommandAllocator {
             p.upload_cur = None;
         }
         let need = bytes.saturating_add(align);
-        let slab = if let Some(idx) = p.upload_free.iter().position(|&(_, c)| c >= need) {
-            p.upload_free.swap_remove(idx)
+        // Packed only within the larp bound; the raw-size check comes
+        // first, so a size near `usize::MAX` is refused here and cannot
+        // overflow anything (`need` above is saturating).
+        let packed = pack_copies_on() && bytes <= PACK_MOST && need <= PACK_SLAB;
+        let slab = if let Some(s) = take_recycled_slab(&mut p.upload_free, need, packed) {
+            s
         } else {
             let recycled = {
                 let mut global_free = UPLOAD_FREE_SLABS.lock().unwrap_or_else(|e| e.into_inner());
-                global_free
-                    .iter()
-                    .position(|&(_, c)| c >= need)
-                    .map(|idx| global_free.swap_remove(idx))
+                take_recycled_slab(&mut global_free, need, packed)
             };
             if let Some(s) = recycled {
                 s
             } else {
-                let size = need.max(UPLOAD_CHUNK);
+                let size = if packed { PACK_SLAB } else { need.max(UPLOAD_CHUNK) };
                 let base = UPLOAD_ARENA.alloc(size, 256)?;
                 (base, size)
             }
@@ -808,6 +854,24 @@ fn rects_eq(a: &[VkRect2D], b: &[VkRect2D]) -> bool {
 }
 
 #[inline]
+fn root_const_span_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PENGVIN_ROOT_CONST_SPAN").is_none_or(|v| v != "0"))
+}
+
+fn defer_fixed_replay_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PENGVIN_DEFER_FIXED_REPLAY").is_none_or(|v| v != "0"))
+}
+
+/// First/last differing dword of two equal-length spans, `None` when identical (B9).
+fn const_span(old: &[u32], new: &[u32]) -> Option<(usize, usize)> {
+    debug_assert_eq!(old.len(), new.len());
+    let first = old.iter().zip(new).position(|(a, b)| a != b)?;
+    let last = old.iter().zip(new).rposition(|(a, b)| a != b).unwrap_or(first);
+    Some((first, last))
+}
+
 fn push_diff_range(cmd_pushed: &[u32; 64], valid_bytes: u32, next: &[u32; 64], bytes: u32) -> Option<(u32, u32)> {
     let n = ((bytes / 4) as usize).min(64);
     if n == 0 {
@@ -928,6 +992,12 @@ pub(crate) struct CommandList {
     dsv: Option<BoundAttachment>,
     has_rtv: bool,
     targets_dirty_cleared: bool,
+    /// Deferred `targets()` handles (B10): resolved by `flush_replay` at the first
+    /// draw that needs them; compute-only lists never resolve them.
+    pending_replay: bool,
+    pending_rtvs: [u64; 8],
+    pending_rtv_count: u8,
+    pending_dsv: Option<u64>,
 
     viewports: [VkViewport; 16],
     viewport_count: usize,
@@ -1269,6 +1339,10 @@ impl CommandList {
         self.has_rtv = false;
         self.targets_dirty_cleared = false;
         self.targets = pipeline::Targets::default();
+        self.pending_replay = false;
+        self.pending_rtvs = [0; 8];
+        self.pending_rtv_count = 0;
+        self.pending_dsv = None;
         self.viewport_count = 0;
         self.scissor_count = 0;
         self.topology = Some(backend::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
@@ -1421,10 +1495,39 @@ impl CommandList {
         }
     }
 
+    /// Resolves deferred `targets()` handles into `rtvs`/`dsv`/`targets` (B10).
+    /// Draws call this before reading attachment state; compute-only lists never do,
+    /// so their attachment resolution is skipped entirely.
+    fn flush_replay(&mut self) {
+        if !self.pending_replay {
+            return;
+        }
+        self.pending_replay = false;
+        debug_assert!(!self.rendering, "pending targets while rendering");
+        self.rtvs = [None; 8];
+        let n = usize::from(self.pending_rtv_count).min(8);
+        self.rtv_count = n;
+        let mut has_rtv = false;
+        for k in 0..n {
+            let att = bound_attachment(self.pending_rtvs[k], false);
+            has_rtv |= att.is_some();
+            self.rtvs[k] = att;
+        }
+        self.has_rtv = has_rtv;
+        self.dsv = self.pending_dsv.and_then(|h| bound_attachment(h, true));
+        let next_targets = rendering_targets(&self.rtvs[..self.rtv_count], self.dsv);
+        if self.targets != next_targets {
+            self.targets = next_targets;
+            self.graphics.resolved = None;
+        }
+        self.targets_dirty_cleared = false;
+    }
+
     pub(crate) fn ensure_rendering(&mut self) {
         if self.rendering || self.cmd == 0 {
             return;
         }
+        self.flush_replay();
         self.seg_work = true;
         if backend::get().and_then(|vk| vk.fns.cmd_begin_rendering).is_none() {
             return;
@@ -1714,15 +1817,21 @@ impl CommandList {
         let start = base + dest_offset as usize;
         let data = if graphics { &mut self.graphics_user } else { &mut self.compute_user };
         let n = values.len().min(USER_DATA.saturating_sub(start));
-        let changed = data[start..start + n] != values[..n];
-        if changed {
-            data[start..start + n].copy_from_slice(&values[..n]);
+        let span = if root_const_span_on() {
+            const_span(&data[start..start + n], &values[..n])
+        } else if n > 0 && data[start..start + n] != values[..n] {
+            Some((0, n - 1))
+        } else {
+            None
+        };
+        if let Some((lo, hi)) = span {
+            data[start + lo..=start + hi].copy_from_slice(&values[lo..=hi]);
             self.cmd_pushed_pso = 0;
         }
         let dirty_from = crate::d3d12x::COMPUTE_USER_LIMIT as usize;
         let point = if graphics { &mut self.graphics } else { &mut self.compute };
         point.given |= 1u64.checked_shl(param_idx).unwrap_or(0);
-        if changed && start + n > dirty_from {
+        if span.is_some_and(|(_, hi)| start + hi + 1 > dirty_from) {
             point.spill_dirty = true;
         }
     }
@@ -2049,6 +2158,7 @@ impl CommandList {
         if self.graphics.has_vertex && (self.vb_dirty || self.vb_table_va == 0) && !self.stage_vertex_table() {
             return;
         }
+        self.flush_replay();
         let mut draw_dirty = barriers::DirtyStages::GFX_SHADERS;
         if self.has_rtv {
             draw_dirty |= barriers::DirtyStages::COLOR_ATT;
@@ -2406,6 +2516,7 @@ impl CommandList {
 
         // 4. Single CS->VS barrier + enter dynamic rendering once for the whole batch.
         crate::d3d12x::sync::mesh_cs_to_vs_barrier(cmd, any_indirect);
+        self.flush_replay();
         if !self.rendering {
             self.ensure_rendering();
         }
@@ -2620,6 +2731,7 @@ impl CommandList {
     pub(crate) fn record_draw(&mut self, vertex_count: u32, instance_count: u32, start_vertex: u32, start_instance: u32) {
         thin::before_capture(self);
         if thin::enabled() {
+            self.flush_replay();
             thin::append(self, thin::Snapshot::Draw { mesh: false, call: DrawCall::Vertices { count: vertex_count, instances: instance_count, first: start_vertex, first_instance: start_instance }, state: thin::capture(self) });
             thin::maybe_hand_over(self);
             return;
@@ -2645,6 +2757,7 @@ impl CommandList {
     ) {
         thin::before_capture(self);
         if thin::enabled() {
+            self.flush_replay();
             thin::append(self, thin::Snapshot::Draw { mesh: false, call: DrawCall::Indexed { count: index_count, instances: instance_count, first: start_index, base_vertex, first_instance: start_instance }, state: thin::capture(self) });
             thin::maybe_hand_over(self);
             return;
@@ -2694,6 +2807,7 @@ impl CommandList {
             warn_once("DispatchMesh with ThreadGroupCountY or Z not 1: run with 1, as the console does");
         }
         if thin::enabled() {
+            self.flush_replay();
             thin::append(self, thin::Snapshot::Draw { mesh: true, call: DrawCall::Mesh(console_mesh_groups(x, y, z)), state: thin::capture(self) });
             thin::maybe_hand_over(self);
             return;
@@ -2708,6 +2822,9 @@ impl CommandList {
             self.mark_used_range(count_va, 4);
         }
         if thin::enabled() {
+            if matches!(kind, indirect::ARG_DRAW | indirect::ARG_DRAW_INDEXED) {
+                self.flush_replay();
+            }
             thin::append(self, thin::Snapshot::Indirect { kind, va, stride, max, count_va, state: thin::capture(self) });
             thin::maybe_hand_over(self);
             return;
@@ -3192,6 +3309,10 @@ pub(crate) extern "win64" fn create_list(
         dsv: None,
         has_rtv: false,
         targets_dirty_cleared: false,
+        pending_replay: false,
+        pending_rtvs: [0; 8],
+        pending_rtv_count: 0,
+        pending_dsv: None,
         viewports: [VkViewport::default(); 16],
         viewport_count: 0,
         scissors: [VkRect2D::default(); 16],
@@ -3665,8 +3786,33 @@ fn bound_attachment(handle: u64, depth: bool) -> Option<BoundAttachment> {
 extern "win64" fn targets(this: This, count: u32, rtv_handles: *const u64, single_range: u32, dsv_handle: *const u64) {
     let l = list(this);
     l.pause_rendering();
-    l.rtvs = [None; 8];
     let n = (count as usize).min(8);
+    if defer_fixed_replay_on() {
+        // Deferred fixed-function replay (B10): keep the handles, resolve them at the
+        // first draw that needs attachments. Repeated calls before a draw collapse
+        // into one resolution; compute-only lists never resolve at all.
+        l.pending_rtvs = [0; 8];
+        if !rtv_handles.is_null() && n > 0 {
+            let base = unsafe { *rtv_handles };
+            for k in 0..n {
+                l.pending_rtvs[k] = if single_range != 0 {
+                    base.wrapping_add((k as u64) * u64::from(heap::RTV_INCREMENT))
+                } else {
+                    unsafe { *rtv_handles.add(k) }
+                };
+            }
+        }
+        l.pending_rtv_count = n as u8;
+        l.pending_dsv = if dsv_handle.is_null() {
+            None
+        } else {
+            Some(unsafe { *dsv_handle })
+        };
+        l.pending_replay = true;
+        debug_assert!(!l.rendering, "pending targets while rendering");
+        return;
+    }
+    l.rtvs = [None; 8];
     l.rtv_count = n;
     let mut has_rtv = false;
     if !rtv_handles.is_null() && n > 0 {
@@ -4929,6 +5075,16 @@ mod tests {
         assert_eq!(super::console_mesh_groups(7, 3, 2), [7, 1, 1]);
         assert_eq!(super::console_mesh_groups(5, 1, 1), [5, 1, 1]);
         assert_eq!(super::console_mesh_groups(0, 4, 4), [0, 1, 1]);
+    }
+
+    #[test]
+    fn const_span_finds_first_and_last_changed_dword() {
+        assert_eq!(super::const_span(&[1, 2, 3, 4], &[1, 2, 3, 4]), None);
+        assert_eq!(super::const_span(&[], &[]), None);
+        assert_eq!(super::const_span(&[1, 2, 3, 4], &[9, 2, 3, 4]), Some((0, 0)));
+        assert_eq!(super::const_span(&[1, 2, 3, 4], &[1, 2, 3, 9]), Some((3, 3)));
+        assert_eq!(super::const_span(&[1, 2, 3, 4], &[1, 9, 3, 9]), Some((1, 3)));
+        assert_eq!(super::const_span(&[1, 2, 3, 4], &[9, 9, 9, 9]), Some((0, 3)));
     }
 
     #[test]

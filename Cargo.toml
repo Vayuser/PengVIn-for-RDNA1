@@ -60,6 +60,12 @@ sha1 = "0.10.7"
 sha2 = "0.10.9"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# Reference libopus float decode (BSD-3-Clause, vendored C built with cc; RTCD
+# SSE4.1/AVX2). `PENGVIN_OPUS=pure` forces the pure-Rust decoder above.
+larp-opus = { path = "crates/larp-opus" }
+# Per-thread heaps for the recording/translation threads; no `v2` (option ids
+# below are v3) and no `override` (title/RADV C malloc stays on glibc).
+mimalloc = { version = "0.1.52", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -91,7 +97,7 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`

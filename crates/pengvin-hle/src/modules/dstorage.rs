@@ -26,6 +26,7 @@ const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
 
+mod inflate_cache;
 pub(crate) mod read_buffers;
 
 use read_buffers::Destination;
@@ -128,7 +129,11 @@ extern "win64" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out:
         return E_INVALIDARG;
     };
     let files = Files::new(file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File { files, generation },
+    );
     OPENED_FILES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -243,7 +248,13 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    /// Fresh at every open, even at a reused address: the decoded-zlib
+    /// cache keys file blocks by it, so a reopened file (or a new file at
+    /// a recycled `Instance` address) can never serve another's bytes.
+    generation: u64,
 }
+
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// `FileExt::read_at` is `pread(2)`, which every worker runs at once on the one descriptor.
 struct Files {
@@ -1066,6 +1077,12 @@ fn execute_into(request: &Request, target: Target) -> Result<(), HRESULT> {
     } else {
         None
     };
+    // Ordinary plain-zlib requests may be served from the decoded cache
+    // (eligible ones only; anything else, and any miss it cannot complete,
+    // falls through to the read-and-inflate path below unchanged).
+    if let Some(served) = inflate_cache::serve(request, target, size) {
+        return served.map_err(|hr| fail(hr, "zlib cache"));
+    }
     let memory = options & MEMORY_SOURCE != 0;
     let read_len = if memory { 0 } else { request.source_size as usize };
     buffers::with(&buffers::SOURCE, read_len, |read| {

@@ -166,7 +166,30 @@ fn maps_the_title() -> bool {
         .is_some_and(|command| command == "title" || command == "bind")
 }
 
+// A10: mimalloc as the Rust global allocator. The allocator choice and the
+// release profile's fat LTO are compile-time only -- there is no runtime
+// kill-switch back to the system allocator or thin LTO (rebuild to revert;
+// the `diag` profile is the fast-iteration escape). Only the tuning defaults
+// in tune_allocator() can be overridden at runtime via MIMALLOC_* env vars
+// (MIMALLOC_PURGE_DELAY, MIMALLOC_PAGE_COMMIT_ON_DEMAND).
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+fn tune_allocator() {
+    unsafe extern "C" {
+        fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
+    }
+    // SAFETY: option ids for libmimalloc-sys 0.1.49 v3 (no `v2` feature):
+    // mi_option_purge_delay = 15, mi_option_page_commit_on_demand = 40.
+    // set_default loses to MIMALLOC_* env vars when they are set.
+    unsafe {
+        mi_option_set_default(15, 200);
+        mi_option_set_default(40, 1);
+    }
+}
+
 fn main() -> ExitCode {
+    tune_allocator();
     let window = maps_the_title().then(|| pengvin_linux::mem::hold(pengvin_linux::mem::SPACE));
     pengvin_core::logging::init();
     if let Some(Err(why)) = window {
