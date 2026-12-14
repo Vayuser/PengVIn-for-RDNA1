@@ -1,0 +1,36 @@
+[package]
+name = "pengvin-hle"
+description = "Our implementation of the Xbox system API surface the title imports."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pengvin-probe.workspace = true
+pengvin-core.workspace = true
+serde.workspace = true
+rico.workspace = true
+pengvin-gpu.workspace = true
+pengvin-loader.workspace = true
+pengvin-pe.workspace = true
+pengvin-formats.workspace = true
+opus-pure.workspace = true
+zlib-rs.workspace = true
+libdeflater.workspace = true
+tracing.workspace = true
+libc.workspace = true
+pengvin-win32.workspace = true
+pengvin-linux.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
+tempfile.workspace = true
+
+[features]
+# Debugging switches (scripted keys and the like).
+diagnostics = ["pengvin-gpu/diagnostics", "pengvin-loader/diagnostics"]
+
+[lints]
+workspace = true

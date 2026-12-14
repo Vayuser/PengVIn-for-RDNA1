@@ -1,0 +1,9 @@
+# Tour stops: name x y z [heading|- [dwell ticks]], z at the feet.
+# Ordered so each jump is long (fresh streaming at every stop).
+busydowntown -652.87 -182.82 2.39 - 150  # figure at -652.87 -182.82 3.42
+golfisland 723.04 2385.31 6.41 - 150  # figure at 723.04 2385.31 7.44
+busybeach 2201.70 1547.74 2.58 - 150  # figure at 2201.70 1547.74 3.61
+middleofnowhere -742.87 3587.12 12.23 - 150  # figure at -742.87 3587.12 13.26
+clothingstore 1586.08 1304.55 2.00 - 150  # figure at 1586.08 1304.55 3.03
+roadconstructionsite -318.08 5639.35 21.37 - 150  # figure at -318.08 5639.35 22.40
+yhotelentrance 1968.40 1533.61 3.44 - 150  # figure at 1968.40 1533.61 4.47

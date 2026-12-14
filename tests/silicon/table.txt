@@ -1,0 +1,3227 @@
+# form, wave size, float mode, words, note
+s_abs_i32	64	c0	be8a340c
+s_absdiff_i32	64	c0	960a0e0c
+s_add_i32	64	c0	810a0e0c
+s_add_u32	64	c0	800a0e0c
+s_addc_u32	64	c0	820a0e0c
+s_addk_i32	64	c0	b78a0000
+s_addk_i32	64	c0	b78a0001
+s_addk_i32	64	c0	b78a0020
+s_addk_i32	64	c0	b78a7fff
+s_addk_i32	64	c0	b78a8000
+s_addk_i32	64	c0	b78aff80
+s_addk_i32	64	c0	b78affff
+s_and_b32	64	c0	870a0e0c
+s_and_b64	64	c0	878a0e0c
+s_and_saveexec_b32	64	c0	be8a3c0c
+s_and_saveexec_b64	64	c0	be8a240c
+s_andn1_saveexec_b32	64	c0	be8a440c
+s_andn1_saveexec_b64	64	c0	be8a370c
+s_andn1_wrexec_b32	64	c0	be8a460c
+s_andn1_wrexec_b64	64	c0	be8a390c
+s_andn2_b32	64	c0	8a0a0e0c
+s_andn2_b64	64	c0	8a8a0e0c
+s_andn2_saveexec_b32	64	c0	be8a3f0c
+s_andn2_saveexec_b64	64	c0	be8a270c
+s_andn2_wrexec_b32	64	c0	be8a470c
+s_andn2_wrexec_b64	64	c0	be8a3a0c
+s_ashr_i32	64	c0	910a0e0c
+s_ashr_i64	64	c0	918a0e0c
+s_bcnt0_i32_b32	64	c0	be8a0d0c
+s_bcnt0_i32_b64	64	c0	be8a0e0c
+s_bcnt1_i32_b32	64	c0	be8a0f0c
+s_bcnt1_i32_b64	64	c0	be8a100c
+s_bfe_i32	64	c0	940a0e0c
+s_bfe_i64	64	c0	950a0e0c
+s_bfe_u32	64	c0	938a0e0c
+s_bfe_u64	64	c0	948a0e0c
+s_bfm_b32	64	c0	920a0e0c
+s_bfm_b64	64	c0	928a0e0c
+s_bitcmp0_b32	64	c0	bf0c0e0c
+s_bitcmp0_b64	64	c0	bf0e0e0c
+s_bitcmp1_b32	64	c0	bf0d0e0c
+s_bitcmp1_b64	64	c0	bf0f0e0c
+s_bitreplicate_b64_b32	64	c0	be8a3b0c
+s_bitset0_b32	64	c0	be8a1b0c
+s_bitset0_b64	64	c0	be8a1c0c
+s_bitset1_b32	64	c0	be8a1d0c
+s_bitset1_b64	64	c0	be8a1e0c
+s_brev_b32	64	c0	be8a0b0c
+s_brev_b64	64	c0	be8a0c0c
+s_cmov_b32	64	c0	be8a050c
+s_cmov_b64	64	c0	be8a060c
+s_cmovk_i32	64	c0	b10a0000
+s_cmovk_i32	64	c0	b10a0001
+s_cmovk_i32	64	c0	b10a0020
+s_cmovk_i32	64	c0	b10a7fff
+s_cmovk_i32	64	c0	b10a8000
+s_cmovk_i32	64	c0	b10aff80
+s_cmovk_i32	64	c0	b10affff
+s_cmp_eq_i32	64	c0	bf000e0c
+s_cmp_eq_u32	64	c0	bf060e0c
+s_cmp_eq_u64	64	c0	bf120e0c
+s_cmp_ge_i32	64	c0	bf030e0c
+s_cmp_ge_u32	64	c0	bf090e0c
+s_cmp_gt_i32	64	c0	bf020e0c
+s_cmp_gt_u32	64	c0	bf080e0c
+s_cmp_le_i32	64	c0	bf050e0c
+s_cmp_le_u32	64	c0	bf0b0e0c
+s_cmp_lg_i32	64	c0	bf010e0c
+s_cmp_lg_u32	64	c0	bf070e0c
+s_cmp_lg_u64	64	c0	bf130e0c
+s_cmp_lt_i32	64	c0	bf040e0c
+s_cmp_lt_u32	64	c0	bf0a0e0c
+s_cmpk_eq_i32	64	c0	b18a0000
+s_cmpk_eq_i32	64	c0	b18a0001
+s_cmpk_eq_i32	64	c0	b18a0020
+s_cmpk_eq_i32	64	c0	b18a7fff
+s_cmpk_eq_i32	64	c0	b18a8000
+s_cmpk_eq_i32	64	c0	b18aff80
+s_cmpk_eq_i32	64	c0	b18affff
+s_cmpk_eq_u32	64	c0	b48a0000
+s_cmpk_eq_u32	64	c0	b48a0001
+s_cmpk_eq_u32	64	c0	b48a0020
+s_cmpk_eq_u32	64	c0	b48a7fff
+s_cmpk_eq_u32	64	c0	b48a8000
+s_cmpk_eq_u32	64	c0	b48aff80
+s_cmpk_eq_u32	64	c0	b48affff
+s_cmpk_ge_i32	64	c0	b30a0000
+s_cmpk_ge_i32	64	c0	b30a0001
+s_cmpk_ge_i32	64	c0	b30a0020
+s_cmpk_ge_i32	64	c0	b30a7fff
+s_cmpk_ge_i32	64	c0	b30a8000
+s_cmpk_ge_i32	64	c0	b30aff80
+s_cmpk_ge_i32	64	c0	b30affff
+s_cmpk_ge_u32	64	c0	b60a0000
+s_cmpk_ge_u32	64	c0	b60a0001
+s_cmpk_ge_u32	64	c0	b60a0020
+s_cmpk_ge_u32	64	c0	b60a7fff
+s_cmpk_ge_u32	64	c0	b60a8000
+s_cmpk_ge_u32	64	c0	b60aff80
+s_cmpk_ge_u32	64	c0	b60affff
+s_cmpk_gt_i32	64	c0	b28a0000
+s_cmpk_gt_i32	64	c0	b28a0001
+s_cmpk_gt_i32	64	c0	b28a0020
+s_cmpk_gt_i32	64	c0	b28a7fff
+s_cmpk_gt_i32	64	c0	b28a8000
+s_cmpk_gt_i32	64	c0	b28aff80
+s_cmpk_gt_i32	64	c0	b28affff
+s_cmpk_gt_u32	64	c0	b58a0000
+s_cmpk_gt_u32	64	c0	b58a0001
+s_cmpk_gt_u32	64	c0	b58a0020
+s_cmpk_gt_u32	64	c0	b58a7fff
+s_cmpk_gt_u32	64	c0	b58a8000
+s_cmpk_gt_u32	64	c0	b58aff80
+s_cmpk_gt_u32	64	c0	b58affff
+s_cmpk_le_i32	64	c0	b40a0000
+s_cmpk_le_i32	64	c0	b40a0001
+s_cmpk_le_i32	64	c0	b40a0020
+s_cmpk_le_i32	64	c0	b40a7fff
+s_cmpk_le_i32	64	c0	b40a8000
+s_cmpk_le_i32	64	c0	b40aff80
+s_cmpk_le_i32	64	c0	b40affff
+s_cmpk_le_u32	64	c0	b70a0000
+s_cmpk_le_u32	64	c0	b70a0001
+s_cmpk_le_u32	64	c0	b70a0020
+s_cmpk_le_u32	64	c0	b70a7fff
+s_cmpk_le_u32	64	c0	b70a8000
+s_cmpk_le_u32	64	c0	b70aff80
+s_cmpk_le_u32	64	c0	b70affff
+s_cmpk_lg_i32	64	c0	b20a0000
+s_cmpk_lg_i32	64	c0	b20a0001
+s_cmpk_lg_i32	64	c0	b20a0020
+s_cmpk_lg_i32	64	c0	b20a7fff
+s_cmpk_lg_i32	64	c0	b20a8000
+s_cmpk_lg_i32	64	c0	b20aff80
+s_cmpk_lg_i32	64	c0	b20affff
+s_cmpk_lg_u32	64	c0	b50a0000
+s_cmpk_lg_u32	64	c0	b50a0001
+s_cmpk_lg_u32	64	c0	b50a0020
+s_cmpk_lg_u32	64	c0	b50a7fff
+s_cmpk_lg_u32	64	c0	b50a8000
+s_cmpk_lg_u32	64	c0	b50aff80
+s_cmpk_lg_u32	64	c0	b50affff
+s_cmpk_lt_i32	64	c0	b38a0000
+s_cmpk_lt_i32	64	c0	b38a0001
+s_cmpk_lt_i32	64	c0	b38a0020
+s_cmpk_lt_i32	64	c0	b38a7fff
+s_cmpk_lt_i32	64	c0	b38a8000
+s_cmpk_lt_i32	64	c0	b38aff80
+s_cmpk_lt_i32	64	c0	b38affff
+s_cmpk_lt_u32	64	c0	b68a0000
+s_cmpk_lt_u32	64	c0	b68a0001
+s_cmpk_lt_u32	64	c0	b68a0020
+s_cmpk_lt_u32	64	c0	b68a7fff
+s_cmpk_lt_u32	64	c0	b68a8000
+s_cmpk_lt_u32	64	c0	b68aff80
+s_cmpk_lt_u32	64	c0	b68affff
+s_cselect_b32	64	c0	850a0e0c
+s_cselect_b64	64	c0	858a0e0c
+s_ff0_i32_b32	64	c0	be8a110c
+s_ff0_i32_b64	64	c0	be8a120c
+s_ff1_i32_b32	64	c0	be8a130c
+s_ff1_i32_b64	64	c0	be8a140c
+s_flbit_i32	64	c0	be8a170c
+s_flbit_i32_b32	64	c0	be8a150c
+s_flbit_i32_b64	64	c0	be8a160c
+s_flbit_i32_i64	64	c0	be8a180c
+s_getreg_b32	64	c0	b90a0881
+s_getreg_b32	64	c0	b90af801
+s_lshl1_add_u32	64	c0	970a0e0c
+s_lshl2_add_u32	64	c0	978a0e0c
+s_lshl3_add_u32	64	c0	980a0e0c
+s_lshl4_add_u32	64	c0	988a0e0c
+s_lshl_b32	64	c0	8f0a0e0c
+s_lshl_b64	64	c0	8f8a0e0c
+s_lshr_b32	64	c0	900a0e0c
+s_lshr_b64	64	c0	908a0e0c
+s_max_i32	64	c0	840a0e0c
+s_max_u32	64	c0	848a0e0c
+s_min_i32	64	c0	830a0e0c
+s_min_u32	64	c0	838a0e0c
+s_mov_b32	64	c0	be8a030c
+s_mov_b64	64	c0	be8a040c
+s_movk_i32	64	c0	b00a0000
+s_movk_i32	64	c0	b00a0001
+s_movk_i32	64	c0	b00a0020
+s_movk_i32	64	c0	b00a7fff
+s_movk_i32	64	c0	b00a8000
+s_movk_i32	64	c0	b00aff80
+s_movk_i32	64	c0	b00affff
+s_mul_hi_i32	64	c0	9b0a0e0c
+s_mul_hi_u32	64	c0	9a8a0e0c
+s_mul_i32	64	c0	930a0e0c
+s_mulk_i32	64	c0	b80a0000
+s_mulk_i32	64	c0	b80a0001
+s_mulk_i32	64	c0	b80a0020
+s_mulk_i32	64	c0	b80a7fff
+s_mulk_i32	64	c0	b80a8000
+s_mulk_i32	64	c0	b80aff80
+s_mulk_i32	64	c0	b80affff
+s_nand_b32	64	c0	8c0a0e0c
+s_nand_b64	64	c0	8c8a0e0c
+s_nand_saveexec_b32	64	c0	be8a410c
+s_nand_saveexec_b64	64	c0	be8a290c
+s_nor_b32	64	c0	8d0a0e0c
+s_nor_b64	64	c0	8d8a0e0c
+s_nor_saveexec_b32	64	c0	be8a420c
+s_nor_saveexec_b64	64	c0	be8a2a0c
+s_not_b32	64	c0	be8a070c
+s_not_b64	64	c0	be8a080c
+s_or_b32	64	c0	880a0e0c
+s_or_b64	64	c0	888a0e0c
+s_or_saveexec_b32	64	c0	be8a3d0c
+s_or_saveexec_b64	64	c0	be8a250c
+s_orn1_saveexec_b32	64	c0	be8a450c
+s_orn1_saveexec_b64	64	c0	be8a380c
+s_orn2_b32	64	c0	8b0a0e0c
+s_orn2_b64	64	c0	8b8a0e0c
+s_orn2_saveexec_b32	64	c0	be8a400c
+s_orn2_saveexec_b64	64	c0	be8a280c
+s_pack_hh_b32_b16	64	c0	9a0a0e0c
+s_pack_lh_b32_b16	64	c0	998a0e0c
+s_pack_ll_b32_b16	64	c0	990a0e0c
+s_quadmask_b32	64	c0	be8a2c0c
+s_quadmask_b64	64	c0	be8a2d0c
+s_setreg_b32	64	c0	b98a0881
+s_setreg_b32	64	c0	b98af801
+s_sext_i32_i16	64	c0	be8a1a0c
+s_sext_i32_i8	64	c0	be8a190c
+s_sub_i32	64	c0	818a0e0c
+s_sub_u32	64	c0	808a0e0c
+s_subb_u32	64	c0	828a0e0c
+s_wqm_b32	64	c0	be8a090c
+s_wqm_b64	64	c0	be8a0a0c
+s_xnor_b32	64	c0	8e0a0e0c
+s_xnor_b64	64	c0	8e8a0e0c
+s_xnor_saveexec_b32	64	c0	be8a430c
+s_xnor_saveexec_b64	64	c0	be8a2b0c
+s_xor_b32	64	c0	890a0e0c
+s_xor_b64	64	c0	898a0e0c
+s_xor_saveexec_b32	64	c0	be8a3e0c
+s_xor_saveexec_b64	64	c0	be8a260c
+v_add3_u32	64	c0	d76d000c 04220d04
+v_add_co_ci_u32	64	c0	50180d04
+v_add_co_u32	64	c0	d70f0a0c 04220d04
+v_add_f16	64	c0	64180d04
+v_add_f16	64	cc	64180d04
+v_add_f16	64	cf	64180d04
+v_add_f16 abs	64	c0	d532030c 00020d04
+v_add_f16 abs	64	cc	d532030c 00020d04
+v_add_f16 abs	64	cf	d532030c 00020d04
+v_add_f16 clamp	64	c0	d532800c 00020d04
+v_add_f16 clamp	64	cc	d532800c 00020d04
+v_add_f16 clamp	64	cf	d532800c 00020d04
+v_add_f16 neg	64	c0	d532000c 60020d04
+v_add_f16 neg	64	cc	d532000c 60020d04
+v_add_f16 neg	64	cf	d532000c 60020d04
+v_add_f16 omod	64	c0	d532000c 08020d04
+v_add_f16 omod	64	c0	d532000c 18020d04
+v_add_f16 omod	64	cc	d532000c 08020d04
+v_add_f16 omod	64	cc	d532000c 18020d04
+v_add_f16 omod	64	cf	d532000c 08020d04
+v_add_f16 omod	64	cf	d532000c 18020d04
+v_add_f32	64	c0	06180d04
+v_add_f32	64	cc	06180d04
+v_add_f32	64	cf	06180d04
+v_add_f32 abs	64	c0	d503030c 00020d04
+v_add_f32 abs	64	cc	d503030c 00020d04
+v_add_f32 abs	64	cf	d503030c 00020d04
+v_add_f32 clamp	64	c0	d503800c 00020d04
+v_add_f32 clamp	64	cc	d503800c 00020d04
+v_add_f32 clamp	64	cf	d503800c 00020d04
+v_add_f32 neg	64	c0	d503000c 60020d04
+v_add_f32 neg	64	cc	d503000c 60020d04
+v_add_f32 neg	64	cf	d503000c 60020d04
+v_add_f32 omod	64	c0	d503000c 08020d04
+v_add_f32 omod	64	c0	d503000c 18020d04
+v_add_f32 omod	64	cc	d503000c 08020d04
+v_add_f32 omod	64	cc	d503000c 18020d04
+v_add_f32 omod	64	cf	d503000c 08020d04
+v_add_f32 omod	64	cf	d503000c 18020d04
+v_add_f64	64	c0	d564000c 04220d04
+v_add_f64	64	cc	d564000c 04220d04
+v_add_f64	64	cf	d564000c 04220d04
+v_add_f64 abs	64	c0	d564030c 04220d04
+v_add_f64 abs	64	cc	d564030c 04220d04
+v_add_f64 abs	64	cf	d564030c 04220d04
+v_add_f64 clamp	64	c0	d564800c 04220d04
+v_add_f64 clamp	64	cc	d564800c 04220d04
+v_add_f64 clamp	64	cf	d564800c 04220d04
+v_add_f64 neg	64	c0	d564000c 64220d04
+v_add_f64 neg	64	cc	d564000c 64220d04
+v_add_f64 neg	64	cf	d564000c 64220d04
+v_add_f64 omod	64	c0	d564000c 0c220d04
+v_add_f64 omod	64	c0	d564000c 1c220d04
+v_add_f64 omod	64	cc	d564000c 0c220d04
+v_add_f64 omod	64	cc	d564000c 1c220d04
+v_add_f64 omod	64	cf	d564000c 0c220d04
+v_add_f64 omod	64	cf	d564000c 1c220d04
+v_add_lshl_u32	64	c0	d747000c 04220d04
+v_add_nc_i16	64	c0	d70d000c 04220d04
+v_add_nc_i32	64	c0	d77f000c 04220d04
+v_add_nc_u16	64	c0	d703000c 04220d04
+v_add_nc_u32	64	c0	4a180d04
+v_alignbit_b32	64	c0	d54e000c 04220d04
+v_alignbyte_b32	64	c0	d54f000c 04220d04
+v_and_b32	64	c0	36180d04
+v_and_or_b32	64	c0	d771000c 04220d04
+v_ashrrev_i16	64	c0	d708000c 04220d04
+v_ashrrev_i32	64	c0	30180d04
+v_ashrrev_i64	64	c0	d701000c 04220d04
+v_bcnt_u32_b32	64	c0	d764000c 04220d04
+v_bfe_i32	64	c0	d549000c 04220d04
+v_bfe_u32	64	c0	d548000c 04220d04
+v_bfi_b32	64	c0	d54a000c 04220d04
+v_bfm_b32	64	c0	d763000c 04220d04
+v_bfrev_b32	64	c0	7e187104
+v_ceil_f16	64	c0	7e18b904
+v_ceil_f16	64	cc	7e18b904
+v_ceil_f16	64	cf	7e18b904
+v_ceil_f16 abs	64	c0	d5dc010c 00000104
+v_ceil_f16 abs	64	cc	d5dc010c 00000104
+v_ceil_f16 abs	64	cf	d5dc010c 00000104
+v_ceil_f16 clamp	64	c0	d5dc800c 00000104
+v_ceil_f16 clamp	64	cc	d5dc800c 00000104
+v_ceil_f16 clamp	64	cf	d5dc800c 00000104
+v_ceil_f16 neg	64	c0	d5dc000c 20000104
+v_ceil_f16 neg	64	cc	d5dc000c 20000104
+v_ceil_f16 neg	64	cf	d5dc000c 20000104
+v_ceil_f16 omod	64	c0	d5dc000c 08000104
+v_ceil_f16 omod	64	c0	d5dc000c 18000104
+v_ceil_f16 omod	64	cc	d5dc000c 08000104
+v_ceil_f16 omod	64	cc	d5dc000c 18000104
+v_ceil_f16 omod	64	cf	d5dc000c 08000104
+v_ceil_f16 omod	64	cf	d5dc000c 18000104
+v_ceil_f32	64	c0	7e184504
+v_ceil_f32	64	cc	7e184504
+v_ceil_f32	64	cf	7e184504
+v_ceil_f32 abs	64	c0	d5a2010c 00000104
+v_ceil_f32 abs	64	cc	d5a2010c 00000104
+v_ceil_f32 abs	64	cf	d5a2010c 00000104
+v_ceil_f32 clamp	64	c0	d5a2800c 00000104
+v_ceil_f32 clamp	64	cc	d5a2800c 00000104
+v_ceil_f32 clamp	64	cf	d5a2800c 00000104
+v_ceil_f32 neg	64	c0	d5a2000c 20000104
+v_ceil_f32 neg	64	cc	d5a2000c 20000104
+v_ceil_f32 neg	64	cf	d5a2000c 20000104
+v_ceil_f32 omod	64	c0	d5a2000c 08000104
+v_ceil_f32 omod	64	c0	d5a2000c 18000104
+v_ceil_f32 omod	64	cc	d5a2000c 08000104
+v_ceil_f32 omod	64	cc	d5a2000c 18000104
+v_ceil_f32 omod	64	cf	d5a2000c 08000104
+v_ceil_f32 omod	64	cf	d5a2000c 18000104
+v_ceil_f64	64	c0	7e183104
+v_ceil_f64	64	cc	7e183104
+v_ceil_f64	64	cf	7e183104
+v_ceil_f64 abs	64	c0	d598010c 00000104
+v_ceil_f64 abs	64	cc	d598010c 00000104
+v_ceil_f64 abs	64	cf	d598010c 00000104
+v_ceil_f64 clamp	64	c0	d598800c 00000104
+v_ceil_f64 clamp	64	cc	d598800c 00000104
+v_ceil_f64 clamp	64	cf	d598800c 00000104
+v_ceil_f64 neg	64	c0	d598000c 20000104
+v_ceil_f64 neg	64	cc	d598000c 20000104
+v_ceil_f64 neg	64	cf	d598000c 20000104
+v_ceil_f64 omod	64	c0	d598000c 08000104
+v_ceil_f64 omod	64	c0	d598000c 18000104
+v_ceil_f64 omod	64	cc	d598000c 08000104
+v_ceil_f64 omod	64	cc	d598000c 18000104
+v_ceil_f64 omod	64	cf	d598000c 08000104
+v_ceil_f64 omod	64	cf	d598000c 18000104
+v_cmp_class_f16	64	c0	7d1e0d04
+v_cmp_class_f16	64	cc	7d1e0d04
+v_cmp_class_f16	64	cf	7d1e0d04
+v_cmp_class_f16 abs	64	c0	d48f010a 00020d04
+v_cmp_class_f16 abs	64	cc	d48f010a 00020d04
+v_cmp_class_f16 abs	64	cf	d48f010a 00020d04
+v_cmp_class_f16 neg	64	c0	d48f000a 20020d04
+v_cmp_class_f16 neg	64	cc	d48f000a 20020d04
+v_cmp_class_f16 neg	64	cf	d48f000a 20020d04
+v_cmp_class_f32	64	c0	7d100d04
+v_cmp_class_f32	64	cc	7d100d04
+v_cmp_class_f32	64	cf	7d100d04
+v_cmp_class_f32 abs	64	c0	d488010a 00020d04
+v_cmp_class_f32 abs	64	cc	d488010a 00020d04
+v_cmp_class_f32 abs	64	cf	d488010a 00020d04
+v_cmp_class_f32 neg	64	c0	d488000a 20020d04
+v_cmp_class_f32 neg	64	cc	d488000a 20020d04
+v_cmp_class_f32 neg	64	cf	d488000a 20020d04
+v_cmp_class_f64	64	c0	7d500d04
+v_cmp_class_f64	64	cc	7d500d04
+v_cmp_class_f64	64	cf	7d500d04
+v_cmp_class_f64 abs	64	c0	d4a8010a 00020d04
+v_cmp_class_f64 abs	64	cc	d4a8010a 00020d04
+v_cmp_class_f64 abs	64	cf	d4a8010a 00020d04
+v_cmp_class_f64 neg	64	c0	d4a8000a 20020d04
+v_cmp_class_f64 neg	64	cc	d4a8000a 20020d04
+v_cmp_class_f64 neg	64	cf	d4a8000a 20020d04
+v_cmp_eq_f16	64	c0	7d940d04
+v_cmp_eq_f16	64	cc	7d940d04
+v_cmp_eq_f16	64	cf	7d940d04
+v_cmp_eq_f16 abs	64	c0	d4ca030a 00020d04
+v_cmp_eq_f16 abs	64	cc	d4ca030a 00020d04
+v_cmp_eq_f16 abs	64	cf	d4ca030a 00020d04
+v_cmp_eq_f16 neg	64	c0	d4ca000a 60020d04
+v_cmp_eq_f16 neg	64	cc	d4ca000a 60020d04
+v_cmp_eq_f16 neg	64	cf	d4ca000a 60020d04
+v_cmp_eq_f32	64	c0	7c040d04
+v_cmp_eq_f32	64	cc	7c040d04
+v_cmp_eq_f32	64	cf	7c040d04
+v_cmp_eq_f32 abs	64	c0	d402030a 00020d04
+v_cmp_eq_f32 abs	64	cc	d402030a 00020d04
+v_cmp_eq_f32 abs	64	cf	d402030a 00020d04
+v_cmp_eq_f32 neg	64	c0	d402000a 60020d04
+v_cmp_eq_f32 neg	64	cc	d402000a 60020d04
+v_cmp_eq_f32 neg	64	cf	d402000a 60020d04
+v_cmp_eq_f64	64	c0	7c440d04
+v_cmp_eq_f64	64	cc	7c440d04
+v_cmp_eq_f64	64	cf	7c440d04
+v_cmp_eq_f64 abs	64	c0	d422030a 00020d04
+v_cmp_eq_f64 abs	64	cc	d422030a 00020d04
+v_cmp_eq_f64 abs	64	cf	d422030a 00020d04
+v_cmp_eq_f64 neg	64	c0	d422000a 60020d04
+v_cmp_eq_f64 neg	64	cc	d422000a 60020d04
+v_cmp_eq_f64 neg	64	cf	d422000a 60020d04
+v_cmp_eq_i16	64	c0	7d140d04
+v_cmp_eq_i32	64	c0	7d040d04
+v_cmp_eq_i64	64	c0	7d440d04
+v_cmp_eq_u16	64	c0	7d540d04
+v_cmp_eq_u32	64	c0	7d840d04
+v_cmp_eq_u64	64	c0	7dc40d04
+v_cmp_f_f16	64	c0	7d900d04
+v_cmp_f_f16	64	cc	7d900d04
+v_cmp_f_f16	64	cf	7d900d04
+v_cmp_f_f16 abs	64	c0	d4c8030a 00020d04
+v_cmp_f_f16 abs	64	cc	d4c8030a 00020d04
+v_cmp_f_f16 abs	64	cf	d4c8030a 00020d04
+v_cmp_f_f16 neg	64	c0	d4c8000a 60020d04
+v_cmp_f_f16 neg	64	cc	d4c8000a 60020d04
+v_cmp_f_f16 neg	64	cf	d4c8000a 60020d04
+v_cmp_f_f32	64	c0	7c000d04
+v_cmp_f_f32	64	cc	7c000d04
+v_cmp_f_f32	64	cf	7c000d04
+v_cmp_f_f32 abs	64	c0	d400030a 00020d04
+v_cmp_f_f32 abs	64	cc	d400030a 00020d04
+v_cmp_f_f32 abs	64	cf	d400030a 00020d04
+v_cmp_f_f32 neg	64	c0	d400000a 60020d04
+v_cmp_f_f32 neg	64	cc	d400000a 60020d04
+v_cmp_f_f32 neg	64	cf	d400000a 60020d04
+v_cmp_f_f64	64	c0	7c400d04
+v_cmp_f_f64	64	cc	7c400d04
+v_cmp_f_f64	64	cf	7c400d04
+v_cmp_f_f64 abs	64	c0	d420030a 00020d04
+v_cmp_f_f64 abs	64	cc	d420030a 00020d04
+v_cmp_f_f64 abs	64	cf	d420030a 00020d04
+v_cmp_f_f64 neg	64	c0	d420000a 60020d04
+v_cmp_f_f64 neg	64	cc	d420000a 60020d04
+v_cmp_f_f64 neg	64	cf	d420000a 60020d04
+v_cmp_f_i32	64	c0	7d000d04
+v_cmp_f_i64	64	c0	7d400d04
+v_cmp_f_u32	64	c0	7d800d04
+v_cmp_f_u64	64	c0	7dc00d04
+v_cmp_ge_f16	64	c0	7d9c0d04
+v_cmp_ge_f16	64	cc	7d9c0d04
+v_cmp_ge_f16	64	cf	7d9c0d04
+v_cmp_ge_f16 abs	64	c0	d4ce030a 00020d04
+v_cmp_ge_f16 abs	64	cc	d4ce030a 00020d04
+v_cmp_ge_f16 abs	64	cf	d4ce030a 00020d04
+v_cmp_ge_f16 neg	64	c0	d4ce000a 60020d04
+v_cmp_ge_f16 neg	64	cc	d4ce000a 60020d04
+v_cmp_ge_f16 neg	64	cf	d4ce000a 60020d04
+v_cmp_ge_f32	64	c0	7c0c0d04
+v_cmp_ge_f32	64	cc	7c0c0d04
+v_cmp_ge_f32	64	cf	7c0c0d04
+v_cmp_ge_f32 abs	64	c0	d406030a 00020d04
+v_cmp_ge_f32 abs	64	cc	d406030a 00020d04
+v_cmp_ge_f32 abs	64	cf	d406030a 00020d04
+v_cmp_ge_f32 neg	64	c0	d406000a 60020d04
+v_cmp_ge_f32 neg	64	cc	d406000a 60020d04
+v_cmp_ge_f32 neg	64	cf	d406000a 60020d04
+v_cmp_ge_f64	64	c0	7c4c0d04
+v_cmp_ge_f64	64	cc	7c4c0d04
+v_cmp_ge_f64	64	cf	7c4c0d04
+v_cmp_ge_f64 abs	64	c0	d426030a 00020d04
+v_cmp_ge_f64 abs	64	cc	d426030a 00020d04
+v_cmp_ge_f64 abs	64	cf	d426030a 00020d04
+v_cmp_ge_f64 neg	64	c0	d426000a 60020d04
+v_cmp_ge_f64 neg	64	cc	d426000a 60020d04
+v_cmp_ge_f64 neg	64	cf	d426000a 60020d04
+v_cmp_ge_i16	64	c0	7d1c0d04
+v_cmp_ge_i32	64	c0	7d0c0d04
+v_cmp_ge_i64	64	c0	7d4c0d04
+v_cmp_ge_u16	64	c0	7d5c0d04
+v_cmp_ge_u32	64	c0	7d8c0d04
+v_cmp_ge_u64	64	c0	7dcc0d04
+v_cmp_gt_f16	64	c0	7d980d04
+v_cmp_gt_f16	64	cc	7d980d04
+v_cmp_gt_f16	64	cf	7d980d04
+v_cmp_gt_f16 abs	64	c0	d4cc030a 00020d04
+v_cmp_gt_f16 abs	64	cc	d4cc030a 00020d04
+v_cmp_gt_f16 abs	64	cf	d4cc030a 00020d04
+v_cmp_gt_f16 neg	64	c0	d4cc000a 60020d04
+v_cmp_gt_f16 neg	64	cc	d4cc000a 60020d04
+v_cmp_gt_f16 neg	64	cf	d4cc000a 60020d04
+v_cmp_gt_f32	64	c0	7c080d04
+v_cmp_gt_f32	64	cc	7c080d04
+v_cmp_gt_f32	64	cf	7c080d04
+v_cmp_gt_f32 abs	64	c0	d404030a 00020d04
+v_cmp_gt_f32 abs	64	cc	d404030a 00020d04
+v_cmp_gt_f32 abs	64	cf	d404030a 00020d04
+v_cmp_gt_f32 neg	64	c0	d404000a 60020d04
+v_cmp_gt_f32 neg	64	cc	d404000a 60020d04
+v_cmp_gt_f32 neg	64	cf	d404000a 60020d04
+v_cmp_gt_f64	64	c0	7c480d04
+v_cmp_gt_f64	64	cc	7c480d04
+v_cmp_gt_f64	64	cf	7c480d04
+v_cmp_gt_f64 abs	64	c0	d424030a 00020d04
+v_cmp_gt_f64 abs	64	cc	d424030a 00020d04
+v_cmp_gt_f64 abs	64	cf	d424030a 00020d04
+v_cmp_gt_f64 neg	64	c0	d424000a 60020d04
+v_cmp_gt_f64 neg	64	cc	d424000a 60020d04
+v_cmp_gt_f64 neg	64	cf	d424000a 60020d04
+v_cmp_gt_i16	64	c0	7d180d04
+v_cmp_gt_i32	64	c0	7d080d04
+v_cmp_gt_i64	64	c0	7d480d04
+v_cmp_gt_u16	64	c0	7d580d04
+v_cmp_gt_u32	64	c0	7d880d04
+v_cmp_gt_u64	64	c0	7dc80d04
+v_cmp_le_f16	64	c0	7d960d04
+v_cmp_le_f16	64	cc	7d960d04
+v_cmp_le_f16	64	cf	7d960d04
+v_cmp_le_f16 abs	64	c0	d4cb030a 00020d04
+v_cmp_le_f16 abs	64	cc	d4cb030a 00020d04
+v_cmp_le_f16 abs	64	cf	d4cb030a 00020d04
+v_cmp_le_f16 neg	64	c0	d4cb000a 60020d04
+v_cmp_le_f16 neg	64	cc	d4cb000a 60020d04
+v_cmp_le_f16 neg	64	cf	d4cb000a 60020d04
+v_cmp_le_f32	64	c0	7c060d04
+v_cmp_le_f32	64	cc	7c060d04
+v_cmp_le_f32	64	cf	7c060d04
+v_cmp_le_f32 abs	64	c0	d403030a 00020d04
+v_cmp_le_f32 abs	64	cc	d403030a 00020d04
+v_cmp_le_f32 abs	64	cf	d403030a 00020d04
+v_cmp_le_f32 neg	64	c0	d403000a 60020d04
+v_cmp_le_f32 neg	64	cc	d403000a 60020d04
+v_cmp_le_f32 neg	64	cf	d403000a 60020d04
+v_cmp_le_f64	64	c0	7c460d04
+v_cmp_le_f64	64	cc	7c460d04
+v_cmp_le_f64	64	cf	7c460d04
+v_cmp_le_f64 abs	64	c0	d423030a 00020d04
+v_cmp_le_f64 abs	64	cc	d423030a 00020d04
+v_cmp_le_f64 abs	64	cf	d423030a 00020d04
+v_cmp_le_f64 neg	64	c0	d423000a 60020d04
+v_cmp_le_f64 neg	64	cc	d423000a 60020d04
+v_cmp_le_f64 neg	64	cf	d423000a 60020d04
+v_cmp_le_i16	64	c0	7d160d04
+v_cmp_le_i32	64	c0	7d060d04
+v_cmp_le_i64	64	c0	7d460d04
+v_cmp_le_u16	64	c0	7d560d04
+v_cmp_le_u32	64	c0	7d860d04
+v_cmp_le_u64	64	c0	7dc60d04
+v_cmp_lg_f16	64	c0	7d9a0d04
+v_cmp_lg_f16	64	cc	7d9a0d04
+v_cmp_lg_f16	64	cf	7d9a0d04
+v_cmp_lg_f16 abs	64	c0	d4cd030a 00020d04
+v_cmp_lg_f16 abs	64	cc	d4cd030a 00020d04
+v_cmp_lg_f16 abs	64	cf	d4cd030a 00020d04
+v_cmp_lg_f16 neg	64	c0	d4cd000a 60020d04
+v_cmp_lg_f16 neg	64	cc	d4cd000a 60020d04
+v_cmp_lg_f16 neg	64	cf	d4cd000a 60020d04
+v_cmp_lg_f32	64	c0	7c0a0d04
+v_cmp_lg_f32	64	cc	7c0a0d04
+v_cmp_lg_f32	64	cf	7c0a0d04
+v_cmp_lg_f32 abs	64	c0	d405030a 00020d04
+v_cmp_lg_f32 abs	64	cc	d405030a 00020d04
+v_cmp_lg_f32 abs	64	cf	d405030a 00020d04
+v_cmp_lg_f32 neg	64	c0	d405000a 60020d04
+v_cmp_lg_f32 neg	64	cc	d405000a 60020d04
+v_cmp_lg_f32 neg	64	cf	d405000a 60020d04
+v_cmp_lg_f64	64	c0	7c4a0d04
+v_cmp_lg_f64	64	cc	7c4a0d04
+v_cmp_lg_f64	64	cf	7c4a0d04
+v_cmp_lg_f64 abs	64	c0	d425030a 00020d04
+v_cmp_lg_f64 abs	64	cc	d425030a 00020d04
+v_cmp_lg_f64 abs	64	cf	d425030a 00020d04
+v_cmp_lg_f64 neg	64	c0	d425000a 60020d04
+v_cmp_lg_f64 neg	64	cc	d425000a 60020d04
+v_cmp_lg_f64 neg	64	cf	d425000a 60020d04
+v_cmp_lt_f16	64	c0	7d920d04
+v_cmp_lt_f16	64	cc	7d920d04
+v_cmp_lt_f16	64	cf	7d920d04
+v_cmp_lt_f16 abs	64	c0	d4c9030a 00020d04
+v_cmp_lt_f16 abs	64	cc	d4c9030a 00020d04
+v_cmp_lt_f16 abs	64	cf	d4c9030a 00020d04
+v_cmp_lt_f16 neg	64	c0	d4c9000a 60020d04
+v_cmp_lt_f16 neg	64	cc	d4c9000a 60020d04
+v_cmp_lt_f16 neg	64	cf	d4c9000a 60020d04
+v_cmp_lt_f32	64	c0	7c020d04
+v_cmp_lt_f32	64	cc	7c020d04
+v_cmp_lt_f32	64	cf	7c020d04
+v_cmp_lt_f32 abs	64	c0	d401030a 00020d04
+v_cmp_lt_f32 abs	64	cc	d401030a 00020d04
+v_cmp_lt_f32 abs	64	cf	d401030a 00020d04
+v_cmp_lt_f32 neg	64	c0	d401000a 60020d04
+v_cmp_lt_f32 neg	64	cc	d401000a 60020d04
+v_cmp_lt_f32 neg	64	cf	d401000a 60020d04
+v_cmp_lt_f64	64	c0	7c420d04
+v_cmp_lt_f64	64	cc	7c420d04
+v_cmp_lt_f64	64	cf	7c420d04
+v_cmp_lt_f64 abs	64	c0	d421030a 00020d04
+v_cmp_lt_f64 abs	64	cc	d421030a 00020d04
+v_cmp_lt_f64 abs	64	cf	d421030a 00020d04
+v_cmp_lt_f64 neg	64	c0	d421000a 60020d04
+v_cmp_lt_f64 neg	64	cc	d421000a 60020d04
+v_cmp_lt_f64 neg	64	cf	d421000a 60020d04
+v_cmp_lt_i16	64	c0	7d120d04
+v_cmp_lt_i32	64	c0	7d020d04
+v_cmp_lt_i64	64	c0	7d420d04
+v_cmp_lt_u16	64	c0	7d520d04
+v_cmp_lt_u32	64	c0	7d820d04
+v_cmp_lt_u64	64	c0	7dc20d04
+v_cmp_ne_i16	64	c0	7d1a0d04
+v_cmp_ne_i32	64	c0	7d0a0d04
+v_cmp_ne_i64	64	c0	7d4a0d04
+v_cmp_ne_u16	64	c0	7d5a0d04
+v_cmp_ne_u32	64	c0	7d8a0d04
+v_cmp_ne_u64	64	c0	7dca0d04
+v_cmp_neq_f16	64	c0	7dda0d04
+v_cmp_neq_f16	64	cc	7dda0d04
+v_cmp_neq_f16	64	cf	7dda0d04
+v_cmp_neq_f16 abs	64	c0	d4ed030a 00020d04
+v_cmp_neq_f16 abs	64	cc	d4ed030a 00020d04
+v_cmp_neq_f16 abs	64	cf	d4ed030a 00020d04
+v_cmp_neq_f16 neg	64	c0	d4ed000a 60020d04
+v_cmp_neq_f16 neg	64	cc	d4ed000a 60020d04
+v_cmp_neq_f16 neg	64	cf	d4ed000a 60020d04
+v_cmp_neq_f32	64	c0	7c1a0d04
+v_cmp_neq_f32	64	cc	7c1a0d04
+v_cmp_neq_f32	64	cf	7c1a0d04
+v_cmp_neq_f32 abs	64	c0	d40d030a 00020d04
+v_cmp_neq_f32 abs	64	cc	d40d030a 00020d04
+v_cmp_neq_f32 abs	64	cf	d40d030a 00020d04
+v_cmp_neq_f32 neg	64	c0	d40d000a 60020d04
+v_cmp_neq_f32 neg	64	cc	d40d000a 60020d04
+v_cmp_neq_f32 neg	64	cf	d40d000a 60020d04
+v_cmp_neq_f64	64	c0	7c5a0d04
+v_cmp_neq_f64	64	cc	7c5a0d04
+v_cmp_neq_f64	64	cf	7c5a0d04
+v_cmp_neq_f64 abs	64	c0	d42d030a 00020d04
+v_cmp_neq_f64 abs	64	cc	d42d030a 00020d04
+v_cmp_neq_f64 abs	64	cf	d42d030a 00020d04
+v_cmp_neq_f64 neg	64	c0	d42d000a 60020d04
+v_cmp_neq_f64 neg	64	cc	d42d000a 60020d04
+v_cmp_neq_f64 neg	64	cf	d42d000a 60020d04
+v_cmp_nge_f16	64	c0	7dd20d04
+v_cmp_nge_f16	64	cc	7dd20d04
+v_cmp_nge_f16	64	cf	7dd20d04
+v_cmp_nge_f16 abs	64	c0	d4e9030a 00020d04
+v_cmp_nge_f16 abs	64	cc	d4e9030a 00020d04
+v_cmp_nge_f16 abs	64	cf	d4e9030a 00020d04
+v_cmp_nge_f16 neg	64	c0	d4e9000a 60020d04
+v_cmp_nge_f16 neg	64	cc	d4e9000a 60020d04
+v_cmp_nge_f16 neg	64	cf	d4e9000a 60020d04
+v_cmp_nge_f32	64	c0	7c120d04
+v_cmp_nge_f32	64	cc	7c120d04
+v_cmp_nge_f32	64	cf	7c120d04
+v_cmp_nge_f32 abs	64	c0	d409030a 00020d04
+v_cmp_nge_f32 abs	64	cc	d409030a 00020d04
+v_cmp_nge_f32 abs	64	cf	d409030a 00020d04
+v_cmp_nge_f32 neg	64	c0	d409000a 60020d04
+v_cmp_nge_f32 neg	64	cc	d409000a 60020d04
+v_cmp_nge_f32 neg	64	cf	d409000a 60020d04
+v_cmp_nge_f64	64	c0	7c520d04
+v_cmp_nge_f64	64	cc	7c520d04
+v_cmp_nge_f64	64	cf	7c520d04
+v_cmp_nge_f64 abs	64	c0	d429030a 00020d04
+v_cmp_nge_f64 abs	64	cc	d429030a 00020d04
+v_cmp_nge_f64 abs	64	cf	d429030a 00020d04
+v_cmp_nge_f64 neg	64	c0	d429000a 60020d04
+v_cmp_nge_f64 neg	64	cc	d429000a 60020d04
+v_cmp_nge_f64 neg	64	cf	d429000a 60020d04
+v_cmp_ngt_f16	64	c0	7dd60d04
+v_cmp_ngt_f16	64	cc	7dd60d04
+v_cmp_ngt_f16	64	cf	7dd60d04
+v_cmp_ngt_f16 abs	64	c0	d4eb030a 00020d04
+v_cmp_ngt_f16 abs	64	cc	d4eb030a 00020d04
+v_cmp_ngt_f16 abs	64	cf	d4eb030a 00020d04
+v_cmp_ngt_f16 neg	64	c0	d4eb000a 60020d04
+v_cmp_ngt_f16 neg	64	cc	d4eb000a 60020d04
+v_cmp_ngt_f16 neg	64	cf	d4eb000a 60020d04
+v_cmp_ngt_f32	64	c0	7c160d04
+v_cmp_ngt_f32	64	cc	7c160d04
+v_cmp_ngt_f32	64	cf	7c160d04
+v_cmp_ngt_f32 abs	64	c0	d40b030a 00020d04
+v_cmp_ngt_f32 abs	64	cc	d40b030a 00020d04
+v_cmp_ngt_f32 abs	64	cf	d40b030a 00020d04
+v_cmp_ngt_f32 neg	64	c0	d40b000a 60020d04
+v_cmp_ngt_f32 neg	64	cc	d40b000a 60020d04
+v_cmp_ngt_f32 neg	64	cf	d40b000a 60020d04
+v_cmp_ngt_f64	64	c0	7c560d04
+v_cmp_ngt_f64	64	cc	7c560d04
+v_cmp_ngt_f64	64	cf	7c560d04
+v_cmp_ngt_f64 abs	64	c0	d42b030a 00020d04
+v_cmp_ngt_f64 abs	64	cc	d42b030a 00020d04
+v_cmp_ngt_f64 abs	64	cf	d42b030a 00020d04
+v_cmp_ngt_f64 neg	64	c0	d42b000a 60020d04
+v_cmp_ngt_f64 neg	64	cc	d42b000a 60020d04
+v_cmp_ngt_f64 neg	64	cf	d42b000a 60020d04
+v_cmp_nle_f16	64	c0	7dd80d04
+v_cmp_nle_f16	64	cc	7dd80d04
+v_cmp_nle_f16	64	cf	7dd80d04
+v_cmp_nle_f16 abs	64	c0	d4ec030a 00020d04
+v_cmp_nle_f16 abs	64	cc	d4ec030a 00020d04
+v_cmp_nle_f16 abs	64	cf	d4ec030a 00020d04
+v_cmp_nle_f16 neg	64	c0	d4ec000a 60020d04
+v_cmp_nle_f16 neg	64	cc	d4ec000a 60020d04
+v_cmp_nle_f16 neg	64	cf	d4ec000a 60020d04
+v_cmp_nle_f32	64	c0	7c180d04
+v_cmp_nle_f32	64	cc	7c180d04
+v_cmp_nle_f32	64	cf	7c180d04
+v_cmp_nle_f32 abs	64	c0	d40c030a 00020d04
+v_cmp_nle_f32 abs	64	cc	d40c030a 00020d04
+v_cmp_nle_f32 abs	64	cf	d40c030a 00020d04
+v_cmp_nle_f32 neg	64	c0	d40c000a 60020d04
+v_cmp_nle_f32 neg	64	cc	d40c000a 60020d04
+v_cmp_nle_f32 neg	64	cf	d40c000a 60020d04
+v_cmp_nle_f64	64	c0	7c580d04
+v_cmp_nle_f64	64	cc	7c580d04
+v_cmp_nle_f64	64	cf	7c580d04
+v_cmp_nle_f64 abs	64	c0	d42c030a 00020d04
+v_cmp_nle_f64 abs	64	cc	d42c030a 00020d04
+v_cmp_nle_f64 abs	64	cf	d42c030a 00020d04
+v_cmp_nle_f64 neg	64	c0	d42c000a 60020d04
+v_cmp_nle_f64 neg	64	cc	d42c000a 60020d04
+v_cmp_nle_f64 neg	64	cf	d42c000a 60020d04
+v_cmp_nlg_f16	64	c0	7dd40d04
+v_cmp_nlg_f16	64	cc	7dd40d04
+v_cmp_nlg_f16	64	cf	7dd40d04
+v_cmp_nlg_f16 abs	64	c0	d4ea030a 00020d04
+v_cmp_nlg_f16 abs	64	cc	d4ea030a 00020d04
+v_cmp_nlg_f16 abs	64	cf	d4ea030a 00020d04
+v_cmp_nlg_f16 neg	64	c0	d4ea000a 60020d04
+v_cmp_nlg_f16 neg	64	cc	d4ea000a 60020d04
+v_cmp_nlg_f16 neg	64	cf	d4ea000a 60020d04
+v_cmp_nlg_f32	64	c0	7c140d04
+v_cmp_nlg_f32	64	cc	7c140d04
+v_cmp_nlg_f32	64	cf	7c140d04
+v_cmp_nlg_f32 abs	64	c0	d40a030a 00020d04
+v_cmp_nlg_f32 abs	64	cc	d40a030a 00020d04
+v_cmp_nlg_f32 abs	64	cf	d40a030a 00020d04
+v_cmp_nlg_f32 neg	64	c0	d40a000a 60020d04
+v_cmp_nlg_f32 neg	64	cc	d40a000a 60020d04
+v_cmp_nlg_f32 neg	64	cf	d40a000a 60020d04
+v_cmp_nlg_f64	64	c0	7c540d04
+v_cmp_nlg_f64	64	cc	7c540d04
+v_cmp_nlg_f64	64	cf	7c540d04
+v_cmp_nlg_f64 abs	64	c0	d42a030a 00020d04
+v_cmp_nlg_f64 abs	64	cc	d42a030a 00020d04
+v_cmp_nlg_f64 abs	64	cf	d42a030a 00020d04
+v_cmp_nlg_f64 neg	64	c0	d42a000a 60020d04
+v_cmp_nlg_f64 neg	64	cc	d42a000a 60020d04
+v_cmp_nlg_f64 neg	64	cf	d42a000a 60020d04
+v_cmp_nlt_f16	64	c0	7ddc0d04
+v_cmp_nlt_f16	64	cc	7ddc0d04
+v_cmp_nlt_f16	64	cf	7ddc0d04
+v_cmp_nlt_f16 abs	64	c0	d4ee030a 00020d04
+v_cmp_nlt_f16 abs	64	cc	d4ee030a 00020d04
+v_cmp_nlt_f16 abs	64	cf	d4ee030a 00020d04
+v_cmp_nlt_f16 neg	64	c0	d4ee000a 60020d04
+v_cmp_nlt_f16 neg	64	cc	d4ee000a 60020d04
+v_cmp_nlt_f16 neg	64	cf	d4ee000a 60020d04
+v_cmp_nlt_f32	64	c0	7c1c0d04
+v_cmp_nlt_f32	64	cc	7c1c0d04
+v_cmp_nlt_f32	64	cf	7c1c0d04
+v_cmp_nlt_f32 abs	64	c0	d40e030a 00020d04
+v_cmp_nlt_f32 abs	64	cc	d40e030a 00020d04
+v_cmp_nlt_f32 abs	64	cf	d40e030a 00020d04
+v_cmp_nlt_f32 neg	64	c0	d40e000a 60020d04
+v_cmp_nlt_f32 neg	64	cc	d40e000a 60020d04
+v_cmp_nlt_f32 neg	64	cf	d40e000a 60020d04
+v_cmp_nlt_f64	64	c0	7c5c0d04
+v_cmp_nlt_f64	64	cc	7c5c0d04
+v_cmp_nlt_f64	64	cf	7c5c0d04
+v_cmp_nlt_f64 abs	64	c0	d42e030a 00020d04
+v_cmp_nlt_f64 abs	64	cc	d42e030a 00020d04
+v_cmp_nlt_f64 abs	64	cf	d42e030a 00020d04
+v_cmp_nlt_f64 neg	64	c0	d42e000a 60020d04
+v_cmp_nlt_f64 neg	64	cc	d42e000a 60020d04
+v_cmp_nlt_f64 neg	64	cf	d42e000a 60020d04
+v_cmp_o_f16	64	c0	7d9e0d04
+v_cmp_o_f16	64	cc	7d9e0d04
+v_cmp_o_f16	64	cf	7d9e0d04
+v_cmp_o_f16 abs	64	c0	d4cf030a 00020d04
+v_cmp_o_f16 abs	64	cc	d4cf030a 00020d04
+v_cmp_o_f16 abs	64	cf	d4cf030a 00020d04
+v_cmp_o_f16 neg	64	c0	d4cf000a 60020d04
+v_cmp_o_f16 neg	64	cc	d4cf000a 60020d04
+v_cmp_o_f16 neg	64	cf	d4cf000a 60020d04
+v_cmp_o_f32	64	c0	7c0e0d04
+v_cmp_o_f32	64	cc	7c0e0d04
+v_cmp_o_f32	64	cf	7c0e0d04
+v_cmp_o_f32 abs	64	c0	d407030a 00020d04
+v_cmp_o_f32 abs	64	cc	d407030a 00020d04
+v_cmp_o_f32 abs	64	cf	d407030a 00020d04
+v_cmp_o_f32 neg	64	c0	d407000a 60020d04
+v_cmp_o_f32 neg	64	cc	d407000a 60020d04
+v_cmp_o_f32 neg	64	cf	d407000a 60020d04
+v_cmp_o_f64	64	c0	7c4e0d04
+v_cmp_o_f64	64	cc	7c4e0d04
+v_cmp_o_f64	64	cf	7c4e0d04
+v_cmp_o_f64 abs	64	c0	d427030a 00020d04
+v_cmp_o_f64 abs	64	cc	d427030a 00020d04
+v_cmp_o_f64 abs	64	cf	d427030a 00020d04
+v_cmp_o_f64 neg	64	c0	d427000a 60020d04
+v_cmp_o_f64 neg	64	cc	d427000a 60020d04
+v_cmp_o_f64 neg	64	cf	d427000a 60020d04
+v_cmp_t_i32	64	c0	7d0e0d04
+v_cmp_t_i64	64	c0	7d4e0d04
+v_cmp_t_u32	64	c0	7d8e0d04
+v_cmp_t_u64	64	c0	7dce0d04
+v_cmp_tru_f16	64	c0	7dde0d04
+v_cmp_tru_f16	64	cc	7dde0d04
+v_cmp_tru_f16	64	cf	7dde0d04
+v_cmp_tru_f16 abs	64	c0	d4ef030a 00020d04
+v_cmp_tru_f16 abs	64	cc	d4ef030a 00020d04
+v_cmp_tru_f16 abs	64	cf	d4ef030a 00020d04
+v_cmp_tru_f16 neg	64	c0	d4ef000a 60020d04
+v_cmp_tru_f16 neg	64	cc	d4ef000a 60020d04
+v_cmp_tru_f16 neg	64	cf	d4ef000a 60020d04
+v_cmp_tru_f32	64	c0	7c1e0d04
+v_cmp_tru_f32	64	cc	7c1e0d04
+v_cmp_tru_f32	64	cf	7c1e0d04
+v_cmp_tru_f32 abs	64	c0	d40f030a 00020d04
+v_cmp_tru_f32 abs	64	cc	d40f030a 00020d04
+v_cmp_tru_f32 abs	64	cf	d40f030a 00020d04
+v_cmp_tru_f32 neg	64	c0	d40f000a 60020d04
+v_cmp_tru_f32 neg	64	cc	d40f000a 60020d04
+v_cmp_tru_f32 neg	64	cf	d40f000a 60020d04
+v_cmp_tru_f64	64	c0	7c5e0d04
+v_cmp_tru_f64	64	cc	7c5e0d04
+v_cmp_tru_f64	64	cf	7c5e0d04
+v_cmp_tru_f64 abs	64	c0	d42f030a 00020d04
+v_cmp_tru_f64 abs	64	cc	d42f030a 00020d04
+v_cmp_tru_f64 abs	64	cf	d42f030a 00020d04
+v_cmp_tru_f64 neg	64	c0	d42f000a 60020d04
+v_cmp_tru_f64 neg	64	cc	d42f000a 60020d04
+v_cmp_tru_f64 neg	64	cf	d42f000a 60020d04
+v_cmp_u_f16	64	c0	7dd00d04
+v_cmp_u_f16	64	cc	7dd00d04
+v_cmp_u_f16	64	cf	7dd00d04
+v_cmp_u_f16 abs	64	c0	d4e8030a 00020d04
+v_cmp_u_f16 abs	64	cc	d4e8030a 00020d04
+v_cmp_u_f16 abs	64	cf	d4e8030a 00020d04
+v_cmp_u_f16 neg	64	c0	d4e8000a 60020d04
+v_cmp_u_f16 neg	64	cc	d4e8000a 60020d04
+v_cmp_u_f16 neg	64	cf	d4e8000a 60020d04
+v_cmp_u_f32	64	c0	7c100d04
+v_cmp_u_f32	64	cc	7c100d04
+v_cmp_u_f32	64	cf	7c100d04
+v_cmp_u_f32 abs	64	c0	d408030a 00020d04
+v_cmp_u_f32 abs	64	cc	d408030a 00020d04
+v_cmp_u_f32 abs	64	cf	d408030a 00020d04
+v_cmp_u_f32 neg	64	c0	d408000a 60020d04
+v_cmp_u_f32 neg	64	cc	d408000a 60020d04
+v_cmp_u_f32 neg	64	cf	d408000a 60020d04
+v_cmp_u_f64	64	c0	7c500d04
+v_cmp_u_f64	64	cc	7c500d04
+v_cmp_u_f64	64	cf	7c500d04
+v_cmp_u_f64 abs	64	c0	d428030a 00020d04
+v_cmp_u_f64 abs	64	cc	d428030a 00020d04
+v_cmp_u_f64 abs	64	cf	d428030a 00020d04
+v_cmp_u_f64 neg	64	c0	d428000a 60020d04
+v_cmp_u_f64 neg	64	cc	d428000a 60020d04
+v_cmp_u_f64 neg	64	cf	d428000a 60020d04
+v_cmpx_class_f16	64	c0	7d3e0d04
+v_cmpx_class_f16	64	cc	7d3e0d04
+v_cmpx_class_f16	64	cf	7d3e0d04
+v_cmpx_class_f16 abs	64	c0	d49f010a 00020d04
+v_cmpx_class_f16 abs	64	cc	d49f010a 00020d04
+v_cmpx_class_f16 abs	64	cf	d49f010a 00020d04
+v_cmpx_class_f16 neg	64	c0	d49f000a 20020d04
+v_cmpx_class_f16 neg	64	cc	d49f000a 20020d04
+v_cmpx_class_f16 neg	64	cf	d49f000a 20020d04
+v_cmpx_class_f32	64	c0	7d300d04
+v_cmpx_class_f32	64	cc	7d300d04
+v_cmpx_class_f32	64	cf	7d300d04
+v_cmpx_class_f32 abs	64	c0	d498010a 00020d04
+v_cmpx_class_f32 abs	64	cc	d498010a 00020d04
+v_cmpx_class_f32 abs	64	cf	d498010a 00020d04
+v_cmpx_class_f32 neg	64	c0	d498000a 20020d04
+v_cmpx_class_f32 neg	64	cc	d498000a 20020d04
+v_cmpx_class_f32 neg	64	cf	d498000a 20020d04
+v_cmpx_class_f64	64	c0	7d700d04
+v_cmpx_class_f64	64	cc	7d700d04
+v_cmpx_class_f64	64	cf	7d700d04
+v_cmpx_class_f64 abs	64	c0	d4b8010a 00020d04
+v_cmpx_class_f64 abs	64	cc	d4b8010a 00020d04
+v_cmpx_class_f64 abs	64	cf	d4b8010a 00020d04
+v_cmpx_class_f64 neg	64	c0	d4b8000a 20020d04
+v_cmpx_class_f64 neg	64	cc	d4b8000a 20020d04
+v_cmpx_class_f64 neg	64	cf	d4b8000a 20020d04
+v_cmpx_eq_f16	64	c0	7db40d04
+v_cmpx_eq_f16	64	cc	7db40d04
+v_cmpx_eq_f16	64	cf	7db40d04
+v_cmpx_eq_f16 abs	64	c0	d4da030a 00020d04
+v_cmpx_eq_f16 abs	64	cc	d4da030a 00020d04
+v_cmpx_eq_f16 abs	64	cf	d4da030a 00020d04
+v_cmpx_eq_f16 neg	64	c0	d4da000a 60020d04
+v_cmpx_eq_f16 neg	64	cc	d4da000a 60020d04
+v_cmpx_eq_f16 neg	64	cf	d4da000a 60020d04
+v_cmpx_eq_f32	64	c0	7c240d04
+v_cmpx_eq_f32	64	cc	7c240d04
+v_cmpx_eq_f32	64	cf	7c240d04
+v_cmpx_eq_f32 abs	64	c0	d412030a 00020d04
+v_cmpx_eq_f32 abs	64	cc	d412030a 00020d04
+v_cmpx_eq_f32 abs	64	cf	d412030a 00020d04
+v_cmpx_eq_f32 neg	64	c0	d412000a 60020d04
+v_cmpx_eq_f32 neg	64	cc	d412000a 60020d04
+v_cmpx_eq_f32 neg	64	cf	d412000a 60020d04
+v_cmpx_eq_f64	64	c0	7c640d04
+v_cmpx_eq_f64	64	cc	7c640d04
+v_cmpx_eq_f64	64	cf	7c640d04
+v_cmpx_eq_f64 abs	64	c0	d432030a 00020d04
+v_cmpx_eq_f64 abs	64	cc	d432030a 00020d04
+v_cmpx_eq_f64 abs	64	cf	d432030a 00020d04
+v_cmpx_eq_f64 neg	64	c0	d432000a 60020d04
+v_cmpx_eq_f64 neg	64	cc	d432000a 60020d04
+v_cmpx_eq_f64 neg	64	cf	d432000a 60020d04
+v_cmpx_eq_i16	64	c0	7d340d04
+v_cmpx_eq_i32	64	c0	7d240d04
+v_cmpx_eq_i64	64	c0	7d640d04
+v_cmpx_eq_u16	64	c0	7d740d04
+v_cmpx_eq_u32	64	c0	7da40d04
+v_cmpx_eq_u64	64	c0	7de40d04
+v_cmpx_f_f16	64	c0	7db00d04
+v_cmpx_f_f16	64	cc	7db00d04
+v_cmpx_f_f16	64	cf	7db00d04
+v_cmpx_f_f16 abs	64	c0	d4d8030a 00020d04
+v_cmpx_f_f16 abs	64	cc	d4d8030a 00020d04
+v_cmpx_f_f16 abs	64	cf	d4d8030a 00020d04
+v_cmpx_f_f16 neg	64	c0	d4d8000a 60020d04
+v_cmpx_f_f16 neg	64	cc	d4d8000a 60020d04
+v_cmpx_f_f16 neg	64	cf	d4d8000a 60020d04
+v_cmpx_f_f32	64	c0	7c200d04
+v_cmpx_f_f32	64	cc	7c200d04
+v_cmpx_f_f32	64	cf	7c200d04
+v_cmpx_f_f32 abs	64	c0	d410030a 00020d04
+v_cmpx_f_f32 abs	64	cc	d410030a 00020d04
+v_cmpx_f_f32 abs	64	cf	d410030a 00020d04
+v_cmpx_f_f32 neg	64	c0	d410000a 60020d04
+v_cmpx_f_f32 neg	64	cc	d410000a 60020d04
+v_cmpx_f_f32 neg	64	cf	d410000a 60020d04
+v_cmpx_f_f64	64	c0	7c600d04
+v_cmpx_f_f64	64	cc	7c600d04
+v_cmpx_f_f64	64	cf	7c600d04
+v_cmpx_f_f64 abs	64	c0	d430030a 00020d04
+v_cmpx_f_f64 abs	64	cc	d430030a 00020d04
+v_cmpx_f_f64 abs	64	cf	d430030a 00020d04
+v_cmpx_f_f64 neg	64	c0	d430000a 60020d04
+v_cmpx_f_f64 neg	64	cc	d430000a 60020d04
+v_cmpx_f_f64 neg	64	cf	d430000a 60020d04
+v_cmpx_f_i32	64	c0	7d200d04
+v_cmpx_f_i64	64	c0	7d600d04
+v_cmpx_f_u32	64	c0	7da00d04
+v_cmpx_f_u64	64	c0	7de00d04
+v_cmpx_ge_f16	64	c0	7dbc0d04
+v_cmpx_ge_f16	64	cc	7dbc0d04
+v_cmpx_ge_f16	64	cf	7dbc0d04
+v_cmpx_ge_f16 abs	64	c0	d4de030a 00020d04
+v_cmpx_ge_f16 abs	64	cc	d4de030a 00020d04
+v_cmpx_ge_f16 abs	64	cf	d4de030a 00020d04
+v_cmpx_ge_f16 neg	64	c0	d4de000a 60020d04
+v_cmpx_ge_f16 neg	64	cc	d4de000a 60020d04
+v_cmpx_ge_f16 neg	64	cf	d4de000a 60020d04
+v_cmpx_ge_f32	64	c0	7c2c0d04
+v_cmpx_ge_f32	64	cc	7c2c0d04
+v_cmpx_ge_f32	64	cf	7c2c0d04
+v_cmpx_ge_f32 abs	64	c0	d416030a 00020d04
+v_cmpx_ge_f32 abs	64	cc	d416030a 00020d04
+v_cmpx_ge_f32 abs	64	cf	d416030a 00020d04
+v_cmpx_ge_f32 neg	64	c0	d416000a 60020d04
+v_cmpx_ge_f32 neg	64	cc	d416000a 60020d04
+v_cmpx_ge_f32 neg	64	cf	d416000a 60020d04
+v_cmpx_ge_f64	64	c0	7c6c0d04
+v_cmpx_ge_f64	64	cc	7c6c0d04
+v_cmpx_ge_f64	64	cf	7c6c0d04
+v_cmpx_ge_f64 abs	64	c0	d436030a 00020d04
+v_cmpx_ge_f64 abs	64	cc	d436030a 00020d04
+v_cmpx_ge_f64 abs	64	cf	d436030a 00020d04
+v_cmpx_ge_f64 neg	64	c0	d436000a 60020d04
+v_cmpx_ge_f64 neg	64	cc	d436000a 60020d04
+v_cmpx_ge_f64 neg	64	cf	d436000a 60020d04
+v_cmpx_ge_i16	64	c0	7d3c0d04
+v_cmpx_ge_i32	64	c0	7d2c0d04
+v_cmpx_ge_i64	64	c0	7d6c0d04
+v_cmpx_ge_u16	64	c0	7d7c0d04
+v_cmpx_ge_u32	64	c0	7dac0d04
+v_cmpx_ge_u64	64	c0	7dec0d04
+v_cmpx_gt_f16	64	c0	7db80d04
+v_cmpx_gt_f16	64	cc	7db80d04
+v_cmpx_gt_f16	64	cf	7db80d04
+v_cmpx_gt_f16 abs	64	c0	d4dc030a 00020d04
+v_cmpx_gt_f16 abs	64	cc	d4dc030a 00020d04
+v_cmpx_gt_f16 abs	64	cf	d4dc030a 00020d04
+v_cmpx_gt_f16 neg	64	c0	d4dc000a 60020d04
+v_cmpx_gt_f16 neg	64	cc	d4dc000a 60020d04
+v_cmpx_gt_f16 neg	64	cf	d4dc000a 60020d04
+v_cmpx_gt_f32	64	c0	7c280d04
+v_cmpx_gt_f32	64	cc	7c280d04
+v_cmpx_gt_f32	64	cf	7c280d04
+v_cmpx_gt_f32 abs	64	c0	d414030a 00020d04
+v_cmpx_gt_f32 abs	64	cc	d414030a 00020d04
+v_cmpx_gt_f32 abs	64	cf	d414030a 00020d04
+v_cmpx_gt_f32 neg	64	c0	d414000a 60020d04
+v_cmpx_gt_f32 neg	64	cc	d414000a 60020d04
+v_cmpx_gt_f32 neg	64	cf	d414000a 60020d04
+v_cmpx_gt_f64	64	c0	7c680d04
+v_cmpx_gt_f64	64	cc	7c680d04
+v_cmpx_gt_f64	64	cf	7c680d04
+v_cmpx_gt_f64 abs	64	c0	d434030a 00020d04
+v_cmpx_gt_f64 abs	64	cc	d434030a 00020d04
+v_cmpx_gt_f64 abs	64	cf	d434030a 00020d04
+v_cmpx_gt_f64 neg	64	c0	d434000a 60020d04
+v_cmpx_gt_f64 neg	64	cc	d434000a 60020d04
+v_cmpx_gt_f64 neg	64	cf	d434000a 60020d04
+v_cmpx_gt_i16	64	c0	7d380d04
+v_cmpx_gt_i32	64	c0	7d280d04
+v_cmpx_gt_i64	64	c0	7d680d04
+v_cmpx_gt_u16	64	c0	7d780d04
+v_cmpx_gt_u32	64	c0	7da80d04
+v_cmpx_gt_u64	64	c0	7de80d04
+v_cmpx_le_f16	64	c0	7db60d04
+v_cmpx_le_f16	64	cc	7db60d04
+v_cmpx_le_f16	64	cf	7db60d04
+v_cmpx_le_f16 abs	64	c0	d4db030a 00020d04
+v_cmpx_le_f16 abs	64	cc	d4db030a 00020d04
+v_cmpx_le_f16 abs	64	cf	d4db030a 00020d04
+v_cmpx_le_f16 neg	64	c0	d4db000a 60020d04
+v_cmpx_le_f16 neg	64	cc	d4db000a 60020d04
+v_cmpx_le_f16 neg	64	cf	d4db000a 60020d04
+v_cmpx_le_f32	64	c0	7c260d04
+v_cmpx_le_f32	64	cc	7c260d04
+v_cmpx_le_f32	64	cf	7c260d04
+v_cmpx_le_f32 abs	64	c0	d413030a 00020d04
+v_cmpx_le_f32 abs	64	cc	d413030a 00020d04
+v_cmpx_le_f32 abs	64	cf	d413030a 00020d04
+v_cmpx_le_f32 neg	64	c0	d413000a 60020d04
+v_cmpx_le_f32 neg	64	cc	d413000a 60020d04
+v_cmpx_le_f32 neg	64	cf	d413000a 60020d04
+v_cmpx_le_f64	64	c0	7c660d04
+v_cmpx_le_f64	64	cc	7c660d04
+v_cmpx_le_f64	64	cf	7c660d04
+v_cmpx_le_f64 abs	64	c0	d433030a 00020d04
+v_cmpx_le_f64 abs	64	cc	d433030a 00020d04
+v_cmpx_le_f64 abs	64	cf	d433030a 00020d04
+v_cmpx_le_f64 neg	64	c0	d433000a 60020d04
+v_cmpx_le_f64 neg	64	cc	d433000a 60020d04
+v_cmpx_le_f64 neg	64	cf	d433000a 60020d04
+v_cmpx_le_i16	64	c0	7d360d04
+v_cmpx_le_i32	64	c0	7d260d04
+v_cmpx_le_i64	64	c0	7d660d04
+v_cmpx_le_u16	64	c0	7d760d04
+v_cmpx_le_u32	64	c0	7da60d04
+v_cmpx_le_u64	64	c0	7de60d04
+v_cmpx_lg_f16	64	c0	7dba0d04
+v_cmpx_lg_f16	64	cc	7dba0d04
+v_cmpx_lg_f16	64	cf	7dba0d04
+v_cmpx_lg_f16 abs	64	c0	d4dd030a 00020d04
+v_cmpx_lg_f16 abs	64	cc	d4dd030a 00020d04
+v_cmpx_lg_f16 abs	64	cf	d4dd030a 00020d04
+v_cmpx_lg_f16 neg	64	c0	d4dd000a 60020d04
+v_cmpx_lg_f16 neg	64	cc	d4dd000a 60020d04
+v_cmpx_lg_f16 neg	64	cf	d4dd000a 60020d04
+v_cmpx_lg_f32	64	c0	7c2a0d04
+v_cmpx_lg_f32	64	cc	7c2a0d04
+v_cmpx_lg_f32	64	cf	7c2a0d04
+v_cmpx_lg_f32 abs	64	c0	d415030a 00020d04
+v_cmpx_lg_f32 abs	64	cc	d415030a 00020d04
+v_cmpx_lg_f32 abs	64	cf	d415030a 00020d04
+v_cmpx_lg_f32 neg	64	c0	d415000a 60020d04
+v_cmpx_lg_f32 neg	64	cc	d415000a 60020d04
+v_cmpx_lg_f32 neg	64	cf	d415000a 60020d04
+v_cmpx_lg_f64	64	c0	7c6a0d04
+v_cmpx_lg_f64	64	cc	7c6a0d04
+v_cmpx_lg_f64	64	cf	7c6a0d04
+v_cmpx_lg_f64 abs	64	c0	d435030a 00020d04
+v_cmpx_lg_f64 abs	64	cc	d435030a 00020d04
+v_cmpx_lg_f64 abs	64	cf	d435030a 00020d04
+v_cmpx_lg_f64 neg	64	c0	d435000a 60020d04
+v_cmpx_lg_f64 neg	64	cc	d435000a 60020d04
+v_cmpx_lg_f64 neg	64	cf	d435000a 60020d04
+v_cmpx_lt_f16	64	c0	7db20d04
+v_cmpx_lt_f16	64	cc	7db20d04
+v_cmpx_lt_f16	64	cf	7db20d04
+v_cmpx_lt_f16 abs	64	c0	d4d9030a 00020d04
+v_cmpx_lt_f16 abs	64	cc	d4d9030a 00020d04
+v_cmpx_lt_f16 abs	64	cf	d4d9030a 00020d04
+v_cmpx_lt_f16 neg	64	c0	d4d9000a 60020d04
+v_cmpx_lt_f16 neg	64	cc	d4d9000a 60020d04
+v_cmpx_lt_f16 neg	64	cf	d4d9000a 60020d04
+v_cmpx_lt_f32	64	c0	7c220d04
+v_cmpx_lt_f32	64	cc	7c220d04
+v_cmpx_lt_f32	64	cf	7c220d04
+v_cmpx_lt_f32 abs	64	c0	d411030a 00020d04
+v_cmpx_lt_f32 abs	64	cc	d411030a 00020d04
+v_cmpx_lt_f32 abs	64	cf	d411030a 00020d04
+v_cmpx_lt_f32 neg	64	c0	d411000a 60020d04
+v_cmpx_lt_f32 neg	64	cc	d411000a 60020d04
+v_cmpx_lt_f32 neg	64	cf	d411000a 60020d04
+v_cmpx_lt_f64	64	c0	7c620d04
+v_cmpx_lt_f64	64	cc	7c620d04
+v_cmpx_lt_f64	64	cf	7c620d04
+v_cmpx_lt_f64 abs	64	c0	d431030a 00020d04
+v_cmpx_lt_f64 abs	64	cc	d431030a 00020d04
+v_cmpx_lt_f64 abs	64	cf	d431030a 00020d04
+v_cmpx_lt_f64 neg	64	c0	d431000a 60020d04
+v_cmpx_lt_f64 neg	64	cc	d431000a 60020d04
+v_cmpx_lt_f64 neg	64	cf	d431000a 60020d04
+v_cmpx_lt_i16	64	c0	7d320d04
+v_cmpx_lt_i32	64	c0	7d220d04
+v_cmpx_lt_i64	64	c0	7d620d04
+v_cmpx_lt_u16	64	c0	7d720d04
+v_cmpx_lt_u32	64	c0	7da20d04
+v_cmpx_lt_u64	64	c0	7de20d04
+v_cmpx_ne_i16	64	c0	7d3a0d04
+v_cmpx_ne_i32	64	c0	7d2a0d04
+v_cmpx_ne_i64	64	c0	7d6a0d04
+v_cmpx_ne_u16	64	c0	7d7a0d04
+v_cmpx_ne_u32	64	c0	7daa0d04
+v_cmpx_ne_u64	64	c0	7dea0d04
+v_cmpx_neq_f16	64	c0	7dfa0d04
+v_cmpx_neq_f16	64	cc	7dfa0d04
+v_cmpx_neq_f16	64	cf	7dfa0d04
+v_cmpx_neq_f16 abs	64	c0	d4fd030a 00020d04
+v_cmpx_neq_f16 abs	64	cc	d4fd030a 00020d04
+v_cmpx_neq_f16 abs	64	cf	d4fd030a 00020d04
+v_cmpx_neq_f16 neg	64	c0	d4fd000a 60020d04
+v_cmpx_neq_f16 neg	64	cc	d4fd000a 60020d04
+v_cmpx_neq_f16 neg	64	cf	d4fd000a 60020d04
+v_cmpx_neq_f32	64	c0	7c3a0d04
+v_cmpx_neq_f32	64	cc	7c3a0d04
+v_cmpx_neq_f32	64	cf	7c3a0d04
+v_cmpx_neq_f32 abs	64	c0	d41d030a 00020d04
+v_cmpx_neq_f32 abs	64	cc	d41d030a 00020d04
+v_cmpx_neq_f32 abs	64	cf	d41d030a 00020d04
+v_cmpx_neq_f32 neg	64	c0	d41d000a 60020d04
+v_cmpx_neq_f32 neg	64	cc	d41d000a 60020d04
+v_cmpx_neq_f32 neg	64	cf	d41d000a 60020d04
+v_cmpx_neq_f64	64	c0	7c7a0d04
+v_cmpx_neq_f64	64	cc	7c7a0d04
+v_cmpx_neq_f64	64	cf	7c7a0d04
+v_cmpx_neq_f64 abs	64	c0	d43d030a 00020d04
+v_cmpx_neq_f64 abs	64	cc	d43d030a 00020d04
+v_cmpx_neq_f64 abs	64	cf	d43d030a 00020d04
+v_cmpx_neq_f64 neg	64	c0	d43d000a 60020d04
+v_cmpx_neq_f64 neg	64	cc	d43d000a 60020d04
+v_cmpx_neq_f64 neg	64	cf	d43d000a 60020d04
+v_cmpx_nge_f16	64	c0	7df20d04
+v_cmpx_nge_f16	64	cc	7df20d04
+v_cmpx_nge_f16	64	cf	7df20d04
+v_cmpx_nge_f16 abs	64	c0	d4f9030a 00020d04
+v_cmpx_nge_f16 abs	64	cc	d4f9030a 00020d04
+v_cmpx_nge_f16 abs	64	cf	d4f9030a 00020d04
+v_cmpx_nge_f16 neg	64	c0	d4f9000a 60020d04
+v_cmpx_nge_f16 neg	64	cc	d4f9000a 60020d04
+v_cmpx_nge_f16 neg	64	cf	d4f9000a 60020d04
+v_cmpx_nge_f32	64	c0	7c320d04
+v_cmpx_nge_f32	64	cc	7c320d04
+v_cmpx_nge_f32	64	cf	7c320d04
+v_cmpx_nge_f32 abs	64	c0	d419030a 00020d04
+v_cmpx_nge_f32 abs	64	cc	d419030a 00020d04
+v_cmpx_nge_f32 abs	64	cf	d419030a 00020d04
+v_cmpx_nge_f32 neg	64	c0	d419000a 60020d04
+v_cmpx_nge_f32 neg	64	cc	d419000a 60020d04
+v_cmpx_nge_f32 neg	64	cf	d419000a 60020d04
+v_cmpx_nge_f64	64	c0	7c720d04
+v_cmpx_nge_f64	64	cc	7c720d04
+v_cmpx_nge_f64	64	cf	7c720d04
+v_cmpx_nge_f64 abs	64	c0	d439030a 00020d04
+v_cmpx_nge_f64 abs	64	cc	d439030a 00020d04
+v_cmpx_nge_f64 abs	64	cf	d439030a 00020d04
+v_cmpx_nge_f64 neg	64	c0	d439000a 60020d04
+v_cmpx_nge_f64 neg	64	cc	d439000a 60020d04
+v_cmpx_nge_f64 neg	64	cf	d439000a 60020d04
+v_cmpx_ngt_f16	64	c0	7df60d04
+v_cmpx_ngt_f16	64	cc	7df60d04
+v_cmpx_ngt_f16	64	cf	7df60d04
+v_cmpx_ngt_f16 abs	64	c0	d4fb030a 00020d04
+v_cmpx_ngt_f16 abs	64	cc	d4fb030a 00020d04
+v_cmpx_ngt_f16 abs	64	cf	d4fb030a 00020d04
+v_cmpx_ngt_f16 neg	64	c0	d4fb000a 60020d04
+v_cmpx_ngt_f16 neg	64	cc	d4fb000a 60020d04
+v_cmpx_ngt_f16 neg	64	cf	d4fb000a 60020d04
+v_cmpx_ngt_f32	64	c0	7c360d04
+v_cmpx_ngt_f32	64	cc	7c360d04
+v_cmpx_ngt_f32	64	cf	7c360d04
+v_cmpx_ngt_f32 abs	64	c0	d41b030a 00020d04
+v_cmpx_ngt_f32 abs	64	cc	d41b030a 00020d04
+v_cmpx_ngt_f32 abs	64	cf	d41b030a 00020d04
+v_cmpx_ngt_f32 neg	64	c0	d41b000a 60020d04
+v_cmpx_ngt_f32 neg	64	cc	d41b000a 60020d04
+v_cmpx_ngt_f32 neg	64	cf	d41b000a 60020d04
+v_cmpx_ngt_f64	64	c0	7c760d04
+v_cmpx_ngt_f64	64	cc	7c760d04
+v_cmpx_ngt_f64	64	cf	7c760d04
+v_cmpx_ngt_f64 abs	64	c0	d43b030a 00020d04
+v_cmpx_ngt_f64 abs	64	cc	d43b030a 00020d04
+v_cmpx_ngt_f64 abs	64	cf	d43b030a 00020d04
+v_cmpx_ngt_f64 neg	64	c0	d43b000a 60020d04
+v_cmpx_ngt_f64 neg	64	cc	d43b000a 60020d04
+v_cmpx_ngt_f64 neg	64	cf	d43b000a 60020d04
+v_cmpx_nle_f16	64	c0	7df80d04
+v_cmpx_nle_f16	64	cc	7df80d04
+v_cmpx_nle_f16	64	cf	7df80d04
+v_cmpx_nle_f16 abs	64	c0	d4fc030a 00020d04
+v_cmpx_nle_f16 abs	64	cc	d4fc030a 00020d04
+v_cmpx_nle_f16 abs	64	cf	d4fc030a 00020d04
+v_cmpx_nle_f16 neg	64	c0	d4fc000a 60020d04
+v_cmpx_nle_f16 neg	64	cc	d4fc000a 60020d04
+v_cmpx_nle_f16 neg	64	cf	d4fc000a 60020d04
+v_cmpx_nle_f32	64	c0	7c380d04
+v_cmpx_nle_f32	64	cc	7c380d04
+v_cmpx_nle_f32	64	cf	7c380d04
+v_cmpx_nle_f32 abs	64	c0	d41c030a 00020d04
+v_cmpx_nle_f32 abs	64	cc	d41c030a 00020d04
+v_cmpx_nle_f32 abs	64	cf	d41c030a 00020d04
+v_cmpx_nle_f32 neg	64	c0	d41c000a 60020d04
+v_cmpx_nle_f32 neg	64	cc	d41c000a 60020d04
+v_cmpx_nle_f32 neg	64	cf	d41c000a 60020d04
+v_cmpx_nle_f64	64	c0	7c780d04
+v_cmpx_nle_f64	64	cc	7c780d04
+v_cmpx_nle_f64	64	cf	7c780d04
+v_cmpx_nle_f64 abs	64	c0	d43c030a 00020d04
+v_cmpx_nle_f64 abs	64	cc	d43c030a 00020d04
+v_cmpx_nle_f64 abs	64	cf	d43c030a 00020d04
+v_cmpx_nle_f64 neg	64	c0	d43c000a 60020d04
+v_cmpx_nle_f64 neg	64	cc	d43c000a 60020d04
+v_cmpx_nle_f64 neg	64	cf	d43c000a 60020d04
+v_cmpx_nlg_f16	64	c0	7df40d04
+v_cmpx_nlg_f16	64	cc	7df40d04
+v_cmpx_nlg_f16	64	cf	7df40d04
+v_cmpx_nlg_f16 abs	64	c0	d4fa030a 00020d04
+v_cmpx_nlg_f16 abs	64	cc	d4fa030a 00020d04
+v_cmpx_nlg_f16 abs	64	cf	d4fa030a 00020d04
+v_cmpx_nlg_f16 neg	64	c0	d4fa000a 60020d04
+v_cmpx_nlg_f16 neg	64	cc	d4fa000a 60020d04
+v_cmpx_nlg_f16 neg	64	cf	d4fa000a 60020d04
+v_cmpx_nlg_f32	64	c0	7c340d04
+v_cmpx_nlg_f32	64	cc	7c340d04
+v_cmpx_nlg_f32	64	cf	7c340d04
+v_cmpx_nlg_f32 abs	64	c0	d41a030a 00020d04
+v_cmpx_nlg_f32 abs	64	cc	d41a030a 00020d04
+v_cmpx_nlg_f32 abs	64	cf	d41a030a 00020d04
+v_cmpx_nlg_f32 neg	64	c0	d41a000a 60020d04
+v_cmpx_nlg_f32 neg	64	cc	d41a000a 60020d04
+v_cmpx_nlg_f32 neg	64	cf	d41a000a 60020d04
+v_cmpx_nlg_f64	64	c0	7c740d04
+v_cmpx_nlg_f64	64	cc	7c740d04
+v_cmpx_nlg_f64	64	cf	7c740d04
+v_cmpx_nlg_f64 abs	64	c0	d43a030a 00020d04
+v_cmpx_nlg_f64 abs	64	cc	d43a030a 00020d04
+v_cmpx_nlg_f64 abs	64	cf	d43a030a 00020d04
+v_cmpx_nlg_f64 neg	64	c0	d43a000a 60020d04
+v_cmpx_nlg_f64 neg	64	cc	d43a000a 60020d04
+v_cmpx_nlg_f64 neg	64	cf	d43a000a 60020d04
+v_cmpx_nlt_f16	64	c0	7dfc0d04
+v_cmpx_nlt_f16	64	cc	7dfc0d04
+v_cmpx_nlt_f16	64	cf	7dfc0d04
+v_cmpx_nlt_f16 abs	64	c0	d4fe030a 00020d04
+v_cmpx_nlt_f16 abs	64	cc	d4fe030a 00020d04
+v_cmpx_nlt_f16 abs	64	cf	d4fe030a 00020d04
+v_cmpx_nlt_f16 neg	64	c0	d4fe000a 60020d04
+v_cmpx_nlt_f16 neg	64	cc	d4fe000a 60020d04
+v_cmpx_nlt_f16 neg	64	cf	d4fe000a 60020d04
+v_cmpx_nlt_f32	64	c0	7c3c0d04
+v_cmpx_nlt_f32	64	cc	7c3c0d04
+v_cmpx_nlt_f32	64	cf	7c3c0d04
+v_cmpx_nlt_f32 abs	64	c0	d41e030a 00020d04
+v_cmpx_nlt_f32 abs	64	cc	d41e030a 00020d04
+v_cmpx_nlt_f32 abs	64	cf	d41e030a 00020d04
+v_cmpx_nlt_f32 neg	64	c0	d41e000a 60020d04
+v_cmpx_nlt_f32 neg	64	cc	d41e000a 60020d04
+v_cmpx_nlt_f32 neg	64	cf	d41e000a 60020d04
+v_cmpx_nlt_f64	64	c0	7c7c0d04
+v_cmpx_nlt_f64	64	cc	7c7c0d04
+v_cmpx_nlt_f64	64	cf	7c7c0d04
+v_cmpx_nlt_f64 abs	64	c0	d43e030a 00020d04
+v_cmpx_nlt_f64 abs	64	cc	d43e030a 00020d04
+v_cmpx_nlt_f64 abs	64	cf	d43e030a 00020d04
+v_cmpx_nlt_f64 neg	64	c0	d43e000a 60020d04
+v_cmpx_nlt_f64 neg	64	cc	d43e000a 60020d04
+v_cmpx_nlt_f64 neg	64	cf	d43e000a 60020d04
+v_cmpx_o_f16	64	c0	7dbe0d04
+v_cmpx_o_f16	64	cc	7dbe0d04
+v_cmpx_o_f16	64	cf	7dbe0d04
+v_cmpx_o_f16 abs	64	c0	d4df030a 00020d04
+v_cmpx_o_f16 abs	64	cc	d4df030a 00020d04
+v_cmpx_o_f16 abs	64	cf	d4df030a 00020d04
+v_cmpx_o_f16 neg	64	c0	d4df000a 60020d04
+v_cmpx_o_f16 neg	64	cc	d4df000a 60020d04
+v_cmpx_o_f16 neg	64	cf	d4df000a 60020d04
+v_cmpx_o_f32	64	c0	7c2e0d04
+v_cmpx_o_f32	64	cc	7c2e0d04
+v_cmpx_o_f32	64	cf	7c2e0d04
+v_cmpx_o_f32 abs	64	c0	d417030a 00020d04
+v_cmpx_o_f32 abs	64	cc	d417030a 00020d04
+v_cmpx_o_f32 abs	64	cf	d417030a 00020d04
+v_cmpx_o_f32 neg	64	c0	d417000a 60020d04
+v_cmpx_o_f32 neg	64	cc	d417000a 60020d04
+v_cmpx_o_f32 neg	64	cf	d417000a 60020d04
+v_cmpx_o_f64	64	c0	7c6e0d04
+v_cmpx_o_f64	64	cc	7c6e0d04
+v_cmpx_o_f64	64	cf	7c6e0d04
+v_cmpx_o_f64 abs	64	c0	d437030a 00020d04
+v_cmpx_o_f64 abs	64	cc	d437030a 00020d04
+v_cmpx_o_f64 abs	64	cf	d437030a 00020d04
+v_cmpx_o_f64 neg	64	c0	d437000a 60020d04
+v_cmpx_o_f64 neg	64	cc	d437000a 60020d04
+v_cmpx_o_f64 neg	64	cf	d437000a 60020d04
+v_cmpx_t_i32	64	c0	7d2e0d04
+v_cmpx_t_i64	64	c0	7d6e0d04
+v_cmpx_t_u32	64	c0	7dae0d04
+v_cmpx_t_u64	64	c0	7dee0d04
+v_cmpx_tru_f16	64	c0	7dfe0d04
+v_cmpx_tru_f16	64	cc	7dfe0d04
+v_cmpx_tru_f16	64	cf	7dfe0d04
+v_cmpx_tru_f16 abs	64	c0	d4ff030a 00020d04
+v_cmpx_tru_f16 abs	64	cc	d4ff030a 00020d04
+v_cmpx_tru_f16 abs	64	cf	d4ff030a 00020d04
+v_cmpx_tru_f16 neg	64	c0	d4ff000a 60020d04
+v_cmpx_tru_f16 neg	64	cc	d4ff000a 60020d04
+v_cmpx_tru_f16 neg	64	cf	d4ff000a 60020d04
+v_cmpx_tru_f32	64	c0	7c3e0d04
+v_cmpx_tru_f32	64	cc	7c3e0d04
+v_cmpx_tru_f32	64	cf	7c3e0d04
+v_cmpx_tru_f32 abs	64	c0	d41f030a 00020d04
+v_cmpx_tru_f32 abs	64	cc	d41f030a 00020d04
+v_cmpx_tru_f32 abs	64	cf	d41f030a 00020d04
+v_cmpx_tru_f32 neg	64	c0	d41f000a 60020d04
+v_cmpx_tru_f32 neg	64	cc	d41f000a 60020d04
+v_cmpx_tru_f32 neg	64	cf	d41f000a 60020d04
+v_cmpx_tru_f64	64	c0	7c7e0d04
+v_cmpx_tru_f64	64	cc	7c7e0d04
+v_cmpx_tru_f64	64	cf	7c7e0d04
+v_cmpx_tru_f64 abs	64	c0	d43f030a 00020d04
+v_cmpx_tru_f64 abs	64	cc	d43f030a 00020d04
+v_cmpx_tru_f64 abs	64	cf	d43f030a 00020d04
+v_cmpx_tru_f64 neg	64	c0	d43f000a 60020d04
+v_cmpx_tru_f64 neg	64	cc	d43f000a 60020d04
+v_cmpx_tru_f64 neg	64	cf	d43f000a 60020d04
+v_cmpx_u_f16	64	c0	7df00d04
+v_cmpx_u_f16	64	cc	7df00d04
+v_cmpx_u_f16	64	cf	7df00d04
+v_cmpx_u_f16 abs	64	c0	d4f8030a 00020d04
+v_cmpx_u_f16 abs	64	cc	d4f8030a 00020d04
+v_cmpx_u_f16 abs	64	cf	d4f8030a 00020d04
+v_cmpx_u_f16 neg	64	c0	d4f8000a 60020d04
+v_cmpx_u_f16 neg	64	cc	d4f8000a 60020d04
+v_cmpx_u_f16 neg	64	cf	d4f8000a 60020d04
+v_cmpx_u_f32	64	c0	7c300d04
+v_cmpx_u_f32	64	cc	7c300d04
+v_cmpx_u_f32	64	cf	7c300d04
+v_cmpx_u_f32 abs	64	c0	d418030a 00020d04
+v_cmpx_u_f32 abs	64	cc	d418030a 00020d04
+v_cmpx_u_f32 abs	64	cf	d418030a 00020d04
+v_cmpx_u_f32 neg	64	c0	d418000a 60020d04
+v_cmpx_u_f32 neg	64	cc	d418000a 60020d04
+v_cmpx_u_f32 neg	64	cf	d418000a 60020d04
+v_cmpx_u_f64	64	c0	7c700d04
+v_cmpx_u_f64	64	cc	7c700d04
+v_cmpx_u_f64	64	cf	7c700d04
+v_cmpx_u_f64 abs	64	c0	d438030a 00020d04
+v_cmpx_u_f64 abs	64	cc	d438030a 00020d04
+v_cmpx_u_f64 abs	64	cf	d438030a 00020d04
+v_cmpx_u_f64 neg	64	c0	d438000a 60020d04
+v_cmpx_u_f64 neg	64	cc	d438000a 60020d04
+v_cmpx_u_f64 neg	64	cf	d438000a 60020d04
+v_cndmask_b32	64	c0	02180d04
+v_cos_f16	64	c0	7e18c304
+v_cos_f16	64	cc	7e18c304
+v_cos_f16	64	cf	7e18c304
+v_cos_f16 abs	64	c0	d5e1010c 00000104
+v_cos_f16 abs	64	cc	d5e1010c 00000104
+v_cos_f16 abs	64	cf	d5e1010c 00000104
+v_cos_f16 clamp	64	c0	d5e1800c 00000104
+v_cos_f16 clamp	64	cc	d5e1800c 00000104
+v_cos_f16 clamp	64	cf	d5e1800c 00000104
+v_cos_f16 neg	64	c0	d5e1000c 20000104
+v_cos_f16 neg	64	cc	d5e1000c 20000104
+v_cos_f16 neg	64	cf	d5e1000c 20000104
+v_cos_f16 omod	64	c0	d5e1000c 08000104
+v_cos_f16 omod	64	c0	d5e1000c 18000104
+v_cos_f16 omod	64	cc	d5e1000c 08000104
+v_cos_f16 omod	64	cc	d5e1000c 18000104
+v_cos_f16 omod	64	cf	d5e1000c 08000104
+v_cos_f16 omod	64	cf	d5e1000c 18000104
+v_cos_f32	64	c0	7e186d04
+v_cos_f32	64	cc	7e186d04
+v_cos_f32	64	cf	7e186d04
+v_cos_f32 abs	64	c0	d5b6010c 00000104
+v_cos_f32 abs	64	cc	d5b6010c 00000104
+v_cos_f32 abs	64	cf	d5b6010c 00000104
+v_cos_f32 clamp	64	c0	d5b6800c 00000104
+v_cos_f32 clamp	64	cc	d5b6800c 00000104
+v_cos_f32 clamp	64	cf	d5b6800c 00000104
+v_cos_f32 neg	64	c0	d5b6000c 20000104
+v_cos_f32 neg	64	cc	d5b6000c 20000104
+v_cos_f32 neg	64	cf	d5b6000c 20000104
+v_cos_f32 omod	64	c0	d5b6000c 08000104
+v_cos_f32 omod	64	c0	d5b6000c 18000104
+v_cos_f32 omod	64	cc	d5b6000c 08000104
+v_cos_f32 omod	64	cc	d5b6000c 18000104
+v_cos_f32 omod	64	cf	d5b6000c 08000104
+v_cos_f32 omod	64	cf	d5b6000c 18000104
+v_cubeid_f32	64	c0	d544000c 04220d04
+v_cubeid_f32	64	cc	d544000c 04220d04
+v_cubeid_f32	64	cf	d544000c 04220d04
+v_cubeid_f32 abs	64	c0	d544070c 04220d04
+v_cubeid_f32 abs	64	cc	d544070c 04220d04
+v_cubeid_f32 abs	64	cf	d544070c 04220d04
+v_cubeid_f32 clamp	64	c0	d544800c 04220d04
+v_cubeid_f32 clamp	64	cc	d544800c 04220d04
+v_cubeid_f32 clamp	64	cf	d544800c 04220d04
+v_cubeid_f32 neg	64	c0	d544000c e4220d04
+v_cubeid_f32 neg	64	cc	d544000c e4220d04
+v_cubeid_f32 neg	64	cf	d544000c e4220d04
+v_cubeid_f32 omod	64	c0	d544000c 0c220d04
+v_cubeid_f32 omod	64	c0	d544000c 1c220d04
+v_cubeid_f32 omod	64	cc	d544000c 0c220d04
+v_cubeid_f32 omod	64	cc	d544000c 1c220d04
+v_cubeid_f32 omod	64	cf	d544000c 0c220d04
+v_cubeid_f32 omod	64	cf	d544000c 1c220d04
+v_cubema_f32	64	c0	d547000c 04220d04
+v_cubema_f32	64	cc	d547000c 04220d04
+v_cubema_f32	64	cf	d547000c 04220d04
+v_cubema_f32 abs	64	c0	d547070c 04220d04
+v_cubema_f32 abs	64	cc	d547070c 04220d04
+v_cubema_f32 abs	64	cf	d547070c 04220d04
+v_cubema_f32 clamp	64	c0	d547800c 04220d04
+v_cubema_f32 clamp	64	cc	d547800c 04220d04
+v_cubema_f32 clamp	64	cf	d547800c 04220d04
+v_cubema_f32 neg	64	c0	d547000c e4220d04
+v_cubema_f32 neg	64	cc	d547000c e4220d04
+v_cubema_f32 neg	64	cf	d547000c e4220d04
+v_cubema_f32 omod	64	c0	d547000c 0c220d04
+v_cubema_f32 omod	64	c0	d547000c 1c220d04
+v_cubema_f32 omod	64	cc	d547000c 0c220d04
+v_cubema_f32 omod	64	cc	d547000c 1c220d04
+v_cubema_f32 omod	64	cf	d547000c 0c220d04
+v_cubema_f32 omod	64	cf	d547000c 1c220d04
+v_cubesc_f32	64	c0	d545000c 04220d04
+v_cubesc_f32	64	cc	d545000c 04220d04
+v_cubesc_f32	64	cf	d545000c 04220d04
+v_cubesc_f32 abs	64	c0	d545070c 04220d04
+v_cubesc_f32 abs	64	cc	d545070c 04220d04
+v_cubesc_f32 abs	64	cf	d545070c 04220d04
+v_cubesc_f32 clamp	64	c0	d545800c 04220d04
+v_cubesc_f32 clamp	64	cc	d545800c 04220d04
+v_cubesc_f32 clamp	64	cf	d545800c 04220d04
+v_cubesc_f32 neg	64	c0	d545000c e4220d04
+v_cubesc_f32 neg	64	cc	d545000c e4220d04
+v_cubesc_f32 neg	64	cf	d545000c e4220d04
+v_cubesc_f32 omod	64	c0	d545000c 0c220d04
+v_cubesc_f32 omod	64	c0	d545000c 1c220d04
+v_cubesc_f32 omod	64	cc	d545000c 0c220d04
+v_cubesc_f32 omod	64	cc	d545000c 1c220d04
+v_cubesc_f32 omod	64	cf	d545000c 0c220d04
+v_cubesc_f32 omod	64	cf	d545000c 1c220d04
+v_cubetc_f32	64	c0	d546000c 04220d04
+v_cubetc_f32	64	cc	d546000c 04220d04
+v_cubetc_f32	64	cf	d546000c 04220d04
+v_cubetc_f32 abs	64	c0	d546070c 04220d04
+v_cubetc_f32 abs	64	cc	d546070c 04220d04
+v_cubetc_f32 abs	64	cf	d546070c 04220d04
+v_cubetc_f32 clamp	64	c0	d546800c 04220d04
+v_cubetc_f32 clamp	64	cc	d546800c 04220d04
+v_cubetc_f32 clamp	64	cf	d546800c 04220d04
+v_cubetc_f32 neg	64	c0	d546000c e4220d04
+v_cubetc_f32 neg	64	cc	d546000c e4220d04
+v_cubetc_f32 neg	64	cf	d546000c e4220d04
+v_cubetc_f32 omod	64	c0	d546000c 0c220d04
+v_cubetc_f32 omod	64	c0	d546000c 1c220d04
+v_cubetc_f32 omod	64	cc	d546000c 0c220d04
+v_cubetc_f32 omod	64	cc	d546000c 1c220d04
+v_cubetc_f32 omod	64	cf	d546000c 0c220d04
+v_cubetc_f32 omod	64	cf	d546000c 1c220d04
+v_cvt_f16_f32	64	c0	7e181504
+v_cvt_f16_f32	64	cc	7e181504
+v_cvt_f16_f32	64	cf	7e181504
+v_cvt_f16_f32 abs	64	c0	d58a010c 00000104
+v_cvt_f16_f32 abs	64	cc	d58a010c 00000104
+v_cvt_f16_f32 abs	64	cf	d58a010c 00000104
+v_cvt_f16_f32 clamp	64	c0	d58a800c 00000104
+v_cvt_f16_f32 clamp	64	cc	d58a800c 00000104
+v_cvt_f16_f32 clamp	64	cf	d58a800c 00000104
+v_cvt_f16_f32 neg	64	c0	d58a000c 20000104
+v_cvt_f16_f32 neg	64	cc	d58a000c 20000104
+v_cvt_f16_f32 neg	64	cf	d58a000c 20000104
+v_cvt_f16_f32 omod	64	c0	d58a000c 08000104
+v_cvt_f16_f32 omod	64	c0	d58a000c 18000104
+v_cvt_f16_f32 omod	64	cc	d58a000c 08000104
+v_cvt_f16_f32 omod	64	cc	d58a000c 18000104
+v_cvt_f16_f32 omod	64	cf	d58a000c 08000104
+v_cvt_f16_f32 omod	64	cf	d58a000c 18000104
+v_cvt_f16_i16	64	c0	7e18a304
+v_cvt_f16_i16	64	cc	7e18a304
+v_cvt_f16_i16	64	cf	7e18a304
+v_cvt_f16_u16	64	c0	7e18a104
+v_cvt_f16_u16	64	cc	7e18a104
+v_cvt_f16_u16	64	cf	7e18a104
+v_cvt_f32_f16	64	c0	7e181704
+v_cvt_f32_f16	64	cc	7e181704
+v_cvt_f32_f16	64	cf	7e181704
+v_cvt_f32_f16 abs	64	c0	d58b010c 00000104
+v_cvt_f32_f16 abs	64	cc	d58b010c 00000104
+v_cvt_f32_f16 abs	64	cf	d58b010c 00000104
+v_cvt_f32_f16 clamp	64	c0	d58b800c 00000104
+v_cvt_f32_f16 clamp	64	cc	d58b800c 00000104
+v_cvt_f32_f16 clamp	64	cf	d58b800c 00000104
+v_cvt_f32_f16 neg	64	c0	d58b000c 20000104
+v_cvt_f32_f16 neg	64	cc	d58b000c 20000104
+v_cvt_f32_f16 neg	64	cf	d58b000c 20000104
+v_cvt_f32_f16 omod	64	c0	d58b000c 08000104
+v_cvt_f32_f16 omod	64	c0	d58b000c 18000104
+v_cvt_f32_f16 omod	64	cc	d58b000c 08000104
+v_cvt_f32_f16 omod	64	cc	d58b000c 18000104
+v_cvt_f32_f16 omod	64	cf	d58b000c 08000104
+v_cvt_f32_f16 omod	64	cf	d58b000c 18000104
+v_cvt_f32_f64	64	c0	7e181f04
+v_cvt_f32_f64	64	cc	7e181f04
+v_cvt_f32_f64	64	cf	7e181f04
+v_cvt_f32_f64 abs	64	c0	d58f010c 00000104
+v_cvt_f32_f64 abs	64	cc	d58f010c 00000104
+v_cvt_f32_f64 abs	64	cf	d58f010c 00000104
+v_cvt_f32_f64 clamp	64	c0	d58f800c 00000104
+v_cvt_f32_f64 clamp	64	cc	d58f800c 00000104
+v_cvt_f32_f64 clamp	64	cf	d58f800c 00000104
+v_cvt_f32_f64 neg	64	c0	d58f000c 20000104
+v_cvt_f32_f64 neg	64	cc	d58f000c 20000104
+v_cvt_f32_f64 neg	64	cf	d58f000c 20000104
+v_cvt_f32_f64 omod	64	c0	d58f000c 08000104
+v_cvt_f32_f64 omod	64	c0	d58f000c 18000104
+v_cvt_f32_f64 omod	64	cc	d58f000c 08000104
+v_cvt_f32_f64 omod	64	cc	d58f000c 18000104
+v_cvt_f32_f64 omod	64	cf	d58f000c 08000104
+v_cvt_f32_f64 omod	64	cf	d58f000c 18000104
+v_cvt_f32_i32	64	c0	7e180b04
+v_cvt_f32_i32	64	cc	7e180b04
+v_cvt_f32_i32	64	cf	7e180b04
+v_cvt_f32_u32	64	c0	7e180d04
+v_cvt_f32_u32	64	cc	7e180d04
+v_cvt_f32_u32	64	cf	7e180d04
+v_cvt_f32_ubyte0	64	c0	7e182304
+v_cvt_f32_ubyte0	64	cc	7e182304
+v_cvt_f32_ubyte0	64	cf	7e182304
+v_cvt_f32_ubyte1	64	c0	7e182504
+v_cvt_f32_ubyte1	64	cc	7e182504
+v_cvt_f32_ubyte1	64	cf	7e182504
+v_cvt_f32_ubyte2	64	c0	7e182704
+v_cvt_f32_ubyte2	64	cc	7e182704
+v_cvt_f32_ubyte2	64	cf	7e182704
+v_cvt_f32_ubyte3	64	c0	7e182904
+v_cvt_f32_ubyte3	64	cc	7e182904
+v_cvt_f32_ubyte3	64	cf	7e182904
+v_cvt_f64_f32	64	c0	7e182104
+v_cvt_f64_f32	64	cc	7e182104
+v_cvt_f64_f32	64	cf	7e182104
+v_cvt_f64_f32 abs	64	c0	d590010c 00000104
+v_cvt_f64_f32 abs	64	cc	d590010c 00000104
+v_cvt_f64_f32 abs	64	cf	d590010c 00000104
+v_cvt_f64_f32 clamp	64	c0	d590800c 00000104
+v_cvt_f64_f32 clamp	64	cc	d590800c 00000104
+v_cvt_f64_f32 clamp	64	cf	d590800c 00000104
+v_cvt_f64_f32 neg	64	c0	d590000c 20000104
+v_cvt_f64_f32 neg	64	cc	d590000c 20000104
+v_cvt_f64_f32 neg	64	cf	d590000c 20000104
+v_cvt_f64_f32 omod	64	c0	d590000c 08000104
+v_cvt_f64_f32 omod	64	c0	d590000c 18000104
+v_cvt_f64_f32 omod	64	cc	d590000c 08000104
+v_cvt_f64_f32 omod	64	cc	d590000c 18000104
+v_cvt_f64_f32 omod	64	cf	d590000c 08000104
+v_cvt_f64_f32 omod	64	cf	d590000c 18000104
+v_cvt_f64_i32	64	c0	7e180904
+v_cvt_f64_i32	64	cc	7e180904
+v_cvt_f64_i32	64	cf	7e180904
+v_cvt_f64_u32	64	c0	7e182d04
+v_cvt_f64_u32	64	cc	7e182d04
+v_cvt_f64_u32	64	cf	7e182d04
+v_cvt_flr_i32_f32	64	c0	7e181b04
+v_cvt_flr_i32_f32	64	cc	7e181b04
+v_cvt_flr_i32_f32	64	cf	7e181b04
+v_cvt_flr_i32_f32 abs	64	c0	d58d010c 00000104
+v_cvt_flr_i32_f32 abs	64	cc	d58d010c 00000104
+v_cvt_flr_i32_f32 abs	64	cf	d58d010c 00000104
+v_cvt_flr_i32_f32 neg	64	c0	d58d000c 20000104
+v_cvt_flr_i32_f32 neg	64	cc	d58d000c 20000104
+v_cvt_flr_i32_f32 neg	64	cf	d58d000c 20000104
+v_cvt_i16_f16	64	c0	7e18a704
+v_cvt_i16_f16	64	cc	7e18a704
+v_cvt_i16_f16	64	cf	7e18a704
+v_cvt_i16_f16 abs	64	c0	d5d3010c 00000104
+v_cvt_i16_f16 abs	64	cc	d5d3010c 00000104
+v_cvt_i16_f16 abs	64	cf	d5d3010c 00000104
+v_cvt_i16_f16 neg	64	c0	d5d3000c 20000104
+v_cvt_i16_f16 neg	64	cc	d5d3000c 20000104
+v_cvt_i16_f16 neg	64	cf	d5d3000c 20000104
+v_cvt_i32_f32	64	c0	7e181104
+v_cvt_i32_f32	64	cc	7e181104
+v_cvt_i32_f32	64	cf	7e181104
+v_cvt_i32_f32 abs	64	c0	d588010c 00000104
+v_cvt_i32_f32 abs	64	cc	d588010c 00000104
+v_cvt_i32_f32 abs	64	cf	d588010c 00000104
+v_cvt_i32_f32 neg	64	c0	d588000c 20000104
+v_cvt_i32_f32 neg	64	cc	d588000c 20000104
+v_cvt_i32_f32 neg	64	cf	d588000c 20000104
+v_cvt_i32_f64	64	c0	7e180704
+v_cvt_i32_f64	64	cc	7e180704
+v_cvt_i32_f64	64	cf	7e180704
+v_cvt_i32_f64 abs	64	c0	d583010c 00000104
+v_cvt_i32_f64 abs	64	cc	d583010c 00000104
+v_cvt_i32_f64 abs	64	cf	d583010c 00000104
+v_cvt_i32_f64 neg	64	c0	d583000c 20000104
+v_cvt_i32_f64 neg	64	cc	d583000c 20000104
+v_cvt_i32_f64 neg	64	cf	d583000c 20000104
+v_cvt_norm_i16_f16	64	c0	7e18c704
+v_cvt_norm_i16_f16	64	cc	7e18c704
+v_cvt_norm_i16_f16	64	cf	7e18c704
+v_cvt_norm_i16_f16 abs	64	c0	d5e3010c 00000104
+v_cvt_norm_i16_f16 abs	64	cc	d5e3010c 00000104
+v_cvt_norm_i16_f16 abs	64	cf	d5e3010c 00000104
+v_cvt_norm_i16_f16 neg	64	c0	d5e3000c 20000104
+v_cvt_norm_i16_f16 neg	64	cc	d5e3000c 20000104
+v_cvt_norm_i16_f16 neg	64	cf	d5e3000c 20000104
+v_cvt_norm_u16_f16	64	c0	7e18c904
+v_cvt_norm_u16_f16	64	cc	7e18c904
+v_cvt_norm_u16_f16	64	cf	7e18c904
+v_cvt_norm_u16_f16 abs	64	c0	d5e4010c 00000104
+v_cvt_norm_u16_f16 abs	64	cc	d5e4010c 00000104
+v_cvt_norm_u16_f16 abs	64	cf	d5e4010c 00000104
+v_cvt_norm_u16_f16 neg	64	c0	d5e4000c 20000104
+v_cvt_norm_u16_f16 neg	64	cc	d5e4000c 20000104
+v_cvt_norm_u16_f16 neg	64	cf	d5e4000c 20000104
+v_cvt_off_f32_i4	64	c0	7e181d04
+v_cvt_off_f32_i4	64	cc	7e181d04
+v_cvt_off_f32_i4	64	cf	7e181d04
+v_cvt_pk_i16_i32	64	c0	d76b000c 04220d04
+v_cvt_pk_u16_u32	64	c0	d76a000c 04220d04
+v_cvt_pk_u8_f32	64	c0	d55e000c 04220d04
+v_cvt_pk_u8_f32	64	cc	d55e000c 04220d04
+v_cvt_pk_u8_f32	64	cf	d55e000c 04220d04
+v_cvt_pk_u8_f32 abs	64	c0	d55e070c 04220d04
+v_cvt_pk_u8_f32 abs	64	cc	d55e070c 04220d04
+v_cvt_pk_u8_f32 abs	64	cf	d55e070c 04220d04
+v_cvt_pk_u8_f32 neg	64	c0	d55e000c e4220d04
+v_cvt_pk_u8_f32 neg	64	cc	d55e000c e4220d04
+v_cvt_pk_u8_f32 neg	64	cf	d55e000c e4220d04
+v_cvt_pknorm_i16_f16	64	c0	d712000c 04220d04
+v_cvt_pknorm_i16_f16	64	cc	d712000c 04220d04
+v_cvt_pknorm_i16_f16	64	cf	d712000c 04220d04
+v_cvt_pknorm_i16_f16 abs	64	c0	d712030c 04220d04
+v_cvt_pknorm_i16_f16 abs	64	cc	d712030c 04220d04
+v_cvt_pknorm_i16_f16 abs	64	cf	d712030c 04220d04
+v_cvt_pknorm_i16_f16 neg	64	c0	d712000c 64220d04
+v_cvt_pknorm_i16_f16 neg	64	cc	d712000c 64220d04
+v_cvt_pknorm_i16_f16 neg	64	cf	d712000c 64220d04
+v_cvt_pknorm_i16_f32	64	c0	d768000c 04220d04
+v_cvt_pknorm_i16_f32	64	cc	d768000c 04220d04
+v_cvt_pknorm_i16_f32	64	cf	d768000c 04220d04
+v_cvt_pknorm_i16_f32 abs	64	c0	d768030c 04220d04
+v_cvt_pknorm_i16_f32 abs	64	cc	d768030c 04220d04
+v_cvt_pknorm_i16_f32 abs	64	cf	d768030c 04220d04
+v_cvt_pknorm_i16_f32 neg	64	c0	d768000c 64220d04
+v_cvt_pknorm_i16_f32 neg	64	cc	d768000c 64220d04
+v_cvt_pknorm_i16_f32 neg	64	cf	d768000c 64220d04
+v_cvt_pknorm_u16_f16	64	c0	d713000c 04220d04
+v_cvt_pknorm_u16_f16	64	cc	d713000c 04220d04
+v_cvt_pknorm_u16_f16	64	cf	d713000c 04220d04
+v_cvt_pknorm_u16_f16 abs	64	c0	d713030c 04220d04
+v_cvt_pknorm_u16_f16 abs	64	cc	d713030c 04220d04
+v_cvt_pknorm_u16_f16 abs	64	cf	d713030c 04220d04
+v_cvt_pknorm_u16_f16 neg	64	c0	d713000c 64220d04
+v_cvt_pknorm_u16_f16 neg	64	cc	d713000c 64220d04
+v_cvt_pknorm_u16_f16 neg	64	cf	d713000c 64220d04
+v_cvt_pknorm_u16_f32	64	c0	d769000c 04220d04
+v_cvt_pknorm_u16_f32	64	cc	d769000c 04220d04
+v_cvt_pknorm_u16_f32	64	cf	d769000c 04220d04
+v_cvt_pknorm_u16_f32 abs	64	c0	d769030c 04220d04
+v_cvt_pknorm_u16_f32 abs	64	cc	d769030c 04220d04
+v_cvt_pknorm_u16_f32 abs	64	cf	d769030c 04220d04
+v_cvt_pknorm_u16_f32 neg	64	c0	d769000c 64220d04
+v_cvt_pknorm_u16_f32 neg	64	cc	d769000c 64220d04
+v_cvt_pknorm_u16_f32 neg	64	cf	d769000c 64220d04
+v_cvt_pkrtz_f16_f32	64	c0	5e180d04
+v_cvt_pkrtz_f16_f32	64	cc	5e180d04
+v_cvt_pkrtz_f16_f32	64	cf	5e180d04
+v_cvt_pkrtz_f16_f32 abs	64	c0	d52f030c 00020d04
+v_cvt_pkrtz_f16_f32 abs	64	cc	d52f030c 00020d04
+v_cvt_pkrtz_f16_f32 abs	64	cf	d52f030c 00020d04
+v_cvt_pkrtz_f16_f32 clamp	64	c0	d52f800c 00020d04
+v_cvt_pkrtz_f16_f32 clamp	64	cc	d52f800c 00020d04
+v_cvt_pkrtz_f16_f32 clamp	64	cf	d52f800c 00020d04
+v_cvt_pkrtz_f16_f32 neg	64	c0	d52f000c 60020d04
+v_cvt_pkrtz_f16_f32 neg	64	cc	d52f000c 60020d04
+v_cvt_pkrtz_f16_f32 neg	64	cf	d52f000c 60020d04
+v_cvt_pkrtz_f16_f32 omod	64	c0	d52f000c 08020d04
+v_cvt_pkrtz_f16_f32 omod	64	c0	d52f000c 18020d04
+v_cvt_pkrtz_f16_f32 omod	64	cc	d52f000c 08020d04
+v_cvt_pkrtz_f16_f32 omod	64	cc	d52f000c 18020d04
+v_cvt_pkrtz_f16_f32 omod	64	cf	d52f000c 08020d04
+v_cvt_pkrtz_f16_f32 omod	64	cf	d52f000c 18020d04
+v_cvt_rpi_i32_f32	64	c0	7e181904
+v_cvt_rpi_i32_f32	64	cc	7e181904
+v_cvt_rpi_i32_f32	64	cf	7e181904
+v_cvt_rpi_i32_f32 abs	64	c0	d58c010c 00000104
+v_cvt_rpi_i32_f32 abs	64	cc	d58c010c 00000104
+v_cvt_rpi_i32_f32 abs	64	cf	d58c010c 00000104
+v_cvt_rpi_i32_f32 neg	64	c0	d58c000c 20000104
+v_cvt_rpi_i32_f32 neg	64	cc	d58c000c 20000104
+v_cvt_rpi_i32_f32 neg	64	cf	d58c000c 20000104
+v_cvt_u16_f16	64	c0	7e18a504
+v_cvt_u16_f16	64	cc	7e18a504
+v_cvt_u16_f16	64	cf	7e18a504
+v_cvt_u16_f16 abs	64	c0	d5d2010c 00000104
+v_cvt_u16_f16 abs	64	cc	d5d2010c 00000104
+v_cvt_u16_f16 abs	64	cf	d5d2010c 00000104
+v_cvt_u16_f16 neg	64	c0	d5d2000c 20000104
+v_cvt_u16_f16 neg	64	cc	d5d2000c 20000104
+v_cvt_u16_f16 neg	64	cf	d5d2000c 20000104
+v_cvt_u32_f32	64	c0	7e180f04
+v_cvt_u32_f32	64	cc	7e180f04
+v_cvt_u32_f32	64	cf	7e180f04
+v_cvt_u32_f32 abs	64	c0	d587010c 00000104
+v_cvt_u32_f32 abs	64	cc	d587010c 00000104
+v_cvt_u32_f32 abs	64	cf	d587010c 00000104
+v_cvt_u32_f32 neg	64	c0	d587000c 20000104
+v_cvt_u32_f32 neg	64	cc	d587000c 20000104
+v_cvt_u32_f32 neg	64	cf	d587000c 20000104
+v_cvt_u32_f64	64	c0	7e182b04
+v_cvt_u32_f64	64	cc	7e182b04
+v_cvt_u32_f64	64	cf	7e182b04
+v_cvt_u32_f64 abs	64	c0	d595010c 00000104
+v_cvt_u32_f64 abs	64	cc	d595010c 00000104
+v_cvt_u32_f64 abs	64	cf	d595010c 00000104
+v_cvt_u32_f64 neg	64	c0	d595000c 20000104
+v_cvt_u32_f64 neg	64	cc	d595000c 20000104
+v_cvt_u32_f64 neg	64	cf	d595000c 20000104
+v_div_fixup_f16	64	c0	d75f000c 04220d04
+v_div_fixup_f16	64	cc	d75f000c 04220d04
+v_div_fixup_f16	64	cf	d75f000c 04220d04
+v_div_fixup_f16 abs	64	c0	d75f070c 04220d04
+v_div_fixup_f16 abs	64	cc	d75f070c 04220d04
+v_div_fixup_f16 abs	64	cf	d75f070c 04220d04
+v_div_fixup_f16 clamp	64	c0	d75f800c 04220d04
+v_div_fixup_f16 clamp	64	cc	d75f800c 04220d04
+v_div_fixup_f16 clamp	64	cf	d75f800c 04220d04
+v_div_fixup_f16 neg	64	c0	d75f000c e4220d04
+v_div_fixup_f16 neg	64	cc	d75f000c e4220d04
+v_div_fixup_f16 neg	64	cf	d75f000c e4220d04
+v_div_fixup_f16 omod	64	c0	d75f000c 0c220d04
+v_div_fixup_f16 omod	64	c0	d75f000c 1c220d04
+v_div_fixup_f16 omod	64	cc	d75f000c 0c220d04
+v_div_fixup_f16 omod	64	cc	d75f000c 1c220d04
+v_div_fixup_f16 omod	64	cf	d75f000c 0c220d04
+v_div_fixup_f16 omod	64	cf	d75f000c 1c220d04
+v_div_fixup_f32	64	c0	d55f000c 04220d04
+v_div_fixup_f32	64	cc	d55f000c 04220d04
+v_div_fixup_f32	64	cf	d55f000c 04220d04
+v_div_fixup_f32 abs	64	c0	d55f070c 04220d04
+v_div_fixup_f32 abs	64	cc	d55f070c 04220d04
+v_div_fixup_f32 abs	64	cf	d55f070c 04220d04
+v_div_fixup_f32 clamp	64	c0	d55f800c 04220d04
+v_div_fixup_f32 clamp	64	cc	d55f800c 04220d04
+v_div_fixup_f32 clamp	64	cf	d55f800c 04220d04
+v_div_fixup_f32 neg	64	c0	d55f000c e4220d04
+v_div_fixup_f32 neg	64	cc	d55f000c e4220d04
+v_div_fixup_f32 neg	64	cf	d55f000c e4220d04
+v_div_fixup_f32 omod	64	c0	d55f000c 0c220d04
+v_div_fixup_f32 omod	64	c0	d55f000c 1c220d04
+v_div_fixup_f32 omod	64	cc	d55f000c 0c220d04
+v_div_fixup_f32 omod	64	cc	d55f000c 1c220d04
+v_div_fixup_f32 omod	64	cf	d55f000c 0c220d04
+v_div_fixup_f32 omod	64	cf	d55f000c 1c220d04
+v_div_fixup_f64	64	c0	d560000c 04220d04
+v_div_fixup_f64	64	cc	d560000c 04220d04
+v_div_fixup_f64	64	cf	d560000c 04220d04
+v_div_fixup_f64 abs	64	c0	d560070c 04220d04
+v_div_fixup_f64 abs	64	cc	d560070c 04220d04
+v_div_fixup_f64 abs	64	cf	d560070c 04220d04
+v_div_fixup_f64 clamp	64	c0	d560800c 04220d04
+v_div_fixup_f64 clamp	64	cc	d560800c 04220d04
+v_div_fixup_f64 clamp	64	cf	d560800c 04220d04
+v_div_fixup_f64 neg	64	c0	d560000c e4220d04
+v_div_fixup_f64 neg	64	cc	d560000c e4220d04
+v_div_fixup_f64 neg	64	cf	d560000c e4220d04
+v_div_fixup_f64 omod	64	c0	d560000c 0c220d04
+v_div_fixup_f64 omod	64	c0	d560000c 1c220d04
+v_div_fixup_f64 omod	64	cc	d560000c 0c220d04
+v_div_fixup_f64 omod	64	cc	d560000c 1c220d04
+v_div_fixup_f64 omod	64	cf	d560000c 0c220d04
+v_div_fixup_f64 omod	64	cf	d560000c 1c220d04
+v_div_fmas_f32	64	c0	d56f000c 04220d04
+v_div_fmas_f32	64	cc	d56f000c 04220d04
+v_div_fmas_f32	64	cf	d56f000c 04220d04
+v_div_fmas_f32 abs	64	c0	d56f070c 04220d04
+v_div_fmas_f32 abs	64	cc	d56f070c 04220d04
+v_div_fmas_f32 abs	64	cf	d56f070c 04220d04
+v_div_fmas_f32 clamp	64	c0	d56f800c 04220d04
+v_div_fmas_f32 clamp	64	cc	d56f800c 04220d04
+v_div_fmas_f32 clamp	64	cf	d56f800c 04220d04
+v_div_fmas_f32 neg	64	c0	d56f000c e4220d04
+v_div_fmas_f32 neg	64	cc	d56f000c e4220d04
+v_div_fmas_f32 neg	64	cf	d56f000c e4220d04
+v_div_fmas_f32 omod	64	c0	d56f000c 0c220d04
+v_div_fmas_f32 omod	64	c0	d56f000c 1c220d04
+v_div_fmas_f32 omod	64	cc	d56f000c 0c220d04
+v_div_fmas_f32 omod	64	cc	d56f000c 1c220d04
+v_div_fmas_f32 omod	64	cf	d56f000c 0c220d04
+v_div_fmas_f32 omod	64	cf	d56f000c 1c220d04
+v_div_fmas_f64	64	c0	d570000c 04220d04
+v_div_fmas_f64	64	cc	d570000c 04220d04
+v_div_fmas_f64	64	cf	d570000c 04220d04
+v_div_fmas_f64 abs	64	c0	d570070c 04220d04
+v_div_fmas_f64 abs	64	cc	d570070c 04220d04
+v_div_fmas_f64 abs	64	cf	d570070c 04220d04
+v_div_fmas_f64 clamp	64	c0	d570800c 04220d04
+v_div_fmas_f64 clamp	64	cc	d570800c 04220d04
+v_div_fmas_f64 clamp	64	cf	d570800c 04220d04
+v_div_fmas_f64 neg	64	c0	d570000c e4220d04
+v_div_fmas_f64 neg	64	cc	d570000c e4220d04
+v_div_fmas_f64 neg	64	cf	d570000c e4220d04
+v_div_fmas_f64 omod	64	c0	d570000c 0c220d04
+v_div_fmas_f64 omod	64	c0	d570000c 1c220d04
+v_div_fmas_f64 omod	64	cc	d570000c 0c220d04
+v_div_fmas_f64 omod	64	cc	d570000c 1c220d04
+v_div_fmas_f64 omod	64	cf	d570000c 0c220d04
+v_div_fmas_f64 omod	64	cf	d570000c 1c220d04
+v_div_scale_f32	64	c0	d56d0a0c 04220d04
+v_div_scale_f32	64	cc	d56d0a0c 04220d04
+v_div_scale_f32	64	cf	d56d0a0c 04220d04
+v_div_scale_f32 clamp	64	c0	d56d8a0c 04220d04
+v_div_scale_f32 clamp	64	cc	d56d8a0c 04220d04
+v_div_scale_f32 clamp	64	cf	d56d8a0c 04220d04
+v_div_scale_f32 neg	64	c0	d56d0a0c e4220d04
+v_div_scale_f32 neg	64	cc	d56d0a0c e4220d04
+v_div_scale_f32 neg	64	cf	d56d0a0c e4220d04
+v_div_scale_f32 omod	64	c0	d56d0a0c 0c220d04
+v_div_scale_f32 omod	64	c0	d56d0a0c 1c220d04
+v_div_scale_f32 omod	64	cc	d56d0a0c 0c220d04
+v_div_scale_f32 omod	64	cc	d56d0a0c 1c220d04
+v_div_scale_f32 omod	64	cf	d56d0a0c 0c220d04
+v_div_scale_f32 omod	64	cf	d56d0a0c 1c220d04
+v_div_scale_f64	64	c0	d56e0a0c 04220d04
+v_div_scale_f64	64	cc	d56e0a0c 04220d04
+v_div_scale_f64	64	cf	d56e0a0c 04220d04
+v_div_scale_f64 clamp	64	c0	d56e8a0c 04220d04
+v_div_scale_f64 clamp	64	cc	d56e8a0c 04220d04
+v_div_scale_f64 clamp	64	cf	d56e8a0c 04220d04
+v_div_scale_f64 neg	64	c0	d56e0a0c e4220d04
+v_div_scale_f64 neg	64	cc	d56e0a0c e4220d04
+v_div_scale_f64 neg	64	cf	d56e0a0c e4220d04
+v_div_scale_f64 omod	64	c0	d56e0a0c 0c220d04
+v_div_scale_f64 omod	64	c0	d56e0a0c 1c220d04
+v_div_scale_f64 omod	64	cc	d56e0a0c 0c220d04
+v_div_scale_f64 omod	64	cc	d56e0a0c 1c220d04
+v_div_scale_f64 omod	64	cf	d56e0a0c 0c220d04
+v_div_scale_f64 omod	64	cf	d56e0a0c 1c220d04
+v_dot2_f32_f16	64	c0	cc13400c 1c220d04
+v_dot2_f32_f16	64	cc	cc13400c 1c220d04
+v_dot2_f32_f16	64	cf	cc13400c 1c220d04
+v_dot2_i32_i16	64	c0	cc14400c 1c220d04
+v_dot2_u32_u16	64	c0	cc15400c 1c220d04
+v_dot2c_f32_f16	64	c0	04180d04
+v_dot2c_f32_f16	64	cc	04180d04
+v_dot2c_f32_f16	64	cf	04180d04
+v_dot4_i32_i8	64	c0	cc16400c 1c220d04
+v_dot4_u32_u8	64	c0	cc17400c 1c220d04
+v_dot4c_i32_i8	64	c0	1a180d04
+v_dot8_u32_u4	64	c0	cc19400c 1c220d04
+v_exp_f16	64	c0	7e18b104
+v_exp_f16	64	cc	7e18b104
+v_exp_f16	64	cf	7e18b104
+v_exp_f16 abs	64	c0	d5d8010c 00000104
+v_exp_f16 abs	64	cc	d5d8010c 00000104
+v_exp_f16 abs	64	cf	d5d8010c 00000104
+v_exp_f16 clamp	64	c0	d5d8800c 00000104
+v_exp_f16 clamp	64	cc	d5d8800c 00000104
+v_exp_f16 clamp	64	cf	d5d8800c 00000104
+v_exp_f16 neg	64	c0	d5d8000c 20000104
+v_exp_f16 neg	64	cc	d5d8000c 20000104
+v_exp_f16 neg	64	cf	d5d8000c 20000104
+v_exp_f16 omod	64	c0	d5d8000c 08000104
+v_exp_f16 omod	64	c0	d5d8000c 18000104
+v_exp_f16 omod	64	cc	d5d8000c 08000104
+v_exp_f16 omod	64	cc	d5d8000c 18000104
+v_exp_f16 omod	64	cf	d5d8000c 08000104
+v_exp_f16 omod	64	cf	d5d8000c 18000104
+v_exp_f32	64	c0	7e184b04
+v_exp_f32	64	cc	7e184b04
+v_exp_f32	64	cf	7e184b04
+v_exp_f32 abs	64	c0	d5a5010c 00000104
+v_exp_f32 abs	64	cc	d5a5010c 00000104
+v_exp_f32 abs	64	cf	d5a5010c 00000104
+v_exp_f32 clamp	64	c0	d5a5800c 00000104
+v_exp_f32 clamp	64	cc	d5a5800c 00000104
+v_exp_f32 clamp	64	cf	d5a5800c 00000104
+v_exp_f32 neg	64	c0	d5a5000c 20000104
+v_exp_f32 neg	64	cc	d5a5000c 20000104
+v_exp_f32 neg	64	cf	d5a5000c 20000104
+v_exp_f32 omod	64	c0	d5a5000c 08000104
+v_exp_f32 omod	64	c0	d5a5000c 18000104
+v_exp_f32 omod	64	cc	d5a5000c 08000104
+v_exp_f32 omod	64	cc	d5a5000c 18000104
+v_exp_f32 omod	64	cf	d5a5000c 08000104
+v_exp_f32 omod	64	cf	d5a5000c 18000104
+v_ffbh_i32	64	c0	7e187704
+v_ffbh_u32	64	c0	7e187304
+v_ffbl_b32	64	c0	7e187504
+v_floor_f16	64	c0	7e18b704
+v_floor_f16	64	cc	7e18b704
+v_floor_f16	64	cf	7e18b704
+v_floor_f16 abs	64	c0	d5db010c 00000104
+v_floor_f16 abs	64	cc	d5db010c 00000104
+v_floor_f16 abs	64	cf	d5db010c 00000104
+v_floor_f16 clamp	64	c0	d5db800c 00000104
+v_floor_f16 clamp	64	cc	d5db800c 00000104
+v_floor_f16 clamp	64	cf	d5db800c 00000104
+v_floor_f16 neg	64	c0	d5db000c 20000104
+v_floor_f16 neg	64	cc	d5db000c 20000104
+v_floor_f16 neg	64	cf	d5db000c 20000104
+v_floor_f16 omod	64	c0	d5db000c 08000104
+v_floor_f16 omod	64	c0	d5db000c 18000104
+v_floor_f16 omod	64	cc	d5db000c 08000104
+v_floor_f16 omod	64	cc	d5db000c 18000104
+v_floor_f16 omod	64	cf	d5db000c 08000104
+v_floor_f16 omod	64	cf	d5db000c 18000104
+v_floor_f32	64	c0	7e184904
+v_floor_f32	64	cc	7e184904
+v_floor_f32	64	cf	7e184904
+v_floor_f32 abs	64	c0	d5a4010c 00000104
+v_floor_f32 abs	64	cc	d5a4010c 00000104
+v_floor_f32 abs	64	cf	d5a4010c 00000104
+v_floor_f32 clamp	64	c0	d5a4800c 00000104
+v_floor_f32 clamp	64	cc	d5a4800c 00000104
+v_floor_f32 clamp	64	cf	d5a4800c 00000104
+v_floor_f32 neg	64	c0	d5a4000c 20000104
+v_floor_f32 neg	64	cc	d5a4000c 20000104
+v_floor_f32 neg	64	cf	d5a4000c 20000104
+v_floor_f32 omod	64	c0	d5a4000c 08000104
+v_floor_f32 omod	64	c0	d5a4000c 18000104
+v_floor_f32 omod	64	cc	d5a4000c 08000104
+v_floor_f32 omod	64	cc	d5a4000c 18000104
+v_floor_f32 omod	64	cf	d5a4000c 08000104
+v_floor_f32 omod	64	cf	d5a4000c 18000104
+v_floor_f64	64	c0	7e183504
+v_floor_f64	64	cc	7e183504
+v_floor_f64	64	cf	7e183504
+v_floor_f64 abs	64	c0	d59a010c 00000104
+v_floor_f64 abs	64	cc	d59a010c 00000104
+v_floor_f64 abs	64	cf	d59a010c 00000104
+v_floor_f64 clamp	64	c0	d59a800c 00000104
+v_floor_f64 clamp	64	cc	d59a800c 00000104
+v_floor_f64 clamp	64	cf	d59a800c 00000104
+v_floor_f64 neg	64	c0	d59a000c 20000104
+v_floor_f64 neg	64	cc	d59a000c 20000104
+v_floor_f64 neg	64	cf	d59a000c 20000104
+v_floor_f64 omod	64	c0	d59a000c 08000104
+v_floor_f64 omod	64	c0	d59a000c 18000104
+v_floor_f64 omod	64	cc	d59a000c 08000104
+v_floor_f64 omod	64	cc	d59a000c 18000104
+v_floor_f64 omod	64	cf	d59a000c 08000104
+v_floor_f64 omod	64	cf	d59a000c 18000104
+v_fma_f16	64	c0	d74b000c 04220d04
+v_fma_f16	64	cc	d74b000c 04220d04
+v_fma_f16	64	cf	d74b000c 04220d04
+v_fma_f16 abs	64	c0	d74b070c 04220d04
+v_fma_f16 abs	64	cc	d74b070c 04220d04
+v_fma_f16 abs	64	cf	d74b070c 04220d04
+v_fma_f16 clamp	64	c0	d74b800c 04220d04
+v_fma_f16 clamp	64	cc	d74b800c 04220d04
+v_fma_f16 clamp	64	cf	d74b800c 04220d04
+v_fma_f16 neg	64	c0	d74b000c e4220d04
+v_fma_f16 neg	64	cc	d74b000c e4220d04
+v_fma_f16 neg	64	cf	d74b000c e4220d04
+v_fma_f16 omod	64	c0	d74b000c 0c220d04
+v_fma_f16 omod	64	c0	d74b000c 1c220d04
+v_fma_f16 omod	64	cc	d74b000c 0c220d04
+v_fma_f16 omod	64	cc	d74b000c 1c220d04
+v_fma_f16 omod	64	cf	d74b000c 0c220d04
+v_fma_f16 omod	64	cf	d74b000c 1c220d04
+v_fma_f32	64	c0	d54b000c 04220d04
+v_fma_f32	64	cc	d54b000c 04220d04
+v_fma_f32	64	cf	d54b000c 04220d04
+v_fma_f32 abs	64	c0	d54b070c 04220d04
+v_fma_f32 abs	64	cc	d54b070c 04220d04
+v_fma_f32 abs	64	cf	d54b070c 04220d04
+v_fma_f32 clamp	64	c0	d54b800c 04220d04
+v_fma_f32 clamp	64	cc	d54b800c 04220d04
+v_fma_f32 clamp	64	cf	d54b800c 04220d04
+v_fma_f32 neg	64	c0	d54b000c e4220d04
+v_fma_f32 neg	64	cc	d54b000c e4220d04
+v_fma_f32 neg	64	cf	d54b000c e4220d04
+v_fma_f32 omod	64	c0	d54b000c 0c220d04
+v_fma_f32 omod	64	c0	d54b000c 1c220d04
+v_fma_f32 omod	64	cc	d54b000c 0c220d04
+v_fma_f32 omod	64	cc	d54b000c 1c220d04
+v_fma_f32 omod	64	cf	d54b000c 0c220d04
+v_fma_f32 omod	64	cf	d54b000c 1c220d04
+v_fma_f64	64	c0	d54c000c 04220d04
+v_fma_f64	64	cc	d54c000c 04220d04
+v_fma_f64	64	cf	d54c000c 04220d04
+v_fma_f64 abs	64	c0	d54c070c 04220d04
+v_fma_f64 abs	64	cc	d54c070c 04220d04
+v_fma_f64 abs	64	cf	d54c070c 04220d04
+v_fma_f64 clamp	64	c0	d54c800c 04220d04
+v_fma_f64 clamp	64	cc	d54c800c 04220d04
+v_fma_f64 clamp	64	cf	d54c800c 04220d04
+v_fma_f64 neg	64	c0	d54c000c e4220d04
+v_fma_f64 neg	64	cc	d54c000c e4220d04
+v_fma_f64 neg	64	cf	d54c000c e4220d04
+v_fma_f64 omod	64	c0	d54c000c 0c220d04
+v_fma_f64 omod	64	c0	d54c000c 1c220d04
+v_fma_f64 omod	64	cc	d54c000c 0c220d04
+v_fma_f64 omod	64	cc	d54c000c 1c220d04
+v_fma_f64 omod	64	cf	d54c000c 0c220d04
+v_fma_f64 omod	64	cf	d54c000c 1c220d04
+v_fma_mix_f32	64	c0	cc20000c 04220d04
+v_fma_mix_f32	64	cc	cc20000c 04220d04
+v_fma_mix_f32	64	cf	cc20000c 04220d04
+v_fma_mixhi_f16	64	c0	cc22000c 04220d04
+v_fma_mixhi_f16	64	cc	cc22000c 04220d04
+v_fma_mixhi_f16	64	cf	cc22000c 04220d04
+v_fma_mixlo_f16	64	c0	cc21000c 04220d04
+v_fma_mixlo_f16	64	cc	cc21000c 04220d04
+v_fma_mixlo_f16	64	cf	cc21000c 04220d04
+v_fmaak_f16	64	c0	70180d04 00004248
+v_fmaak_f16	64	cc	70180d04 00004248
+v_fmaak_f16	64	cf	70180d04 00004248
+v_fmaak_f32	64	c0	5a180d04 40490fdb
+v_fmaak_f32	64	cc	5a180d04 40490fdb
+v_fmaak_f32	64	cf	5a180d04 40490fdb
+v_fmac_f16	64	c0	6c180d04
+v_fmac_f16	64	cc	6c180d04
+v_fmac_f16	64	cf	6c180d04
+v_fmac_f16 abs	64	c0	d536030c 00020d04
+v_fmac_f16 abs	64	cc	d536030c 00020d04
+v_fmac_f16 abs	64	cf	d536030c 00020d04
+v_fmac_f16 clamp	64	c0	d536800c 00020d04
+v_fmac_f16 clamp	64	cc	d536800c 00020d04
+v_fmac_f16 clamp	64	cf	d536800c 00020d04
+v_fmac_f16 neg	64	c0	d536000c 60020d04
+v_fmac_f16 neg	64	cc	d536000c 60020d04
+v_fmac_f16 neg	64	cf	d536000c 60020d04
+v_fmac_f16 omod	64	c0	d536000c 08020d04
+v_fmac_f16 omod	64	c0	d536000c 18020d04
+v_fmac_f16 omod	64	cc	d536000c 08020d04
+v_fmac_f16 omod	64	cc	d536000c 18020d04
+v_fmac_f16 omod	64	cf	d536000c 08020d04
+v_fmac_f16 omod	64	cf	d536000c 18020d04
+v_fmac_f32	64	c0	56180d04
+v_fmac_f32	64	cc	56180d04
+v_fmac_f32	64	cf	56180d04
+v_fmac_f32 abs	64	c0	d52b030c 00020d04
+v_fmac_f32 abs	64	cc	d52b030c 00020d04
+v_fmac_f32 abs	64	cf	d52b030c 00020d04
+v_fmac_f32 clamp	64	c0	d52b800c 00020d04
+v_fmac_f32 clamp	64	cc	d52b800c 00020d04
+v_fmac_f32 clamp	64	cf	d52b800c 00020d04
+v_fmac_f32 neg	64	c0	d52b000c 60020d04
+v_fmac_f32 neg	64	cc	d52b000c 60020d04
+v_fmac_f32 neg	64	cf	d52b000c 60020d04
+v_fmac_f32 omod	64	c0	d52b000c 08020d04
+v_fmac_f32 omod	64	c0	d52b000c 18020d04
+v_fmac_f32 omod	64	cc	d52b000c 08020d04
+v_fmac_f32 omod	64	cc	d52b000c 18020d04
+v_fmac_f32 omod	64	cf	d52b000c 08020d04
+v_fmac_f32 omod	64	cf	d52b000c 18020d04
+v_fmamk_f16	64	c0	6e180d04 00004248
+v_fmamk_f16	64	cc	6e180d04 00004248
+v_fmamk_f16	64	cf	6e180d04 00004248
+v_fmamk_f32	64	c0	58180d04 40490fdb
+v_fmamk_f32	64	cc	58180d04 40490fdb
+v_fmamk_f32	64	cf	58180d04 40490fdb
+v_fract_f16	64	c0	7e18bf04
+v_fract_f16	64	cc	7e18bf04
+v_fract_f16	64	cf	7e18bf04
+v_fract_f16 abs	64	c0	d5df010c 00000104
+v_fract_f16 abs	64	cc	d5df010c 00000104
+v_fract_f16 abs	64	cf	d5df010c 00000104
+v_fract_f16 clamp	64	c0	d5df800c 00000104
+v_fract_f16 clamp	64	cc	d5df800c 00000104
+v_fract_f16 clamp	64	cf	d5df800c 00000104
+v_fract_f16 neg	64	c0	d5df000c 20000104
+v_fract_f16 neg	64	cc	d5df000c 20000104
+v_fract_f16 neg	64	cf	d5df000c 20000104
+v_fract_f16 omod	64	c0	d5df000c 08000104
+v_fract_f16 omod	64	c0	d5df000c 18000104
+v_fract_f16 omod	64	cc	d5df000c 08000104
+v_fract_f16 omod	64	cc	d5df000c 18000104
+v_fract_f16 omod	64	cf	d5df000c 08000104
+v_fract_f16 omod	64	cf	d5df000c 18000104
+v_fract_f32	64	c0	7e184104
+v_fract_f32	64	cc	7e184104
+v_fract_f32	64	cf	7e184104
+v_fract_f32 abs	64	c0	d5a0010c 00000104
+v_fract_f32 abs	64	cc	d5a0010c 00000104
+v_fract_f32 abs	64	cf	d5a0010c 00000104
+v_fract_f32 clamp	64	c0	d5a0800c 00000104
+v_fract_f32 clamp	64	cc	d5a0800c 00000104
+v_fract_f32 clamp	64	cf	d5a0800c 00000104
+v_fract_f32 neg	64	c0	d5a0000c 20000104
+v_fract_f32 neg	64	cc	d5a0000c 20000104
+v_fract_f32 neg	64	cf	d5a0000c 20000104
+v_fract_f32 omod	64	c0	d5a0000c 08000104
+v_fract_f32 omod	64	c0	d5a0000c 18000104
+v_fract_f32 omod	64	cc	d5a0000c 08000104
+v_fract_f32 omod	64	cc	d5a0000c 18000104
+v_fract_f32 omod	64	cf	d5a0000c 08000104
+v_fract_f32 omod	64	cf	d5a0000c 18000104
+v_fract_f64	64	c0	7e187d04
+v_fract_f64	64	cc	7e187d04
+v_fract_f64	64	cf	7e187d04
+v_fract_f64 abs	64	c0	d5be010c 00000104
+v_fract_f64 abs	64	cc	d5be010c 00000104
+v_fract_f64 abs	64	cf	d5be010c 00000104
+v_fract_f64 clamp	64	c0	d5be800c 00000104
+v_fract_f64 clamp	64	cc	d5be800c 00000104
+v_fract_f64 clamp	64	cf	d5be800c 00000104
+v_fract_f64 neg	64	c0	d5be000c 20000104
+v_fract_f64 neg	64	cc	d5be000c 20000104
+v_fract_f64 neg	64	cf	d5be000c 20000104
+v_fract_f64 omod	64	c0	d5be000c 08000104
+v_fract_f64 omod	64	c0	d5be000c 18000104
+v_fract_f64 omod	64	cc	d5be000c 08000104
+v_fract_f64 omod	64	cc	d5be000c 18000104
+v_fract_f64 omod	64	cf	d5be000c 08000104
+v_fract_f64 omod	64	cf	d5be000c 18000104
+v_frexp_exp_i16_f16	64	c0	7e18b504
+v_frexp_exp_i16_f16	64	cc	7e18b504
+v_frexp_exp_i16_f16	64	cf	7e18b504
+v_frexp_exp_i16_f16 abs	64	c0	d5da010c 00000104
+v_frexp_exp_i16_f16 abs	64	cc	d5da010c 00000104
+v_frexp_exp_i16_f16 abs	64	cf	d5da010c 00000104
+v_frexp_exp_i16_f16 neg	64	c0	d5da000c 20000104
+v_frexp_exp_i16_f16 neg	64	cc	d5da000c 20000104
+v_frexp_exp_i16_f16 neg	64	cf	d5da000c 20000104
+v_frexp_exp_i32_f32	64	c0	7e187f04
+v_frexp_exp_i32_f32	64	cc	7e187f04
+v_frexp_exp_i32_f32	64	cf	7e187f04
+v_frexp_exp_i32_f32 abs	64	c0	d5bf010c 00000104
+v_frexp_exp_i32_f32 abs	64	cc	d5bf010c 00000104
+v_frexp_exp_i32_f32 abs	64	cf	d5bf010c 00000104
+v_frexp_exp_i32_f32 neg	64	c0	d5bf000c 20000104
+v_frexp_exp_i32_f32 neg	64	cc	d5bf000c 20000104
+v_frexp_exp_i32_f32 neg	64	cf	d5bf000c 20000104
+v_frexp_exp_i32_f64	64	c0	7e187904
+v_frexp_exp_i32_f64	64	cc	7e187904
+v_frexp_exp_i32_f64	64	cf	7e187904
+v_frexp_exp_i32_f64 abs	64	c0	d5bc010c 00000104
+v_frexp_exp_i32_f64 abs	64	cc	d5bc010c 00000104
+v_frexp_exp_i32_f64 abs	64	cf	d5bc010c 00000104
+v_frexp_exp_i32_f64 neg	64	c0	d5bc000c 20000104
+v_frexp_exp_i32_f64 neg	64	cc	d5bc000c 20000104
+v_frexp_exp_i32_f64 neg	64	cf	d5bc000c 20000104
+v_frexp_mant_f16	64	c0	7e18b304
+v_frexp_mant_f16	64	cc	7e18b304
+v_frexp_mant_f16	64	cf	7e18b304
+v_frexp_mant_f16 abs	64	c0	d5d9010c 00000104
+v_frexp_mant_f16 abs	64	cc	d5d9010c 00000104
+v_frexp_mant_f16 abs	64	cf	d5d9010c 00000104
+v_frexp_mant_f16 clamp	64	c0	d5d9800c 00000104
+v_frexp_mant_f16 clamp	64	cc	d5d9800c 00000104
+v_frexp_mant_f16 clamp	64	cf	d5d9800c 00000104
+v_frexp_mant_f16 neg	64	c0	d5d9000c 20000104
+v_frexp_mant_f16 neg	64	cc	d5d9000c 20000104
+v_frexp_mant_f16 neg	64	cf	d5d9000c 20000104
+v_frexp_mant_f16 omod	64	c0	d5d9000c 08000104
+v_frexp_mant_f16 omod	64	c0	d5d9000c 18000104
+v_frexp_mant_f16 omod	64	cc	d5d9000c 08000104
+v_frexp_mant_f16 omod	64	cc	d5d9000c 18000104
+v_frexp_mant_f16 omod	64	cf	d5d9000c 08000104
+v_frexp_mant_f16 omod	64	cf	d5d9000c 18000104
+v_frexp_mant_f32	64	c0	7e188104
+v_frexp_mant_f32	64	cc	7e188104
+v_frexp_mant_f32	64	cf	7e188104
+v_frexp_mant_f32 abs	64	c0	d5c0010c 00000104
+v_frexp_mant_f32 abs	64	cc	d5c0010c 00000104
+v_frexp_mant_f32 abs	64	cf	d5c0010c 00000104
+v_frexp_mant_f32 clamp	64	c0	d5c0800c 00000104
+v_frexp_mant_f32 clamp	64	cc	d5c0800c 00000104
+v_frexp_mant_f32 clamp	64	cf	d5c0800c 00000104
+v_frexp_mant_f32 neg	64	c0	d5c0000c 20000104
+v_frexp_mant_f32 neg	64	cc	d5c0000c 20000104
+v_frexp_mant_f32 neg	64	cf	d5c0000c 20000104
+v_frexp_mant_f32 omod	64	c0	d5c0000c 08000104
+v_frexp_mant_f32 omod	64	c0	d5c0000c 18000104
+v_frexp_mant_f32 omod	64	cc	d5c0000c 08000104
+v_frexp_mant_f32 omod	64	cc	d5c0000c 18000104
+v_frexp_mant_f32 omod	64	cf	d5c0000c 08000104
+v_frexp_mant_f32 omod	64	cf	d5c0000c 18000104
+v_frexp_mant_f64	64	c0	7e187b04
+v_frexp_mant_f64	64	cc	7e187b04
+v_frexp_mant_f64	64	cf	7e187b04
+v_frexp_mant_f64 abs	64	c0	d5bd010c 00000104
+v_frexp_mant_f64 abs	64	cc	d5bd010c 00000104
+v_frexp_mant_f64 abs	64	cf	d5bd010c 00000104
+v_frexp_mant_f64 clamp	64	c0	d5bd800c 00000104
+v_frexp_mant_f64 clamp	64	cc	d5bd800c 00000104
+v_frexp_mant_f64 clamp	64	cf	d5bd800c 00000104
+v_frexp_mant_f64 neg	64	c0	d5bd000c 20000104
+v_frexp_mant_f64 neg	64	cc	d5bd000c 20000104
+v_frexp_mant_f64 neg	64	cf	d5bd000c 20000104
+v_frexp_mant_f64 omod	64	c0	d5bd000c 08000104
+v_frexp_mant_f64 omod	64	c0	d5bd000c 18000104
+v_frexp_mant_f64 omod	64	cc	d5bd000c 08000104
+v_frexp_mant_f64 omod	64	cc	d5bd000c 18000104
+v_frexp_mant_f64 omod	64	cf	d5bd000c 08000104
+v_frexp_mant_f64 omod	64	cf	d5bd000c 18000104
+v_ldexp_f16	64	c0	76180d04
+v_ldexp_f16	64	cc	76180d04
+v_ldexp_f16	64	cf	76180d04
+v_ldexp_f16 abs	64	c0	d53b030c 00020d04
+v_ldexp_f16 abs	64	cc	d53b030c 00020d04
+v_ldexp_f16 abs	64	cf	d53b030c 00020d04
+v_ldexp_f16 clamp	64	c0	d53b800c 00020d04
+v_ldexp_f16 clamp	64	cc	d53b800c 00020d04
+v_ldexp_f16 clamp	64	cf	d53b800c 00020d04
+v_ldexp_f16 neg	64	c0	d53b000c 60020d04
+v_ldexp_f16 neg	64	cc	d53b000c 60020d04
+v_ldexp_f16 neg	64	cf	d53b000c 60020d04
+v_ldexp_f16 omod	64	c0	d53b000c 08020d04
+v_ldexp_f16 omod	64	c0	d53b000c 18020d04
+v_ldexp_f16 omod	64	cc	d53b000c 08020d04
+v_ldexp_f16 omod	64	cc	d53b000c 18020d04
+v_ldexp_f16 omod	64	cf	d53b000c 08020d04
+v_ldexp_f16 omod	64	cf	d53b000c 18020d04
+v_ldexp_f32	64	c0	d762000c 04220d04
+v_ldexp_f32	64	cc	d762000c 04220d04
+v_ldexp_f32	64	cf	d762000c 04220d04
+v_ldexp_f32 abs	64	c0	d762030c 04220d04
+v_ldexp_f32 abs	64	cc	d762030c 04220d04
+v_ldexp_f32 abs	64	cf	d762030c 04220d04
+v_ldexp_f32 clamp	64	c0	d762800c 04220d04
+v_ldexp_f32 clamp	64	cc	d762800c 04220d04
+v_ldexp_f32 clamp	64	cf	d762800c 04220d04
+v_ldexp_f32 neg	64	c0	d762000c 64220d04
+v_ldexp_f32 neg	64	cc	d762000c 64220d04
+v_ldexp_f32 neg	64	cf	d762000c 64220d04
+v_ldexp_f32 omod	64	c0	d762000c 0c220d04
+v_ldexp_f32 omod	64	c0	d762000c 1c220d04
+v_ldexp_f32 omod	64	cc	d762000c 0c220d04
+v_ldexp_f32 omod	64	cc	d762000c 1c220d04
+v_ldexp_f32 omod	64	cf	d762000c 0c220d04
+v_ldexp_f32 omod	64	cf	d762000c 1c220d04
+v_ldexp_f64	64	c0	d568000c 04220d04
+v_ldexp_f64	64	cc	d568000c 04220d04
+v_ldexp_f64	64	cf	d568000c 04220d04
+v_ldexp_f64 abs	64	c0	d568030c 04220d04
+v_ldexp_f64 abs	64	cc	d568030c 04220d04
+v_ldexp_f64 abs	64	cf	d568030c 04220d04
+v_ldexp_f64 clamp	64	c0	d568800c 04220d04
+v_ldexp_f64 clamp	64	cc	d568800c 04220d04
+v_ldexp_f64 clamp	64	cf	d568800c 04220d04
+v_ldexp_f64 neg	64	c0	d568000c 64220d04
+v_ldexp_f64 neg	64	cc	d568000c 64220d04
+v_ldexp_f64 neg	64	cf	d568000c 64220d04
+v_ldexp_f64 omod	64	c0	d568000c 0c220d04
+v_ldexp_f64 omod	64	c0	d568000c 1c220d04
+v_ldexp_f64 omod	64	cc	d568000c 0c220d04
+v_ldexp_f64 omod	64	cc	d568000c 1c220d04
+v_ldexp_f64 omod	64	cf	d568000c 0c220d04
+v_ldexp_f64 omod	64	cf	d568000c 1c220d04
+v_lerp_u8	64	c0	d54d000c 04220d04
+v_log_f16	64	c0	7e18af04
+v_log_f16	64	cc	7e18af04
+v_log_f16	64	cf	7e18af04
+v_log_f16 abs	64	c0	d5d7010c 00000104
+v_log_f16 abs	64	cc	d5d7010c 00000104
+v_log_f16 abs	64	cf	d5d7010c 00000104
+v_log_f16 clamp	64	c0	d5d7800c 00000104
+v_log_f16 clamp	64	cc	d5d7800c 00000104
+v_log_f16 clamp	64	cf	d5d7800c 00000104
+v_log_f16 neg	64	c0	d5d7000c 20000104
+v_log_f16 neg	64	cc	d5d7000c 20000104
+v_log_f16 neg	64	cf	d5d7000c 20000104
+v_log_f16 omod	64	c0	d5d7000c 08000104
+v_log_f16 omod	64	c0	d5d7000c 18000104
+v_log_f16 omod	64	cc	d5d7000c 08000104
+v_log_f16 omod	64	cc	d5d7000c 18000104
+v_log_f16 omod	64	cf	d5d7000c 08000104
+v_log_f16 omod	64	cf	d5d7000c 18000104
+v_log_f32	64	c0	7e184f04
+v_log_f32	64	cc	7e184f04
+v_log_f32	64	cf	7e184f04
+v_log_f32 abs	64	c0	d5a7010c 00000104
+v_log_f32 abs	64	cc	d5a7010c 00000104
+v_log_f32 abs	64	cf	d5a7010c 00000104
+v_log_f32 clamp	64	c0	d5a7800c 00000104
+v_log_f32 clamp	64	cc	d5a7800c 00000104
+v_log_f32 clamp	64	cf	d5a7800c 00000104
+v_log_f32 neg	64	c0	d5a7000c 20000104
+v_log_f32 neg	64	cc	d5a7000c 20000104
+v_log_f32 neg	64	cf	d5a7000c 20000104
+v_log_f32 omod	64	c0	d5a7000c 08000104
+v_log_f32 omod	64	c0	d5a7000c 18000104
+v_log_f32 omod	64	cc	d5a7000c 08000104
+v_log_f32 omod	64	cc	d5a7000c 18000104
+v_log_f32 omod	64	cf	d5a7000c 08000104
+v_log_f32 omod	64	cf	d5a7000c 18000104
+v_lshl_add_u32	64	c0	d746000c 04220d04
+v_lshl_or_b32	64	c0	d76f000c 04220d04
+v_lshlrev_b16	64	c0	d714000c 04220d04
+v_lshlrev_b32	64	c0	34180d04
+v_lshlrev_b64	64	c0	d6ff000c 04220d04
+v_lshrrev_b16	64	c0	d707000c 04220d04
+v_lshrrev_b32	64	c0	2c180d04
+v_lshrrev_b64	64	c0	d700000c 04220d04
+v_mac_f32	64	c0	3e180d04
+v_mac_f32	64	cc	3e180d04
+v_mac_f32	64	cf	3e180d04
+v_mac_f32 abs	64	c0	d51f030c 00020d04
+v_mac_f32 abs	64	cc	d51f030c 00020d04
+v_mac_f32 abs	64	cf	d51f030c 00020d04
+v_mac_f32 clamp	64	c0	d51f800c 00020d04
+v_mac_f32 clamp	64	cc	d51f800c 00020d04
+v_mac_f32 clamp	64	cf	d51f800c 00020d04
+v_mac_f32 neg	64	c0	d51f000c 60020d04
+v_mac_f32 neg	64	cc	d51f000c 60020d04
+v_mac_f32 neg	64	cf	d51f000c 60020d04
+v_mac_f32 omod	64	c0	d51f000c 08020d04
+v_mac_f32 omod	64	c0	d51f000c 18020d04
+v_mac_f32 omod	64	cc	d51f000c 08020d04
+v_mac_f32 omod	64	cc	d51f000c 18020d04
+v_mac_f32 omod	64	cf	d51f000c 08020d04
+v_mac_f32 omod	64	cf	d51f000c 18020d04
+v_mac_legacy_f32	64	c0	0c180d04
+v_mac_legacy_f32	64	cc	0c180d04
+v_mac_legacy_f32	64	cf	0c180d04
+v_mac_legacy_f32 abs	64	c0	d506030c 00020d04
+v_mac_legacy_f32 abs	64	cc	d506030c 00020d04
+v_mac_legacy_f32 abs	64	cf	d506030c 00020d04
+v_mac_legacy_f32 clamp	64	c0	d506800c 00020d04
+v_mac_legacy_f32 clamp	64	cc	d506800c 00020d04
+v_mac_legacy_f32 clamp	64	cf	d506800c 00020d04
+v_mac_legacy_f32 neg	64	c0	d506000c 60020d04
+v_mac_legacy_f32 neg	64	cc	d506000c 60020d04
+v_mac_legacy_f32 neg	64	cf	d506000c 60020d04
+v_mac_legacy_f32 omod	64	c0	d506000c 08020d04
+v_mac_legacy_f32 omod	64	c0	d506000c 18020d04
+v_mac_legacy_f32 omod	64	cc	d506000c 08020d04
+v_mac_legacy_f32 omod	64	cc	d506000c 18020d04
+v_mac_legacy_f32 omod	64	cf	d506000c 08020d04
+v_mac_legacy_f32 omod	64	cf	d506000c 18020d04
+v_mad_f32	64	c0	d541000c 04220d04
+v_mad_f32	64	cc	d541000c 04220d04
+v_mad_f32	64	cf	d541000c 04220d04
+v_mad_f32 abs	64	c0	d541070c 04220d04
+v_mad_f32 abs	64	cc	d541070c 04220d04
+v_mad_f32 abs	64	cf	d541070c 04220d04
+v_mad_f32 clamp	64	c0	d541800c 04220d04
+v_mad_f32 clamp	64	cc	d541800c 04220d04
+v_mad_f32 clamp	64	cf	d541800c 04220d04
+v_mad_f32 neg	64	c0	d541000c e4220d04
+v_mad_f32 neg	64	cc	d541000c e4220d04
+v_mad_f32 neg	64	cf	d541000c e4220d04
+v_mad_f32 omod	64	c0	d541000c 0c220d04
+v_mad_f32 omod	64	c0	d541000c 1c220d04
+v_mad_f32 omod	64	cc	d541000c 0c220d04
+v_mad_f32 omod	64	cc	d541000c 1c220d04
+v_mad_f32 omod	64	cf	d541000c 0c220d04
+v_mad_f32 omod	64	cf	d541000c 1c220d04
+v_mad_i16	64	c0	d75e000c 04220d04
+v_mad_i32_i16	64	c0	d775000c 04220d04
+v_mad_i32_i24	64	c0	d542000c 04220d04
+v_mad_i64_i32	64	c0	d5770a0c 04220d04
+v_mad_legacy_f32	64	c0	d540000c 04220d04
+v_mad_legacy_f32	64	cc	d540000c 04220d04
+v_mad_legacy_f32	64	cf	d540000c 04220d04
+v_mad_legacy_f32 abs	64	c0	d540070c 04220d04
+v_mad_legacy_f32 abs	64	cc	d540070c 04220d04
+v_mad_legacy_f32 abs	64	cf	d540070c 04220d04
+v_mad_legacy_f32 clamp	64	c0	d540800c 04220d04
+v_mad_legacy_f32 clamp	64	cc	d540800c 04220d04
+v_mad_legacy_f32 clamp	64	cf	d540800c 04220d04
+v_mad_legacy_f32 neg	64	c0	d540000c e4220d04
+v_mad_legacy_f32 neg	64	cc	d540000c e4220d04
+v_mad_legacy_f32 neg	64	cf	d540000c e4220d04
+v_mad_legacy_f32 omod	64	c0	d540000c 0c220d04
+v_mad_legacy_f32 omod	64	c0	d540000c 1c220d04
+v_mad_legacy_f32 omod	64	cc	d540000c 0c220d04
+v_mad_legacy_f32 omod	64	cc	d540000c 1c220d04
+v_mad_legacy_f32 omod	64	cf	d540000c 0c220d04
+v_mad_legacy_f32 omod	64	cf	d540000c 1c220d04
+v_mad_u16	64	c0	d740000c 04220d04
+v_mad_u32_u16	64	c0	d773000c 04220d04
+v_mad_u32_u24	64	c0	d543000c 04220d04
+v_mad_u64_u32	64	c0	d5760a0c 04220d04
+v_madak_f32	64	c0	42180d04 40490fdb
+v_madak_f32	64	cc	42180d04 40490fdb
+v_madak_f32	64	cf	42180d04 40490fdb
+v_madmk_f32	64	c0	40180d04 40490fdb
+v_madmk_f32	64	cc	40180d04 40490fdb
+v_madmk_f32	64	cf	40180d04 40490fdb
+v_max3_f16	64	c0	d754000c 04220d04
+v_max3_f16	64	cc	d754000c 04220d04
+v_max3_f16	64	cf	d754000c 04220d04
+v_max3_f16 abs	64	c0	d754070c 04220d04
+v_max3_f16 abs	64	cc	d754070c 04220d04
+v_max3_f16 abs	64	cf	d754070c 04220d04
+v_max3_f16 clamp	64	c0	d754800c 04220d04
+v_max3_f16 clamp	64	cc	d754800c 04220d04
+v_max3_f16 clamp	64	cf	d754800c 04220d04
+v_max3_f16 neg	64	c0	d754000c e4220d04
+v_max3_f16 neg	64	cc	d754000c e4220d04
+v_max3_f16 neg	64	cf	d754000c e4220d04
+v_max3_f16 omod	64	c0	d754000c 0c220d04
+v_max3_f16 omod	64	c0	d754000c 1c220d04
+v_max3_f16 omod	64	cc	d754000c 0c220d04
+v_max3_f16 omod	64	cc	d754000c 1c220d04
+v_max3_f16 omod	64	cf	d754000c 0c220d04
+v_max3_f16 omod	64	cf	d754000c 1c220d04
+v_max3_f32	64	c0	d554000c 04220d04
+v_max3_f32	64	cc	d554000c 04220d04
+v_max3_f32	64	cf	d554000c 04220d04
+v_max3_f32 abs	64	c0	d554070c 04220d04
+v_max3_f32 abs	64	cc	d554070c 04220d04
+v_max3_f32 abs	64	cf	d554070c 04220d04
+v_max3_f32 clamp	64	c0	d554800c 04220d04
+v_max3_f32 clamp	64	cc	d554800c 04220d04
+v_max3_f32 clamp	64	cf	d554800c 04220d04
+v_max3_f32 neg	64	c0	d554000c e4220d04
+v_max3_f32 neg	64	cc	d554000c e4220d04
+v_max3_f32 neg	64	cf	d554000c e4220d04
+v_max3_f32 omod	64	c0	d554000c 0c220d04
+v_max3_f32 omod	64	c0	d554000c 1c220d04
+v_max3_f32 omod	64	cc	d554000c 0c220d04
+v_max3_f32 omod	64	cc	d554000c 1c220d04
+v_max3_f32 omod	64	cf	d554000c 0c220d04
+v_max3_f32 omod	64	cf	d554000c 1c220d04
+v_max3_i16	64	c0	d755000c 04220d04
+v_max3_i32	64	c0	d555000c 04220d04
+v_max3_u16	64	c0	d756000c 04220d04
+v_max3_u32	64	c0	d556000c 04220d04
+v_max_f16	64	c0	72180d04
+v_max_f16	64	cc	72180d04
+v_max_f16	64	cf	72180d04
+v_max_f16 abs	64	c0	d539030c 00020d04
+v_max_f16 abs	64	cc	d539030c 00020d04
+v_max_f16 abs	64	cf	d539030c 00020d04
+v_max_f16 clamp	64	c0	d539800c 00020d04
+v_max_f16 clamp	64	cc	d539800c 00020d04
+v_max_f16 clamp	64	cf	d539800c 00020d04
+v_max_f16 neg	64	c0	d539000c 60020d04
+v_max_f16 neg	64	cc	d539000c 60020d04
+v_max_f16 neg	64	cf	d539000c 60020d04
+v_max_f16 omod	64	c0	d539000c 08020d04
+v_max_f16 omod	64	c0	d539000c 18020d04
+v_max_f16 omod	64	cc	d539000c 08020d04
+v_max_f16 omod	64	cc	d539000c 18020d04
+v_max_f16 omod	64	cf	d539000c 08020d04
+v_max_f16 omod	64	cf	d539000c 18020d04
+v_max_f32	64	c0	20180d04
+v_max_f32	64	cc	20180d04
+v_max_f32	64	cf	20180d04
+v_max_f32 abs	64	c0	d510030c 00020d04
+v_max_f32 abs	64	cc	d510030c 00020d04
+v_max_f32 abs	64	cf	d510030c 00020d04
+v_max_f32 clamp	64	c0	d510800c 00020d04
+v_max_f32 clamp	64	cc	d510800c 00020d04
+v_max_f32 clamp	64	cf	d510800c 00020d04
+v_max_f32 neg	64	c0	d510000c 60020d04
+v_max_f32 neg	64	cc	d510000c 60020d04
+v_max_f32 neg	64	cf	d510000c 60020d04
+v_max_f32 omod	64	c0	d510000c 08020d04
+v_max_f32 omod	64	c0	d510000c 18020d04
+v_max_f32 omod	64	cc	d510000c 08020d04
+v_max_f32 omod	64	cc	d510000c 18020d04
+v_max_f32 omod	64	cf	d510000c 08020d04
+v_max_f32 omod	64	cf	d510000c 18020d04
+v_max_f64	64	c0	d567000c 04220d04
+v_max_f64	64	cc	d567000c 04220d04
+v_max_f64	64	cf	d567000c 04220d04
+v_max_f64 abs	64	c0	d567030c 04220d04
+v_max_f64 abs	64	cc	d567030c 04220d04
+v_max_f64 abs	64	cf	d567030c 04220d04
+v_max_f64 clamp	64	c0	d567800c 04220d04
+v_max_f64 clamp	64	cc	d567800c 04220d04
+v_max_f64 clamp	64	cf	d567800c 04220d04
+v_max_f64 neg	64	c0	d567000c 64220d04
+v_max_f64 neg	64	cc	d567000c 64220d04
+v_max_f64 neg	64	cf	d567000c 64220d04
+v_max_f64 omod	64	c0	d567000c 0c220d04
+v_max_f64 omod	64	c0	d567000c 1c220d04
+v_max_f64 omod	64	cc	d567000c 0c220d04
+v_max_f64 omod	64	cc	d567000c 1c220d04
+v_max_f64 omod	64	cf	d567000c 0c220d04
+v_max_f64 omod	64	cf	d567000c 1c220d04
+v_max_i16	64	c0	d70a000c 04220d04
+v_max_i32	64	c0	24180d04
+v_max_u16	64	c0	d709000c 04220d04
+v_max_u32	64	c0	28180d04
+v_mbcnt_hi_u32_b32	64	c0	d766000c 04220d04
+v_mbcnt_lo_u32_b32	64	c0	d765000c 04220d04
+v_med3_f16	64	c0	d757000c 04220d04
+v_med3_f16	64	cc	d757000c 04220d04
+v_med3_f16	64	cf	d757000c 04220d04
+v_med3_f16 abs	64	c0	d757070c 04220d04
+v_med3_f16 abs	64	cc	d757070c 04220d04
+v_med3_f16 abs	64	cf	d757070c 04220d04
+v_med3_f16 clamp	64	c0	d757800c 04220d04
+v_med3_f16 clamp	64	cc	d757800c 04220d04
+v_med3_f16 clamp	64	cf	d757800c 04220d04
+v_med3_f16 neg	64	c0	d757000c e4220d04
+v_med3_f16 neg	64	cc	d757000c e4220d04
+v_med3_f16 neg	64	cf	d757000c e4220d04
+v_med3_f16 omod	64	c0	d757000c 0c220d04
+v_med3_f16 omod	64	c0	d757000c 1c220d04
+v_med3_f16 omod	64	cc	d757000c 0c220d04
+v_med3_f16 omod	64	cc	d757000c 1c220d04
+v_med3_f16 omod	64	cf	d757000c 0c220d04
+v_med3_f16 omod	64	cf	d757000c 1c220d04
+v_med3_f32	64	c0	d557000c 04220d04
+v_med3_f32	64	cc	d557000c 04220d04
+v_med3_f32	64	cf	d557000c 04220d04
+v_med3_f32 abs	64	c0	d557070c 04220d04
+v_med3_f32 abs	64	cc	d557070c 04220d04
+v_med3_f32 abs	64	cf	d557070c 04220d04
+v_med3_f32 clamp	64	c0	d557800c 04220d04
+v_med3_f32 clamp	64	cc	d557800c 04220d04
+v_med3_f32 clamp	64	cf	d557800c 04220d04
+v_med3_f32 neg	64	c0	d557000c e4220d04
+v_med3_f32 neg	64	cc	d557000c e4220d04
+v_med3_f32 neg	64	cf	d557000c e4220d04
+v_med3_f32 omod	64	c0	d557000c 0c220d04
+v_med3_f32 omod	64	c0	d557000c 1c220d04
+v_med3_f32 omod	64	cc	d557000c 0c220d04
+v_med3_f32 omod	64	cc	d557000c 1c220d04
+v_med3_f32 omod	64	cf	d557000c 0c220d04
+v_med3_f32 omod	64	cf	d557000c 1c220d04
+v_med3_i16	64	c0	d758000c 04220d04
+v_med3_i32	64	c0	d558000c 04220d04
+v_med3_u16	64	c0	d759000c 04220d04
+v_med3_u32	64	c0	d559000c 04220d04
+v_min3_f16	64	c0	d751000c 04220d04
+v_min3_f16	64	cc	d751000c 04220d04
+v_min3_f16	64	cf	d751000c 04220d04
+v_min3_f16 abs	64	c0	d751070c 04220d04
+v_min3_f16 abs	64	cc	d751070c 04220d04
+v_min3_f16 abs	64	cf	d751070c 04220d04
+v_min3_f16 clamp	64	c0	d751800c 04220d04
+v_min3_f16 clamp	64	cc	d751800c 04220d04
+v_min3_f16 clamp	64	cf	d751800c 04220d04
+v_min3_f16 neg	64	c0	d751000c e4220d04
+v_min3_f16 neg	64	cc	d751000c e4220d04
+v_min3_f16 neg	64	cf	d751000c e4220d04
+v_min3_f16 omod	64	c0	d751000c 0c220d04
+v_min3_f16 omod	64	c0	d751000c 1c220d04
+v_min3_f16 omod	64	cc	d751000c 0c220d04
+v_min3_f16 omod	64	cc	d751000c 1c220d04
+v_min3_f16 omod	64	cf	d751000c 0c220d04
+v_min3_f16 omod	64	cf	d751000c 1c220d04
+v_min3_f32	64	c0	d551000c 04220d04
+v_min3_f32	64	cc	d551000c 04220d04
+v_min3_f32	64	cf	d551000c 04220d04
+v_min3_f32 abs	64	c0	d551070c 04220d04
+v_min3_f32 abs	64	cc	d551070c 04220d04
+v_min3_f32 abs	64	cf	d551070c 04220d04
+v_min3_f32 clamp	64	c0	d551800c 04220d04
+v_min3_f32 clamp	64	cc	d551800c 04220d04
+v_min3_f32 clamp	64	cf	d551800c 04220d04
+v_min3_f32 neg	64	c0	d551000c e4220d04
+v_min3_f32 neg	64	cc	d551000c e4220d04
+v_min3_f32 neg	64	cf	d551000c e4220d04
+v_min3_f32 omod	64	c0	d551000c 0c220d04
+v_min3_f32 omod	64	c0	d551000c 1c220d04
+v_min3_f32 omod	64	cc	d551000c 0c220d04
+v_min3_f32 omod	64	cc	d551000c 1c220d04
+v_min3_f32 omod	64	cf	d551000c 0c220d04
+v_min3_f32 omod	64	cf	d551000c 1c220d04
+v_min3_i16	64	c0	d752000c 04220d04
+v_min3_i32	64	c0	d552000c 04220d04
+v_min3_u16	64	c0	d753000c 04220d04
+v_min3_u32	64	c0	d553000c 04220d04
+v_min_f16	64	c0	74180d04
+v_min_f16	64	cc	74180d04
+v_min_f16	64	cf	74180d04
+v_min_f16 abs	64	c0	d53a030c 00020d04
+v_min_f16 abs	64	cc	d53a030c 00020d04
+v_min_f16 abs	64	cf	d53a030c 00020d04
+v_min_f16 clamp	64	c0	d53a800c 00020d04
+v_min_f16 clamp	64	cc	d53a800c 00020d04
+v_min_f16 clamp	64	cf	d53a800c 00020d04
+v_min_f16 neg	64	c0	d53a000c 60020d04
+v_min_f16 neg	64	cc	d53a000c 60020d04
+v_min_f16 neg	64	cf	d53a000c 60020d04
+v_min_f16 omod	64	c0	d53a000c 08020d04
+v_min_f16 omod	64	c0	d53a000c 18020d04
+v_min_f16 omod	64	cc	d53a000c 08020d04
+v_min_f16 omod	64	cc	d53a000c 18020d04
+v_min_f16 omod	64	cf	d53a000c 08020d04
+v_min_f16 omod	64	cf	d53a000c 18020d04
+v_min_f32	64	c0	1e180d04
+v_min_f32	64	cc	1e180d04
+v_min_f32	64	cf	1e180d04
+v_min_f32 abs	64	c0	d50f030c 00020d04
+v_min_f32 abs	64	cc	d50f030c 00020d04
+v_min_f32 abs	64	cf	d50f030c 00020d04
+v_min_f32 clamp	64	c0	d50f800c 00020d04
+v_min_f32 clamp	64	cc	d50f800c 00020d04
+v_min_f32 clamp	64	cf	d50f800c 00020d04
+v_min_f32 neg	64	c0	d50f000c 60020d04
+v_min_f32 neg	64	cc	d50f000c 60020d04
+v_min_f32 neg	64	cf	d50f000c 60020d04
+v_min_f32 omod	64	c0	d50f000c 08020d04
+v_min_f32 omod	64	c0	d50f000c 18020d04
+v_min_f32 omod	64	cc	d50f000c 08020d04
+v_min_f32 omod	64	cc	d50f000c 18020d04
+v_min_f32 omod	64	cf	d50f000c 08020d04
+v_min_f32 omod	64	cf	d50f000c 18020d04
+v_min_f64	64	c0	d566000c 04220d04
+v_min_f64	64	cc	d566000c 04220d04
+v_min_f64	64	cf	d566000c 04220d04
+v_min_f64 abs	64	c0	d566030c 04220d04
+v_min_f64 abs	64	cc	d566030c 04220d04
+v_min_f64 abs	64	cf	d566030c 04220d04
+v_min_f64 clamp	64	c0	d566800c 04220d04
+v_min_f64 clamp	64	cc	d566800c 04220d04
+v_min_f64 clamp	64	cf	d566800c 04220d04
+v_min_f64 neg	64	c0	d566000c 64220d04
+v_min_f64 neg	64	cc	d566000c 64220d04
+v_min_f64 neg	64	cf	d566000c 64220d04
+v_min_f64 omod	64	c0	d566000c 0c220d04
+v_min_f64 omod	64	c0	d566000c 1c220d04
+v_min_f64 omod	64	cc	d566000c 0c220d04
+v_min_f64 omod	64	cc	d566000c 1c220d04
+v_min_f64 omod	64	cf	d566000c 0c220d04
+v_min_f64 omod	64	cf	d566000c 1c220d04
+v_min_i16	64	c0	d70c000c 04220d04
+v_min_i32	64	c0	22180d04
+v_min_u16	64	c0	d70b000c 04220d04
+v_min_u32	64	c0	26180d04
+v_mov_b32	64	c0	7e180304
+v_mqsad_pk_u16_u8	64	c0	d573000c 04220d04
+v_mqsad_u32_u8	64	c0	d575000c 04220d04
+v_msad_u8	64	c0	d571000c 04220d04
+v_mul_f16	64	c0	6a180d04
+v_mul_f16	64	cc	6a180d04
+v_mul_f16	64	cf	6a180d04
+v_mul_f16 abs	64	c0	d535030c 00020d04
+v_mul_f16 abs	64	cc	d535030c 00020d04
+v_mul_f16 abs	64	cf	d535030c 00020d04
+v_mul_f16 clamp	64	c0	d535800c 00020d04
+v_mul_f16 clamp	64	cc	d535800c 00020d04
+v_mul_f16 clamp	64	cf	d535800c 00020d04
+v_mul_f16 neg	64	c0	d535000c 60020d04
+v_mul_f16 neg	64	cc	d535000c 60020d04
+v_mul_f16 neg	64	cf	d535000c 60020d04
+v_mul_f16 omod	64	c0	d535000c 08020d04
+v_mul_f16 omod	64	c0	d535000c 18020d04
+v_mul_f16 omod	64	cc	d535000c 08020d04
+v_mul_f16 omod	64	cc	d535000c 18020d04
+v_mul_f16 omod	64	cf	d535000c 08020d04
+v_mul_f16 omod	64	cf	d535000c 18020d04
+v_mul_f32	64	c0	10180d04
+v_mul_f32	64	cc	10180d04
+v_mul_f32	64	cf	10180d04
+v_mul_f32 abs	64	c0	d508030c 00020d04
+v_mul_f32 abs	64	cc	d508030c 00020d04
+v_mul_f32 abs	64	cf	d508030c 00020d04
+v_mul_f32 clamp	64	c0	d508800c 00020d04
+v_mul_f32 clamp	64	cc	d508800c 00020d04
+v_mul_f32 clamp	64	cf	d508800c 00020d04
+v_mul_f32 neg	64	c0	d508000c 60020d04
+v_mul_f32 neg	64	cc	d508000c 60020d04
+v_mul_f32 neg	64	cf	d508000c 60020d04
+v_mul_f32 omod	64	c0	d508000c 08020d04
+v_mul_f32 omod	64	c0	d508000c 18020d04
+v_mul_f32 omod	64	cc	d508000c 08020d04
+v_mul_f32 omod	64	cc	d508000c 18020d04
+v_mul_f32 omod	64	cf	d508000c 08020d04
+v_mul_f32 omod	64	cf	d508000c 18020d04
+v_mul_f64	64	c0	d565000c 04220d04
+v_mul_f64	64	cc	d565000c 04220d04
+v_mul_f64	64	cf	d565000c 04220d04
+v_mul_f64 abs	64	c0	d565030c 04220d04
+v_mul_f64 abs	64	cc	d565030c 04220d04
+v_mul_f64 abs	64	cf	d565030c 04220d04
+v_mul_f64 clamp	64	c0	d565800c 04220d04
+v_mul_f64 clamp	64	cc	d565800c 04220d04
+v_mul_f64 clamp	64	cf	d565800c 04220d04
+v_mul_f64 neg	64	c0	d565000c 64220d04
+v_mul_f64 neg	64	cc	d565000c 64220d04
+v_mul_f64 neg	64	cf	d565000c 64220d04
+v_mul_f64 omod	64	c0	d565000c 0c220d04
+v_mul_f64 omod	64	c0	d565000c 1c220d04
+v_mul_f64 omod	64	cc	d565000c 0c220d04
+v_mul_f64 omod	64	cc	d565000c 1c220d04
+v_mul_f64 omod	64	cf	d565000c 0c220d04
+v_mul_f64 omod	64	cf	d565000c 1c220d04
+v_mul_hi_i32	64	c0	d56c000c 04220d04
+v_mul_hi_i32_i24	64	c0	14180d04
+v_mul_hi_u32	64	c0	d56a000c 04220d04
+v_mul_hi_u32_u24	64	c0	18180d04
+v_mul_i32_i24	64	c0	12180d04
+v_mul_legacy_f32	64	c0	0e180d04
+v_mul_legacy_f32	64	cc	0e180d04
+v_mul_legacy_f32	64	cf	0e180d04
+v_mul_legacy_f32 abs	64	c0	d507030c 00020d04
+v_mul_legacy_f32 abs	64	cc	d507030c 00020d04
+v_mul_legacy_f32 abs	64	cf	d507030c 00020d04
+v_mul_legacy_f32 clamp	64	c0	d507800c 00020d04
+v_mul_legacy_f32 clamp	64	cc	d507800c 00020d04
+v_mul_legacy_f32 clamp	64	cf	d507800c 00020d04
+v_mul_legacy_f32 neg	64	c0	d507000c 60020d04
+v_mul_legacy_f32 neg	64	cc	d507000c 60020d04
+v_mul_legacy_f32 neg	64	cf	d507000c 60020d04
+v_mul_legacy_f32 omod	64	c0	d507000c 08020d04
+v_mul_legacy_f32 omod	64	c0	d507000c 18020d04
+v_mul_legacy_f32 omod	64	cc	d507000c 08020d04
+v_mul_legacy_f32 omod	64	cc	d507000c 18020d04
+v_mul_legacy_f32 omod	64	cf	d507000c 08020d04
+v_mul_legacy_f32 omod	64	cf	d507000c 18020d04
+v_mul_lo_i32	64	c0	d56b000c 04220d04
+v_mul_lo_u16	64	c0	d705000c 04220d04
+v_mul_lo_u32	64	c0	d569000c 04220d04
+v_mul_u32_u24	64	c0	16180d04
+v_mullit_f32	64	c0	d550000c 04220d04
+v_mullit_f32	64	cc	d550000c 04220d04
+v_mullit_f32	64	cf	d550000c 04220d04
+v_mullit_f32 abs	64	c0	d550070c 04220d04
+v_mullit_f32 abs	64	cc	d550070c 04220d04
+v_mullit_f32 abs	64	cf	d550070c 04220d04
+v_mullit_f32 clamp	64	c0	d550800c 04220d04
+v_mullit_f32 clamp	64	cc	d550800c 04220d04
+v_mullit_f32 clamp	64	cf	d550800c 04220d04
+v_mullit_f32 neg	64	c0	d550000c e4220d04
+v_mullit_f32 neg	64	cc	d550000c e4220d04
+v_mullit_f32 neg	64	cf	d550000c e4220d04
+v_mullit_f32 omod	64	c0	d550000c 0c220d04
+v_mullit_f32 omod	64	c0	d550000c 1c220d04
+v_mullit_f32 omod	64	cc	d550000c 0c220d04
+v_mullit_f32 omod	64	cc	d550000c 1c220d04
+v_mullit_f32 omod	64	cf	d550000c 0c220d04
+v_mullit_f32 omod	64	cf	d550000c 1c220d04
+v_not_b32	64	c0	7e186f04
+v_or3_b32	64	c0	d772000c 04220d04
+v_or_b32	64	c0	38180d04
+v_pack_b32_f16	64	c0	d711000c 04220d04
+v_pack_b32_f16	64	cc	d711000c 04220d04
+v_pack_b32_f16	64	cf	d711000c 04220d04
+v_pack_b32_f16 abs	64	c0	d711030c 04220d04
+v_pack_b32_f16 abs	64	cc	d711030c 04220d04
+v_pack_b32_f16 abs	64	cf	d711030c 04220d04
+v_pack_b32_f16 neg	64	c0	d711000c 64220d04
+v_pack_b32_f16 neg	64	cc	d711000c 64220d04
+v_pack_b32_f16 neg	64	cf	d711000c 64220d04
+v_perm_b32	64	c0	d744000c 04220d04
+v_permlane16_b32	64	c0	d777000c 00401d04
+v_permlanex16_b32	64	c0	d778000c 00401d04
+v_pk_add_f16	64	c0	cc0f400c 1c220d04
+v_pk_add_f16	64	cc	cc0f400c 1c220d04
+v_pk_add_f16	64	cf	cc0f400c 1c220d04
+v_pk_add_i16	64	c0	cc02400c 1c220d04
+v_pk_add_u16	64	c0	cc0a400c 1c220d04
+v_pk_ashrrev_i16	64	c0	cc06400c 1c220d04
+v_pk_fma_f16	64	c0	cc0e400c 1c220d04
+v_pk_fma_f16	64	cc	cc0e400c 1c220d04
+v_pk_fma_f16	64	cf	cc0e400c 1c220d04
+v_pk_fmac_f16	64	c0	78180d04
+v_pk_fmac_f16	64	cc	78180d04
+v_pk_fmac_f16	64	cf	78180d04
+v_pk_lshlrev_b16	64	c0	cc04400c 1c220d04
+v_pk_lshrrev_b16	64	c0	cc05400c 1c220d04
+v_pk_mad_i16	64	c0	cc00400c 1c220d04
+v_pk_mad_u16	64	c0	cc09400c 1c220d04
+v_pk_max_f16	64	c0	cc12400c 1c220d04
+v_pk_max_f16	64	cc	cc12400c 1c220d04
+v_pk_max_f16	64	cf	cc12400c 1c220d04
+v_pk_max_i16	64	c0	cc07400c 1c220d04
+v_pk_max_u16	64	c0	cc0c400c 1c220d04
+v_pk_min_f16	64	c0	cc11400c 1c220d04
+v_pk_min_f16	64	cc	cc11400c 1c220d04
+v_pk_min_f16	64	cf	cc11400c 1c220d04
+v_pk_min_i16	64	c0	cc08400c 1c220d04
+v_pk_min_u16	64	c0	cc0d400c 1c220d04
+v_pk_mul_f16	64	c0	cc10400c 1c220d04
+v_pk_mul_f16	64	cc	cc10400c 1c220d04
+v_pk_mul_f16	64	cf	cc10400c 1c220d04
+v_pk_mul_lo_u16	64	c0	cc01400c 1c220d04
+v_pk_sub_i16	64	c0	cc03400c 1c220d04
+v_pk_sub_u16	64	c0	cc0b400c 1c220d04
+v_qsad_pk_u16_u8	64	c0	d572000c 04220d04
+v_rcp_f16	64	c0	7e18a904
+v_rcp_f16	64	cc	7e18a904
+v_rcp_f16	64	cf	7e18a904
+v_rcp_f16 abs	64	c0	d5d4010c 00000104
+v_rcp_f16 abs	64	cc	d5d4010c 00000104
+v_rcp_f16 abs	64	cf	d5d4010c 00000104
+v_rcp_f16 clamp	64	c0	d5d4800c 00000104
+v_rcp_f16 clamp	64	cc	d5d4800c 00000104
+v_rcp_f16 clamp	64	cf	d5d4800c 00000104
+v_rcp_f16 neg	64	c0	d5d4000c 20000104
+v_rcp_f16 neg	64	cc	d5d4000c 20000104
+v_rcp_f16 neg	64	cf	d5d4000c 20000104
+v_rcp_f16 omod	64	c0	d5d4000c 08000104
+v_rcp_f16 omod	64	c0	d5d4000c 18000104
+v_rcp_f16 omod	64	cc	d5d4000c 08000104
+v_rcp_f16 omod	64	cc	d5d4000c 18000104
+v_rcp_f16 omod	64	cf	d5d4000c 08000104
+v_rcp_f16 omod	64	cf	d5d4000c 18000104
+v_rcp_f32	64	c0	7e185504
+v_rcp_f32	64	cc	7e185504
+v_rcp_f32	64	cf	7e185504
+v_rcp_f32 abs	64	c0	d5aa010c 00000104
+v_rcp_f32 abs	64	cc	d5aa010c 00000104
+v_rcp_f32 abs	64	cf	d5aa010c 00000104
+v_rcp_f32 clamp	64	c0	d5aa800c 00000104
+v_rcp_f32 clamp	64	cc	d5aa800c 00000104
+v_rcp_f32 clamp	64	cf	d5aa800c 00000104
+v_rcp_f32 neg	64	c0	d5aa000c 20000104
+v_rcp_f32 neg	64	cc	d5aa000c 20000104
+v_rcp_f32 neg	64	cf	d5aa000c 20000104
+v_rcp_f32 omod	64	c0	d5aa000c 08000104
+v_rcp_f32 omod	64	c0	d5aa000c 18000104
+v_rcp_f32 omod	64	cc	d5aa000c 08000104
+v_rcp_f32 omod	64	cc	d5aa000c 18000104
+v_rcp_f32 omod	64	cf	d5aa000c 08000104
+v_rcp_f32 omod	64	cf	d5aa000c 18000104
+v_rcp_f64	64	c0	7e185f04
+v_rcp_f64	64	cc	7e185f04
+v_rcp_f64	64	cf	7e185f04
+v_rcp_f64 abs	64	c0	d5af010c 00000104
+v_rcp_f64 abs	64	cc	d5af010c 00000104
+v_rcp_f64 abs	64	cf	d5af010c 00000104
+v_rcp_f64 clamp	64	c0	d5af800c 00000104
+v_rcp_f64 clamp	64	cc	d5af800c 00000104
+v_rcp_f64 clamp	64	cf	d5af800c 00000104
+v_rcp_f64 neg	64	c0	d5af000c 20000104
+v_rcp_f64 neg	64	cc	d5af000c 20000104
+v_rcp_f64 neg	64	cf	d5af000c 20000104
+v_rcp_f64 omod	64	c0	d5af000c 08000104
+v_rcp_f64 omod	64	c0	d5af000c 18000104
+v_rcp_f64 omod	64	cc	d5af000c 08000104
+v_rcp_f64 omod	64	cc	d5af000c 18000104
+v_rcp_f64 omod	64	cf	d5af000c 08000104
+v_rcp_f64 omod	64	cf	d5af000c 18000104
+v_rcp_iflag_f32	64	c0	7e185704
+v_rcp_iflag_f32	64	cc	7e185704
+v_rcp_iflag_f32	64	cf	7e185704
+v_rcp_iflag_f32 abs	64	c0	d5ab010c 00000104
+v_rcp_iflag_f32 abs	64	cc	d5ab010c 00000104
+v_rcp_iflag_f32 abs	64	cf	d5ab010c 00000104
+v_rcp_iflag_f32 clamp	64	c0	d5ab800c 00000104
+v_rcp_iflag_f32 clamp	64	cc	d5ab800c 00000104
+v_rcp_iflag_f32 clamp	64	cf	d5ab800c 00000104
+v_rcp_iflag_f32 neg	64	c0	d5ab000c 20000104
+v_rcp_iflag_f32 neg	64	cc	d5ab000c 20000104
+v_rcp_iflag_f32 neg	64	cf	d5ab000c 20000104
+v_rcp_iflag_f32 omod	64	c0	d5ab000c 08000104
+v_rcp_iflag_f32 omod	64	c0	d5ab000c 18000104
+v_rcp_iflag_f32 omod	64	cc	d5ab000c 08000104
+v_rcp_iflag_f32 omod	64	cc	d5ab000c 18000104
+v_rcp_iflag_f32 omod	64	cf	d5ab000c 08000104
+v_rcp_iflag_f32 omod	64	cf	d5ab000c 18000104
+v_readfirstlane_b32	64	c0	7e180504
+v_readlane_b32	64	c0	d760000a 00001d04
+v_rndne_f16	64	c0	7e18bd04
+v_rndne_f16	64	cc	7e18bd04
+v_rndne_f16	64	cf	7e18bd04
+v_rndne_f16 abs	64	c0	d5de010c 00000104
+v_rndne_f16 abs	64	cc	d5de010c 00000104
+v_rndne_f16 abs	64	cf	d5de010c 00000104
+v_rndne_f16 clamp	64	c0	d5de800c 00000104
+v_rndne_f16 clamp	64	cc	d5de800c 00000104
+v_rndne_f16 clamp	64	cf	d5de800c 00000104
+v_rndne_f16 neg	64	c0	d5de000c 20000104
+v_rndne_f16 neg	64	cc	d5de000c 20000104
+v_rndne_f16 neg	64	cf	d5de000c 20000104
+v_rndne_f16 omod	64	c0	d5de000c 08000104
+v_rndne_f16 omod	64	c0	d5de000c 18000104
+v_rndne_f16 omod	64	cc	d5de000c 08000104
+v_rndne_f16 omod	64	cc	d5de000c 18000104
+v_rndne_f16 omod	64	cf	d5de000c 08000104
+v_rndne_f16 omod	64	cf	d5de000c 18000104
+v_rndne_f32	64	c0	7e184704
+v_rndne_f32	64	cc	7e184704
+v_rndne_f32	64	cf	7e184704
+v_rndne_f32 abs	64	c0	d5a3010c 00000104
+v_rndne_f32 abs	64	cc	d5a3010c 00000104
+v_rndne_f32 abs	64	cf	d5a3010c 00000104
+v_rndne_f32 clamp	64	c0	d5a3800c 00000104
+v_rndne_f32 clamp	64	cc	d5a3800c 00000104
+v_rndne_f32 clamp	64	cf	d5a3800c 00000104
+v_rndne_f32 neg	64	c0	d5a3000c 20000104
+v_rndne_f32 neg	64	cc	d5a3000c 20000104
+v_rndne_f32 neg	64	cf	d5a3000c 20000104
+v_rndne_f32 omod	64	c0	d5a3000c 08000104
+v_rndne_f32 omod	64	c0	d5a3000c 18000104
+v_rndne_f32 omod	64	cc	d5a3000c 08000104
+v_rndne_f32 omod	64	cc	d5a3000c 18000104
+v_rndne_f32 omod	64	cf	d5a3000c 08000104
+v_rndne_f32 omod	64	cf	d5a3000c 18000104
+v_rndne_f64	64	c0	7e183304
+v_rndne_f64	64	cc	7e183304
+v_rndne_f64	64	cf	7e183304
+v_rndne_f64 abs	64	c0	d599010c 00000104
+v_rndne_f64 abs	64	cc	d599010c 00000104
+v_rndne_f64 abs	64	cf	d599010c 00000104
+v_rndne_f64 clamp	64	c0	d599800c 00000104
+v_rndne_f64 clamp	64	cc	d599800c 00000104
+v_rndne_f64 clamp	64	cf	d599800c 00000104
+v_rndne_f64 neg	64	c0	d599000c 20000104
+v_rndne_f64 neg	64	cc	d599000c 20000104
+v_rndne_f64 neg	64	cf	d599000c 20000104
+v_rndne_f64 omod	64	c0	d599000c 08000104
+v_rndne_f64 omod	64	c0	d599000c 18000104
+v_rndne_f64 omod	64	cc	d599000c 08000104
+v_rndne_f64 omod	64	cc	d599000c 18000104
+v_rndne_f64 omod	64	cf	d599000c 08000104
+v_rndne_f64 omod	64	cf	d599000c 18000104
+v_rsq_f16	64	c0	7e18ad04
+v_rsq_f16	64	cc	7e18ad04
+v_rsq_f16	64	cf	7e18ad04
+v_rsq_f16 abs	64	c0	d5d6010c 00000104
+v_rsq_f16 abs	64	cc	d5d6010c 00000104
+v_rsq_f16 abs	64	cf	d5d6010c 00000104
+v_rsq_f16 clamp	64	c0	d5d6800c 00000104
+v_rsq_f16 clamp	64	cc	d5d6800c 00000104
+v_rsq_f16 clamp	64	cf	d5d6800c 00000104
+v_rsq_f16 neg	64	c0	d5d6000c 20000104
+v_rsq_f16 neg	64	cc	d5d6000c 20000104
+v_rsq_f16 neg	64	cf	d5d6000c 20000104
+v_rsq_f16 omod	64	c0	d5d6000c 08000104
+v_rsq_f16 omod	64	c0	d5d6000c 18000104
+v_rsq_f16 omod	64	cc	d5d6000c 08000104
+v_rsq_f16 omod	64	cc	d5d6000c 18000104
+v_rsq_f16 omod	64	cf	d5d6000c 08000104
+v_rsq_f16 omod	64	cf	d5d6000c 18000104
+v_rsq_f32	64	c0	7e185d04
+v_rsq_f32	64	cc	7e185d04
+v_rsq_f32	64	cf	7e185d04
+v_rsq_f32 abs	64	c0	d5ae010c 00000104
+v_rsq_f32 abs	64	cc	d5ae010c 00000104
+v_rsq_f32 abs	64	cf	d5ae010c 00000104
+v_rsq_f32 clamp	64	c0	d5ae800c 00000104
+v_rsq_f32 clamp	64	cc	d5ae800c 00000104
+v_rsq_f32 clamp	64	cf	d5ae800c 00000104
+v_rsq_f32 neg	64	c0	d5ae000c 20000104
+v_rsq_f32 neg	64	cc	d5ae000c 20000104
+v_rsq_f32 neg	64	cf	d5ae000c 20000104
+v_rsq_f32 omod	64	c0	d5ae000c 08000104
+v_rsq_f32 omod	64	c0	d5ae000c 18000104
+v_rsq_f32 omod	64	cc	d5ae000c 08000104
+v_rsq_f32 omod	64	cc	d5ae000c 18000104
+v_rsq_f32 omod	64	cf	d5ae000c 08000104
+v_rsq_f32 omod	64	cf	d5ae000c 18000104
+v_rsq_f64	64	c0	7e186304
+v_rsq_f64	64	cc	7e186304
+v_rsq_f64	64	cf	7e186304
+v_rsq_f64 abs	64	c0	d5b1010c 00000104
+v_rsq_f64 abs	64	cc	d5b1010c 00000104
+v_rsq_f64 abs	64	cf	d5b1010c 00000104
+v_rsq_f64 clamp	64	c0	d5b1800c 00000104
+v_rsq_f64 clamp	64	cc	d5b1800c 00000104
+v_rsq_f64 clamp	64	cf	d5b1800c 00000104
+v_rsq_f64 neg	64	c0	d5b1000c 20000104
+v_rsq_f64 neg	64	cc	d5b1000c 20000104
+v_rsq_f64 neg	64	cf	d5b1000c 20000104
+v_rsq_f64 omod	64	c0	d5b1000c 08000104
+v_rsq_f64 omod	64	c0	d5b1000c 18000104
+v_rsq_f64 omod	64	cc	d5b1000c 08000104
+v_rsq_f64 omod	64	cc	d5b1000c 18000104
+v_rsq_f64 omod	64	cf	d5b1000c 08000104
+v_rsq_f64 omod	64	cf	d5b1000c 18000104
+v_sad_hi_u8	64	c0	d55b000c 04220d04
+v_sad_u16	64	c0	d55c000c 04220d04
+v_sad_u32	64	c0	d55d000c 04220d04
+v_sad_u8	64	c0	d55a000c 04220d04
+v_sat_pk_u8_i16	64	c0	7e18c504
+v_sin_f16	64	c0	7e18c104
+v_sin_f16	64	cc	7e18c104
+v_sin_f16	64	cf	7e18c104
+v_sin_f16 abs	64	c0	d5e0010c 00000104
+v_sin_f16 abs	64	cc	d5e0010c 00000104
+v_sin_f16 abs	64	cf	d5e0010c 00000104
+v_sin_f16 clamp	64	c0	d5e0800c 00000104
+v_sin_f16 clamp	64	cc	d5e0800c 00000104
+v_sin_f16 clamp	64	cf	d5e0800c 00000104
+v_sin_f16 neg	64	c0	d5e0000c 20000104
+v_sin_f16 neg	64	cc	d5e0000c 20000104
+v_sin_f16 neg	64	cf	d5e0000c 20000104
+v_sin_f16 omod	64	c0	d5e0000c 08000104
+v_sin_f16 omod	64	c0	d5e0000c 18000104
+v_sin_f16 omod	64	cc	d5e0000c 08000104
+v_sin_f16 omod	64	cc	d5e0000c 18000104
+v_sin_f16 omod	64	cf	d5e0000c 08000104
+v_sin_f16 omod	64	cf	d5e0000c 18000104
+v_sin_f32	64	c0	7e186b04
+v_sin_f32	64	cc	7e186b04
+v_sin_f32	64	cf	7e186b04
+v_sin_f32 abs	64	c0	d5b5010c 00000104
+v_sin_f32 abs	64	cc	d5b5010c 00000104
+v_sin_f32 abs	64	cf	d5b5010c 00000104
+v_sin_f32 clamp	64	c0	d5b5800c 00000104
+v_sin_f32 clamp	64	cc	d5b5800c 00000104
+v_sin_f32 clamp	64	cf	d5b5800c 00000104
+v_sin_f32 neg	64	c0	d5b5000c 20000104
+v_sin_f32 neg	64	cc	d5b5000c 20000104
+v_sin_f32 neg	64	cf	d5b5000c 20000104
+v_sin_f32 omod	64	c0	d5b5000c 08000104
+v_sin_f32 omod	64	c0	d5b5000c 18000104
+v_sin_f32 omod	64	cc	d5b5000c 08000104
+v_sin_f32 omod	64	cc	d5b5000c 18000104
+v_sin_f32 omod	64	cf	d5b5000c 08000104
+v_sin_f32 omod	64	cf	d5b5000c 18000104
+v_sqrt_f16	64	c0	7e18ab04
+v_sqrt_f16	64	cc	7e18ab04
+v_sqrt_f16	64	cf	7e18ab04
+v_sqrt_f16 abs	64	c0	d5d5010c 00000104
+v_sqrt_f16 abs	64	cc	d5d5010c 00000104
+v_sqrt_f16 abs	64	cf	d5d5010c 00000104
+v_sqrt_f16 clamp	64	c0	d5d5800c 00000104
+v_sqrt_f16 clamp	64	cc	d5d5800c 00000104
+v_sqrt_f16 clamp	64	cf	d5d5800c 00000104
+v_sqrt_f16 neg	64	c0	d5d5000c 20000104
+v_sqrt_f16 neg	64	cc	d5d5000c 20000104
+v_sqrt_f16 neg	64	cf	d5d5000c 20000104
+v_sqrt_f16 omod	64	c0	d5d5000c 08000104
+v_sqrt_f16 omod	64	c0	d5d5000c 18000104
+v_sqrt_f16 omod	64	cc	d5d5000c 08000104
+v_sqrt_f16 omod	64	cc	d5d5000c 18000104
+v_sqrt_f16 omod	64	cf	d5d5000c 08000104
+v_sqrt_f16 omod	64	cf	d5d5000c 18000104
+v_sqrt_f32	64	c0	7e186704
+v_sqrt_f32	64	cc	7e186704
+v_sqrt_f32	64	cf	7e186704
+v_sqrt_f32 abs	64	c0	d5b3010c 00000104
+v_sqrt_f32 abs	64	cc	d5b3010c 00000104
+v_sqrt_f32 abs	64	cf	d5b3010c 00000104
+v_sqrt_f32 clamp	64	c0	d5b3800c 00000104
+v_sqrt_f32 clamp	64	cc	d5b3800c 00000104
+v_sqrt_f32 clamp	64	cf	d5b3800c 00000104
+v_sqrt_f32 neg	64	c0	d5b3000c 20000104
+v_sqrt_f32 neg	64	cc	d5b3000c 20000104
+v_sqrt_f32 neg	64	cf	d5b3000c 20000104
+v_sqrt_f32 omod	64	c0	d5b3000c 08000104
+v_sqrt_f32 omod	64	c0	d5b3000c 18000104
+v_sqrt_f32 omod	64	cc	d5b3000c 08000104
+v_sqrt_f32 omod	64	cc	d5b3000c 18000104
+v_sqrt_f32 omod	64	cf	d5b3000c 08000104
+v_sqrt_f32 omod	64	cf	d5b3000c 18000104
+v_sqrt_f64	64	c0	7e186904
+v_sqrt_f64	64	cc	7e186904
+v_sqrt_f64	64	cf	7e186904
+v_sqrt_f64 abs	64	c0	d5b4010c 00000104
+v_sqrt_f64 abs	64	cc	d5b4010c 00000104
+v_sqrt_f64 abs	64	cf	d5b4010c 00000104
+v_sqrt_f64 clamp	64	c0	d5b4800c 00000104
+v_sqrt_f64 clamp	64	cc	d5b4800c 00000104
+v_sqrt_f64 clamp	64	cf	d5b4800c 00000104
+v_sqrt_f64 neg	64	c0	d5b4000c 20000104
+v_sqrt_f64 neg	64	cc	d5b4000c 20000104
+v_sqrt_f64 neg	64	cf	d5b4000c 20000104
+v_sqrt_f64 omod	64	c0	d5b4000c 08000104
+v_sqrt_f64 omod	64	c0	d5b4000c 18000104
+v_sqrt_f64 omod	64	cc	d5b4000c 08000104
+v_sqrt_f64 omod	64	cc	d5b4000c 18000104
+v_sqrt_f64 omod	64	cf	d5b4000c 08000104
+v_sqrt_f64 omod	64	cf	d5b4000c 18000104
+v_sub_co_ci_u32	64	c0	52180d04
+v_sub_co_u32	64	c0	d7100a0c 04220d04
+v_sub_f16	64	c0	66180d04
+v_sub_f16	64	cc	66180d04
+v_sub_f16	64	cf	66180d04
+v_sub_f16 abs	64	c0	d533030c 00020d04
+v_sub_f16 abs	64	cc	d533030c 00020d04
+v_sub_f16 abs	64	cf	d533030c 00020d04
+v_sub_f16 clamp	64	c0	d533800c 00020d04
+v_sub_f16 clamp	64	cc	d533800c 00020d04
+v_sub_f16 clamp	64	cf	d533800c 00020d04
+v_sub_f16 neg	64	c0	d533000c 60020d04
+v_sub_f16 neg	64	cc	d533000c 60020d04
+v_sub_f16 neg	64	cf	d533000c 60020d04
+v_sub_f16 omod	64	c0	d533000c 08020d04
+v_sub_f16 omod	64	c0	d533000c 18020d04
+v_sub_f16 omod	64	cc	d533000c 08020d04
+v_sub_f16 omod	64	cc	d533000c 18020d04
+v_sub_f16 omod	64	cf	d533000c 08020d04
+v_sub_f16 omod	64	cf	d533000c 18020d04
+v_sub_f32	64	c0	08180d04
+v_sub_f32	64	cc	08180d04
+v_sub_f32	64	cf	08180d04
+v_sub_f32 abs	64	c0	d504030c 00020d04
+v_sub_f32 abs	64	cc	d504030c 00020d04
+v_sub_f32 abs	64	cf	d504030c 00020d04
+v_sub_f32 clamp	64	c0	d504800c 00020d04
+v_sub_f32 clamp	64	cc	d504800c 00020d04
+v_sub_f32 clamp	64	cf	d504800c 00020d04
+v_sub_f32 neg	64	c0	d504000c 60020d04
+v_sub_f32 neg	64	cc	d504000c 60020d04
+v_sub_f32 neg	64	cf	d504000c 60020d04
+v_sub_f32 omod	64	c0	d504000c 08020d04
+v_sub_f32 omod	64	c0	d504000c 18020d04
+v_sub_f32 omod	64	cc	d504000c 08020d04
+v_sub_f32 omod	64	cc	d504000c 18020d04
+v_sub_f32 omod	64	cf	d504000c 08020d04
+v_sub_f32 omod	64	cf	d504000c 18020d04
+v_sub_nc_i16	64	c0	d70e000c 04220d04
+v_sub_nc_i32	64	c0	d776000c 04220d04
+v_sub_nc_u16	64	c0	d704000c 04220d04
+v_sub_nc_u32	64	c0	4c180d04
+v_subrev_co_ci_u32	64	c0	54180d04
+v_subrev_co_u32	64	c0	d7190a0c 04220d04
+v_subrev_f16	64	c0	68180d04
+v_subrev_f16	64	cc	68180d04
+v_subrev_f16	64	cf	68180d04
+v_subrev_f16 abs	64	c0	d534030c 00020d04
+v_subrev_f16 abs	64	cc	d534030c 00020d04
+v_subrev_f16 abs	64	cf	d534030c 00020d04
+v_subrev_f16 clamp	64	c0	d534800c 00020d04
+v_subrev_f16 clamp	64	cc	d534800c 00020d04
+v_subrev_f16 clamp	64	cf	d534800c 00020d04
+v_subrev_f16 neg	64	c0	d534000c 60020d04
+v_subrev_f16 neg	64	cc	d534000c 60020d04
+v_subrev_f16 neg	64	cf	d534000c 60020d04
+v_subrev_f16 omod	64	c0	d534000c 08020d04
+v_subrev_f16 omod	64	c0	d534000c 18020d04
+v_subrev_f16 omod	64	cc	d534000c 08020d04
+v_subrev_f16 omod	64	cc	d534000c 18020d04
+v_subrev_f16 omod	64	cf	d534000c 08020d04
+v_subrev_f16 omod	64	cf	d534000c 18020d04
+v_subrev_f32	64	c0	0a180d04
+v_subrev_f32	64	cc	0a180d04
+v_subrev_f32	64	cf	0a180d04
+v_subrev_f32 abs	64	c0	d505030c 00020d04
+v_subrev_f32 abs	64	cc	d505030c 00020d04
+v_subrev_f32 abs	64	cf	d505030c 00020d04
+v_subrev_f32 clamp	64	c0	d505800c 00020d04
+v_subrev_f32 clamp	64	cc	d505800c 00020d04
+v_subrev_f32 clamp	64	cf	d505800c 00020d04
+v_subrev_f32 neg	64	c0	d505000c 60020d04
+v_subrev_f32 neg	64	cc	d505000c 60020d04
+v_subrev_f32 neg	64	cf	d505000c 60020d04
+v_subrev_f32 omod	64	c0	d505000c 08020d04
+v_subrev_f32 omod	64	c0	d505000c 18020d04
+v_subrev_f32 omod	64	cc	d505000c 08020d04
+v_subrev_f32 omod	64	cc	d505000c 18020d04
+v_subrev_f32 omod	64	cf	d505000c 08020d04
+v_subrev_f32 omod	64	cf	d505000c 18020d04
+v_subrev_nc_u32	64	c0	4e180d04
+v_swap_b32	64	c0	7e18cb04
+v_trig_preop_f64	64	c0	d574000c 04220d04
+v_trig_preop_f64	64	cc	d574000c 04220d04
+v_trig_preop_f64	64	cf	d574000c 04220d04
+v_trig_preop_f64 abs	64	c0	d574030c 04220d04
+v_trig_preop_f64 abs	64	cc	d574030c 04220d04
+v_trig_preop_f64 abs	64	cf	d574030c 04220d04
+v_trig_preop_f64 clamp	64	c0	d574800c 04220d04
+v_trig_preop_f64 clamp	64	cc	d574800c 04220d04
+v_trig_preop_f64 clamp	64	cf	d574800c 04220d04
+v_trig_preop_f64 neg	64	c0	d574000c 64220d04
+v_trig_preop_f64 neg	64	cc	d574000c 64220d04
+v_trig_preop_f64 neg	64	cf	d574000c 64220d04
+v_trig_preop_f64 omod	64	c0	d574000c 0c220d04
+v_trig_preop_f64 omod	64	c0	d574000c 1c220d04
+v_trig_preop_f64 omod	64	cc	d574000c 0c220d04
+v_trig_preop_f64 omod	64	cc	d574000c 1c220d04
+v_trig_preop_f64 omod	64	cf	d574000c 0c220d04
+v_trig_preop_f64 omod	64	cf	d574000c 1c220d04
+v_trunc_f16	64	c0	7e18bb04
+v_trunc_f16	64	cc	7e18bb04
+v_trunc_f16	64	cf	7e18bb04
+v_trunc_f16 abs	64	c0	d5dd010c 00000104
+v_trunc_f16 abs	64	cc	d5dd010c 00000104
+v_trunc_f16 abs	64	cf	d5dd010c 00000104
+v_trunc_f16 clamp	64	c0	d5dd800c 00000104
+v_trunc_f16 clamp	64	cc	d5dd800c 00000104
+v_trunc_f16 clamp	64	cf	d5dd800c 00000104
+v_trunc_f16 neg	64	c0	d5dd000c 20000104
+v_trunc_f16 neg	64	cc	d5dd000c 20000104
+v_trunc_f16 neg	64	cf	d5dd000c 20000104
+v_trunc_f16 omod	64	c0	d5dd000c 08000104
+v_trunc_f16 omod	64	c0	d5dd000c 18000104
+v_trunc_f16 omod	64	cc	d5dd000c 08000104
+v_trunc_f16 omod	64	cc	d5dd000c 18000104
+v_trunc_f16 omod	64	cf	d5dd000c 08000104
+v_trunc_f16 omod	64	cf	d5dd000c 18000104
+v_trunc_f32	64	c0	7e184304
+v_trunc_f32	64	cc	7e184304
+v_trunc_f32	64	cf	7e184304
+v_trunc_f32 abs	64	c0	d5a1010c 00000104
+v_trunc_f32 abs	64	cc	d5a1010c 00000104
+v_trunc_f32 abs	64	cf	d5a1010c 00000104
+v_trunc_f32 clamp	64	c0	d5a1800c 00000104
+v_trunc_f32 clamp	64	cc	d5a1800c 00000104
+v_trunc_f32 clamp	64	cf	d5a1800c 00000104
+v_trunc_f32 neg	64	c0	d5a1000c 20000104
+v_trunc_f32 neg	64	cc	d5a1000c 20000104
+v_trunc_f32 neg	64	cf	d5a1000c 20000104
+v_trunc_f32 omod	64	c0	d5a1000c 08000104
+v_trunc_f32 omod	64	c0	d5a1000c 18000104
+v_trunc_f32 omod	64	cc	d5a1000c 08000104
+v_trunc_f32 omod	64	cc	d5a1000c 18000104
+v_trunc_f32 omod	64	cf	d5a1000c 08000104
+v_trunc_f32 omod	64	cf	d5a1000c 18000104
+v_trunc_f64	64	c0	7e182f04
+v_trunc_f64	64	cc	7e182f04
+v_trunc_f64	64	cf	7e182f04
+v_trunc_f64 abs	64	c0	d597010c 00000104
+v_trunc_f64 abs	64	cc	d597010c 00000104
+v_trunc_f64 abs	64	cf	d597010c 00000104
+v_trunc_f64 clamp	64	c0	d597800c 00000104
+v_trunc_f64 clamp	64	cc	d597800c 00000104
+v_trunc_f64 clamp	64	cf	d597800c 00000104
+v_trunc_f64 neg	64	c0	d597000c 20000104
+v_trunc_f64 neg	64	cc	d597000c 20000104
+v_trunc_f64 neg	64	cf	d597000c 20000104
+v_trunc_f64 omod	64	c0	d597000c 08000104
+v_trunc_f64 omod	64	c0	d597000c 18000104
+v_trunc_f64 omod	64	cc	d597000c 08000104
+v_trunc_f64 omod	64	cc	d597000c 18000104
+v_trunc_f64 omod	64	cf	d597000c 08000104
+v_trunc_f64 omod	64	cf	d597000c 18000104
+v_writelane_b32	64	c0	d761000c 0000200e
+v_xad_u32	64	c0	d745000c 04220d04
+v_xnor_b32	64	c0	3c180d04
+v_xor3_b32	64	c0	d578000c 04220d04
+v_xor_b32	64	c0	3a180d04

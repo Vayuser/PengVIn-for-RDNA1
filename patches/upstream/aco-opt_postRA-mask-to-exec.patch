@@ -1,0 +1,102 @@
+From 1fe2959e8dd362672c22c0a6525a7b1cee194469 Mon Sep 17 00:00:00 2001
+From: lobomfz <lobomfz@protonmail.com>
+Date: Thu, 3 Dec 2026 12:03:22 -0300
+Subject: [PATCH] aco/opt_postRA: don't move a mask to exec while a reassigned
+ operand reads it
+
+try_reassign_split_vector() makes an instruction read a p_split_vector
+definition from the registers of the split's operand. When that operand
+is the mask that try_optimize_branching_sequence() then writes to exec
+instead, nothing writes those registers anymore:
+
+   s2: %0:exec = v_cmpx_lt_f32 %1:v[0], %2:v[1]
+   s1: %5:s[4],  s1: %4:s[5] = p_split_vector %0:exec
+   s1: %6:s[6] = s_ff1_i32_b32 %5:s[8]
+
+s_ff1_i32_b32 reads s8, which holds whatever was there before.
+
+Don't optimize when an instruction between the mask's write and the exec
+copy reads another temporary from the mask's registers.
+
+Seen in wave64 compute shaders that read the first active lane of a
+mask before branching on it: they read the value of a wrong lane.
+
+Cc: mesa-stable
+---
+ src/amd/compiler/aco_optimizer_postRA.cpp     | 13 +++++++
+ .../compiler/tests/test_optimizer_postRA.cpp  | 38 +++++++++++++++++++
+ 2 files changed, 51 insertions(+)
+
+diff --git a/src/amd/compiler/aco_optimizer_postRA.cpp b/src/amd/compiler/aco_optimizer_postRA.cpp
+index e68510be..a5556994 100644
+--- a/src/amd/compiler/aco_optimizer_postRA.cpp
++++ b/src/amd/compiler/aco_optimizer_postRA.cpp
+@@ -1128,6 +1128,19 @@ try_optimize_branching_sequence(pr_opt_ctx& ctx, aco_ptr<Instruction>& exec_copy
+          return false;
+    }
+ 
++   for (unsigned i = exec_val_idx.instr + 1; i < ctx.current_instr_idx; i++) {
++      Instruction* instr = ctx.current_block->instructions[i].get();
++      if (!instr)
++         continue;
++      for (const Operand& op : instr->operands) {
++         if (!op.isTemp() || op.getTemp() == exec_copy_op.getTemp())
++            continue;
++         if (op.physReg() + op.size() > exec_wr_def.physReg() &&
++             exec_wr_def.physReg() + exec_wr_def.size() > op.physReg())
++            return false;
++      }
++   }
++
+    /* When exec_val and exec_copy are non-adjacent, check whether there are any
+     * instructions inbetween (besides p_logical_end) which may inhibit the optimization.
+     */
+diff --git a/src/amd/compiler/tests/test_optimizer_postRA.cpp b/src/amd/compiler/tests/test_optimizer_postRA.cpp
+index a73cc0a2..d0357c89 100644
+--- a/src/amd/compiler/tests/test_optimizer_postRA.cpp
++++ b/src/amd/compiler/tests/test_optimizer_postRA.cpp
+@@ -1040,3 +1040,41 @@ BEGIN_TEST(optimizer_postRA.branching_sequence.tied_defs)
+ 
+    finish_optimizer_postRA_test();
+ END_TEST
++
++BEGIN_TEST(optimizer_postRA.branching_sequence.split_vector_reassigned)
++   //>> v1: %a:v[0], v1: %b:v[1] = p_startpgm
++   if (!setup_cs("v1 v1", GFX10_3))
++      return;
++
++   Operand a(inputs[0], PhysReg(256));
++   Operand b(inputs[1], PhysReg(257));
++
++   //! s2: %m:s[8-9] = v_cmp_lt_f32 %a:v[0], %b:v[1]
++   //! s1: %lo:s[4], s1: %hi:s[5] = p_split_vector %m:s[8-9]
++   //! s1: %f:s[6] = s_ff1_i32_b32 %lo:s[8]
++   //! s2: %_:exec = p_parallelcopy %m:s[8-9]
++   //! p_cbranch_nz BB1, BB2
++   Temp m = bld.vopc_e64(aco_opcode::v_cmp_lt_f32, bld.def(bld.lm, PhysReg(8)), a, b);
++   Instruction* split = bld.pseudo(aco_opcode::p_split_vector, bld.def(s1, PhysReg(4)),
++                                   bld.def(s1, PhysReg(5)), Operand(m, PhysReg(8)));
++   Temp lo = split->definitions[0].getTemp();
++   Temp hi = split->definitions[1].getTemp();
++   Temp f = bld.sop1(aco_opcode::s_ff1_i32_b32, bld.def(s1, PhysReg(6)), Operand(lo, PhysReg(4)));
++
++   emit_divergent_if_else(
++      program.get(), bld, Operand(m, PhysReg(8)),
++      [&]() -> void
++      {
++         //! BB1
++         //! /* logical preds: BB0, / linear preds: BB0, / kind: */
++         //! p_logical_start
++         //! p_unit_test 0, %f:s[6]
++         //! p_unit_test 1, %lo:s[4], %hi:s[5]
++         writeout(0, Operand(f, PhysReg(6)));
++         bld.pseudo(aco_opcode::p_unit_test, Operand::c32(1), Operand(lo, PhysReg(4)),
++                    Operand(hi, PhysReg(5)));
++      },
++      [&]() -> void {}, true);
++
++   finish_optimizer_postRA_test();
++END_TEST
+-- 
+2.56.1
+

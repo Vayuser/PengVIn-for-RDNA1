@@ -1,0 +1,442 @@
+# RICO key bindings, RDR2-style. Each line: ACTION = Key[, Key...]
+#
+# Every key named here is an input of its own in the game, shared by all of its actions the way
+# a controller button is: the game picks among them by context (F antagonises while you are
+# locked on to someone, and punches in a fight). A key does nothing outside its actions (Space
+# jumps, but does not accept in menus or on the phone).
+# Keys not named here work as before: W/A/S/D, mouse look, left / right click (fire / aim and
+# lock on), the mouse wheel, the arrows and the number pad.
+#
+# Extras: "Key unless ACTION" / "Key if ACTION" (only while that action is off / on), and "Key!"
+# (the action gets an input of its own, apart from the key's other actions).
+# Key names: A-Z, 0-9, F1-F12, Space, Shift, Ctrl, Alt, Tab, CapsLock, Enter, Backspace,
+# Insert, Delete, Home, End, PageUp, PageDown, ArrowUp/Down/Left/Right, Comma, Period, Minus,
+# Equals, LeftBracket, RightBracket, Semicolon, Quote, Slash, Backslash, Backquote, Numpad0-9,
+# MiddleClick. An action may have several keys; a key several actions.
+
+# --- Home keys of the pad's buttons -----------------------------------------------------
+# PAD_<button> = Key: every action whose first binding is that button and that this file gives no
+# key gets the key, so its prompt shows the key and the key does it, as the button would (the
+# title picks among a button's actions by context). Actions named below keep their own keys.
+# A native key (right click) takes them on the end of its line instead: it sends the button for
+# them when none of its own actions is active. Each key is the one this file already uses most on
+# that button (L1: Q, the menus' tab left; R1: R, the radio wheel's tab right; View: F1, as M is
+# the map's open and close). The menus' d-pad actions are the arrows'.
+PAD_TRIANGLE = E
+PAD_SQUARE = F
+PAD_CROSS = Space
+PAD_CIRCLE = Backspace
+PAD_L3 = Shift
+PAD_R3 = V
+PAD_R2 = LeftClick
+PAD_L2 = RightClick
+PAD_DPAD_UP = B
+PAD_DPAD_RIGHT = Home
+PAD_OPTIONS = P
+PAD_L1 = Q
+PAD_R1 = R
+PAD_DPAD_DOWN = Z
+PAD_DPAD_LEFT = X
+PAD_VIEW = F1
+
+# --- Common ----------------------------------------------------------------------------
+# Esc (and P): the pause menu (map, save game...); in menus Esc goes back / closes them.
+# Esc pauses only while INPUT_FRONTEND_CANCEL is on: in play and in the pause menu it is, in the
+# wardrobe (and screens like it) it is not, and there Esc is the held Exit (INPUT_GAME_MENU_CANCEL),
+# which the pause would take over. P always pauses.
+INPUT_FRONTEND_PAUSE = P, Esc if INPUT_FRONTEND_CANCEL
+INPUT_FRONTEND_PAUSE_ALTERNATE = Esc if INPUT_FRONTEND_CANCEL
+# A prompt shows the FIRST key written for its action (all of an action's lines together).
+# Back / exit / close in every menu, on the map, in photo mode and in script menus: Esc only.
+# Each of these actions is bound here and nowhere else.
+INPUT_FRONTEND_CANCEL = Esc
+INPUT_GAME_MENU_CANCEL = Esc
+# M closes the map it opens (on the map INPUT_MAP is off and its Cancel closes it). Esc stays
+# first: the prompt's key.
+INPUT_MAP_MENU_CANCEL = Esc, Tab if RICO_LEGEND_OPEN, M
+INPUT_FRONTEND_RRIGHT = Esc
+INPUT_SCRIPT_RRIGHT = Esc
+INPUT_MINIGAME_QUIT = Esc
+INPUT_QUIT = Esc
+# Map: recenter (the pad's left stick click) and 2D view (right stick click); the same buttons in
+# the other menus. Photo studio in the pause menu.
+# Map: Tab opens the legend (the pad's d-pad right there) and closes it again (the map's Cancel,
+# above, only while it is open). RICO_LEGEND_OPEN is RICO's own: Tab and Esc keep it.
+INPUT_MAP_MENU_RIGHT = Tab unless RICO_LEGEND_OPEN
+INPUT_MAP_MENU_LS = Shift
+INPUT_MAP_MENU_RS = C
+INPUT_FRONTEND_LS = Shift
+INPUT_FRONTEND_RS = C
+INPUT_GAME_MENU_LS = Shift
+INPUT_GAME_MENU_RS = C
+INPUT_FRONTEND_PHOTO_MODE = F
+# A message box (photo mode's "Couldn't save"): its own accept (the pad's A) and back (B), which
+# had no key (RICO_LISTEN binding audit, 2026-12-05): Enter, Esc.
+0x79767699 = Enter
+0xe7d49e21 = Esc
+INPUT_FEED_INTERACT = F1
+INPUT_FEED_INTERACT_HOLD = F1
+INPUT_MAP = M
+INPUT_ENTER = E
+INPUT_VEH_EXIT = E
+
+# --- Camera ----------------------------------------------------------------------------
+INPUT_LOOK_BEHIND = C
+INPUT_CINEMATIC_CAM_CHANGE_SHOT = C
+# Smoke on V: the pad's RB with cigarettes out (unnamed; of RB's actions it stayed held with
+# RB, controller watch 2026-12-05; 0xb3faec5a, the other one, did not smoke).
+0x7e29e406 = V
+INPUT_NEXT_CAMERA = V
+INPUT_SWITCH_CAMERA = V
+INPUT_CINEMATIC_CAM = V
+INPUT_CINEMATIC_CAM_HOLD = V
+INPUT_FOCUS_CAM = V
+INPUT_FOCUS_CAM_HOLD = V
+# Inspect (a car, a thing on the ground): the pad's R3 there, an unnamed action R3 has only while
+# something can be inspected. Its prompt showed V (R3's first action with a key is focus mode's)
+# and V did nothing: of the actions an R3 press held, it is the one the title used (RICO_LISTEN
+# watch with a controller, 2026-12-09; #1731).
+0x465e9946 = V
+# Inspect's zoom: the pad's right trigger there (0x779197fd, held with RT at an inspect and used,
+# controller watch 2026-12-09). Its prompt showed "?": no key of the binds file drove it.
+INPUT_ITEM_INSPECT_ZOOM = LeftClick
+INPUT_SWITCH_SHOULDER = X
+
+# --- On foot ---------------------------------------------------------------------------
+INPUT_SPRINT = Shift
+INPUT_JUMP = Space
+INPUT_DIVE_ASCEND = Space
+INPUT_CONTEXT_A = Space
+INPUT_CONTEXT_ACTION_ALT = Space
+INPUT_CONTEXT_SECONDARY = F
+INPUT_DUCK = Ctrl
+# Dive under water (the controller's RB when swimming); Space surfaces.
+INPUT_DIVE = Ctrl
+INPUT_COVER = Q
+INPUT_COVER_AIM = Q
+INPUT_PICKUP_CARRIABLE = R
+INPUT_PICKUP_CARRIABLE2 = R
+INPUT_PICKUP = R
+INPUT_LOOT = R
+INPUT_LOOT2 = R
+INPUT_LOOT3 = R
+INPUT_DROP = R
+
+# --- Combat, lock-on and interact --------------------------------------------------------
+# F: melee attack / negative interact (antagonise). R: block / positive interact (greet).
+# Locked on (right click) with or without a gun: F threatens / provokes, R greets / defuses,
+# E robs. In a fight right click locks on a little and offers no talk: punches (F!), grapple
+# (E!) and block / dodge (R!, Space!) have inputs of their own so they work with it held.
+# E: grapple / rob. G, H, Space: the extra lock-on options.
+# E also attacks (the controller's right trigger: grapples someone next to you) but only while
+# unarmed: the emotes are on only then (with a gun out, aimed or not, they are off; reload and
+# the other gun actions are on without one too, listen rounds 2026-12-05). F never attacks, so
+# it can never fire a gun; only left click fires.
+# (Left click first: an action's first key is its first binding and its prompt's; with E's
+# conditional key first, left click did not fire, 2026-12-05.)
+INPUT_ATTACK = LeftClick, E if INPUT_EMOTE_GREET + INPUT_OPEN_EMOTE_WHEEL
+# Push someone standing next to you, out of a fight (the controller's Square; unnamed action).
+0xc70bfbb8 = F
+INPUT_MELEE_ATTACK = F!
+INPUT_MELEE_ATTACK_LIGHT = F!
+INPUT_MELEE_ATTACK_HEAVY = F!
+INPUT_MELEE_GRAPPLE_ATTACK = F!
+INPUT_MELEE_GRAPPLE_ATTACK_LIGHT = F!
+INPUT_MELEE_GRAPPLE_ATTACK_HEAVY = F!
+INPUT_INTERACT_LOCKON_NEG = F
+INPUT_INTERACT_NEG = F
+INPUT_CONTEXT_X = F
+# Block (hold) and dodge (tap) are one action, the controller's cross in a fight: R and Space,
+# each through an input of its own ('!') so they work while right click is held too.
+INPUT_MELEE_BLOCK = R!, Space!
+# Counter: also on the controller's cross in a fight, so with block on the same own input.
+INPUT_MELEE_COUNTER = R!, Space!
+INPUT_INTERACT_LOCKON_POS = R
+INPUT_INTERACT_POS = R
+INPUT_EMOTE_GREET = R
+INPUT_RELOAD = R
+INPUT_MELEE_GRAPPLE = E!
+INPUT_INTERACT_LOCKON_ROB = E
+# E is the controller's triangle in play (the prompts show E for it): rob, open a trunk, and the
+# triangle's other actions, named or not.
+INPUT_INTERACT_LOCKON_Y = E
+INPUT_CONTEXT_Y = E
+0x55b98c7d = E
+0x23a58864 = E
+0xf2bb78bb = E
+0xf4d1b1f8 = E
+0x47496305 = E
+0xc231bb0f = E
+0x1fea780a = E
+0x3f6367b0 = E
+# F is the controller's square in play (the prompts show F for it): its unnamed actions too.
+0x0dfbe25b = F
+0x6c1d0dca = F
+0xfedbb790 = F
+0x71d60860 = F
+0x28ca46bf = F
+0x9fb6cb2d = F
+0xab8c1145 = F
+0xa9f2f468 = F
+# Smash window at a locked car: the Square action used as it was pressed there (controller
+# watch 2026-12-04).
+0x7b247722 = F
+INPUT_INTERACT_LOCKON_A = G
+INPUT_EMOTE_TAUNT = H
+INPUT_INTERACT_OPTION1 = Space
+INPUT_INTERACT_LOCKON_TOGGLE = Space
+INPUT_INTERACT_LOCKON_TARGET_INFO = U
+INPUT_INTERACT_LOCKON_TRACK_ANIMAL = U
+# The binoculars' scan (study): V.
+INPUT_INTERACT_LOCKON_STUDY_BINOCULARS = V
+INPUT_SPECIAL_ABILITY = CapsLock unless 0x65678015, MiddleClick
+INPUT_SPECIAL_ABILITY_ACTION = CapsLock, MiddleClick
+INPUT_SPECIAL_ABILITY_EXIT = CapsLock, MiddleClick
+INPUT_TOGGLE_HOLSTER = Tab
+INPUT_SWITCH_FIRING_MODE = B
+INPUT_TOGGLE_WEAPON_SCOPE = B
+# Zoom (binoculars, scopes): the scroll wheel, as in RDR2 (up = in). Only the wheel: with the
+# brackets too, the zoom prompt showed ] [ (its action's first binding).
+INPUT_SNIPER_ZOOM_IN_ONLY = WheelUp
+INPUT_SNIPER_ZOOM_IN_SECONDARY = WheelUp
+INPUT_SNIPER_ZOOM_OUT_ONLY = WheelDown
+INPUT_SNIPER_ZOOM_OUT_SECONDARY = WheelDown
+INPUT_DROP_WEAPON = F9
+INPUT_DROP_AMMO = F10
+
+# --- Vehicles (RDR2's horse and wagon keys) ----------------------------------------------
+INPUT_VEH_HANDBRAKE = Space
+INPUT_VEH_HANDBRAKE_ALT = Space
+INPUT_VEH_JUMP = Space
+INPUT_VEH_PUSHBIKE_JUMP = Space
+INPUT_VEH_CAR_BOOST = Shift
+INPUT_VEH_PUSHBIKE_SPRINT = Shift
+INPUT_VEH_PUSHBIKE_SPRINT_ALT = Shift
+INPUT_VEH_DUCK = Ctrl
+INPUT_VEHICLE_MELEE = F
+INPUT_VEH_HORN = G
+INPUT_VEH_HEADLIGHT = O
+INPUT_VEH_SHUFFLE = H
+INPUT_VEH_RELOAD = R
+INPUT_VEH_TOGGLE_HOLSTER = Tab
+INPUT_VEH_INDICATOR_LEFT = J
+INPUT_VEH_INDICATOR_RIGHT = K
+INPUT_VEH_ROOF = Y
+# The radio: Z, the Alt view's key on foot (the pad's d-pad left does both: held in a vehicle it
+# opens the radio wheel, tapped it changes station); Period too.
+INPUT_VEH_NEXT_RADIO = Z, Period
+INPUT_VEH_RADIO_WHEEL = Z
+INPUT_VEH_PREV_RADIO = Comma
+INPUT_VEH_NEXT_RADIO_TRACK = Equals
+INPUT_VEH_PREV_RADIO_TRACK = Minus
+INPUT_PARACHUTE_DEPLOY = Space
+INPUT_PARACHUTE_TOGGLE_HOLSTER = Tab
+
+# --- Shops -------------------------------------------------------------------------------
+INPUT_SHOP_BUY = E
+INPUT_SHOP_SELL = R
+INPUT_SHOP_SPECIAL = F
+INPUT_SHOP_BOUNTY = B
+INPUT_SHOP_CHANGE_CURRENCY = Shift
+
+# --- Inventory, wheels and radar ---------------------------------------------------------
+INPUT_PHONE = B
+# The house radio's wheel (its prompt shows at the house radio).
+INPUT_PLAYER_MENU = V
+INPUT_OPEN_WHEEL_MENU = Tab
+# The weapon wheel's own actions on LB while it is open (unnamed): keep it open while Tab is held.
+0xc294bf44 = Tab
+0x16b3b441 = Tab
+0xb8cf12de = Q!, Tab
+INPUT_QUICK_EQUIP_ITEM = Tab
+INPUT_SELECT_NEXT_WHEEL = R!
+# The weapon wheel's own actions (unnamed, from the controller watch): R switches Weapons /
+# Items (the pad's RB), the scroll wheel the gun in the slot under the pointer (LT previous,
+# RT next: scrolling up goes forward, 1 to 14), C the info panel (R3), E uses the item (wear a
+# hat, smoke: the pad's A on the Items tab). Each on an input of its own.
+0x7bf44e8b = R!
+0x1dfc62af = WheelUp!
+0x038ac8cf = WheelDown!
+0x2a0d44d3 = C
+0xca856cec = R unless RICO_WEAPON_WHEEL_OPEN, E if RICO_WEAPON_WHEEL_OPEN
+# The wheel's Square actions (unnamed, controller watch 2026-12-04): F uses the item in the
+# quick slot under the wheel (heal), as its prompt shows.
+0x2401939b = F!
+0xff9d2e42 = F!
+0xa3c6d24e = F!
+# The quick slot's second item (its prompt showed "?"): the pad's Y there (unnamed, RICO_LISTEN
+# binding audit 2026-12-05), G, on an input of its own as F.
+0xe356f3e4 = G!
+# Scroll wheel: the next / previous item of the wheel slot under the pointer, otherwise the next /
+# previous weapon, and up / down in menus.
+INPUT_RADIAL_MENU_SLOT_NAV_NEXT = WheelUp
+INPUT_RADIAL_MENU_SLOT_NAV_PREV = WheelDown
+INPUT_PREV_WEAPON = WheelUp
+INPUT_SELECT_PREV_WEAPON = WheelUp
+INPUT_VEH_SELECT_NEXT_WEAPON = WheelUp
+INPUT_VEH_FLY_SELECT_NEXT_WEAPON = WheelUp
+INPUT_DOCUMENT_SCROLL_UP_ONLY = WheelUp
+INPUT_GAME_MENU_UP = WheelUp unless INPUT_MOVE_LR
+# ...and where INPUT_MOVE_LR is on but INPUT_INTERACT_LOCKON is off: a TV's menu (PHONE, VOLUME),
+# which keeps move on as walking does.
+INPUT_GAME_MENU_UP = WheelUp if INPUT_MOVE_LR unless INPUT_INTERACT_LOCKON
+INPUT_FRONTEND_UP = WheelUp unless INPUT_MOVE_LR
+INPUT_CURSOR_SCROLL_UP = WheelUp
+INPUT_GAME_MENU_SCROLL_BACKWARD = WheelUp unless INPUT_MOVE_LR
+INPUT_NEXT_WEAPON = WheelDown
+INPUT_SELECT_NEXT_WEAPON = WheelDown
+INPUT_VEH_SELECT_PREV_WEAPON = WheelDown
+INPUT_VEH_FLY_SELECT_PREV_WEAPON = WheelDown
+INPUT_DOCUMENT_SCROLL_DOWN_ONLY = WheelDown
+INPUT_GAME_MENU_DOWN = WheelDown unless INPUT_MOVE_LR
+INPUT_GAME_MENU_DOWN = WheelDown if INPUT_MOVE_LR unless INPUT_INTERACT_LOCKON
+INPUT_FRONTEND_DOWN = WheelDown unless INPUT_MOVE_LR
+INPUT_CURSOR_SCROLL_DOWN = WheelDown
+INPUT_GAME_MENU_SCROLL_FORWARD = WheelDown unless INPUT_MOVE_LR
+# On the weapon wheel: 1 / 2 change a hat's WEAR STYLE (the scroll wheel above changes the hat):
+# the pad's d-pad up / down there, actions the wheel alone has (unnamed: up 0xcb73efb9, then
+# 0x9352939d; down 0x57260f88; RICO_LISTEN watch with a controller, 2026-12-08 22:06). Only while
+# a weapon wheel is open: RICO_WEAPON_WHEEL_OPEN, RICO's own (on foot no action of the title's
+# tells it; not the emote, item or radio wheel). Elsewhere 1 / 2 do as before.
+0xcb73efb9 = 1 if RICO_WEAPON_WHEEL_OPEN
+0x9352939d = 1 if RICO_WEAPON_WHEEL_OPEN
+0x57260f88 = 2 if RICO_WEAPON_WHEEL_OPEN
+# (No key for INPUT_SELECT_ITEM_WHEEL: on Alt it marked the weapon wheel open while Alt was held,
+# so the Alt view got the wheel's pointer instead of the camera. Items are on the wheel's R tab.)
+# The Alt view is on Z alone: Alt opened the same view, and switches the character instead
+# (the user's choice, 2026-12-09).
+INPUT_REVEAL_HUD = Z
+INPUT_SELECT_RADAR_MODE = Z
+# Holding Z (the Alt view: the map markers on the radar): its LB actions on Q, its RB action on E (the pad's
+# defaults were Tab, which Alt+Tab takes, and Q). Unnamed, from the listen run 2026-12-04.
+0x098c0832 = Q!
+0x088cf0eb = Q!
+0x7358e790 = E!
+# The Alt view's place info: C sets the destination (R3), M views it on the map (Share).
+# Unnamed, controller watch 2026-12-04.
+0x51aa7a35 = M
+# Holding Z: Backspace removes the destination (the pad's B there; listen run 2026-12-04).
+0x6340fada = Backspace
+0x094a0d55 = C
+0x16639d00 = C
+INPUT_MULTIPLAYER_INFO = Z
+INPUT_QUICK_USE_ITEM = I
+INPUT_QUICK_USE_ITEM_ALT = I
+INPUT_OPEN_EMOTE_WHEEL = N
+INPUT_SWITCH_CHARACTER = Alt
+INPUT_SHOW_SWITCH_CHARACTER = Alt
+INPUT_OPEN_PHOTO_MODE = Home
+INPUT_PHOTO_MODE = Home
+# Home is also the pad button these share (source 0x3001; the headlights, the roof and photo mode
+# are on it too): the actions of that button with no key of their own. Their prompts showed Home
+# already (a source's prompt shows the first key of its actions, photo mode's), and Home did
+# nothing for them: "UNHOOK Home" by a trailer (2026-12-08). The title picks among them by
+# context, as with the pad. INPUT_TALK, INPUT_VEH_GRAPPLING_HOOK,
+# INPUT_VEH_FLY_VERTICAL_FLIGHT_MODE, then five unnamed ones (one is the trailer's unhook).
+INPUT_TALK = Home
+INPUT_VEH_GRAPPLING_HOOK = Home
+INPUT_VEH_FLY_VERTICAL_FLIGHT_MODE = Home
+0x20190ab4 = Home
+0x51b5b887 = Home
+0x23b3bdba = Home
+0x41e80497 = Home
+0x5d1bfa76 = Home
+
+# --- In-game menus, the phone and cutscenes ----------------------------------------------
+# Enter accepts (Esc goes back: above), Backspace declines a call; Q / E change
+# tabs, X / Z the secondary tabs, Space / F the extra options. These keys keep their own jobs
+# in play.
+INPUT_FRONTEND_ACCEPT = Enter
+INPUT_GAME_MENU_ACCEPT = Enter
+INPUT_MAP_MENU_ACCEPT = Enter
+INPUT_FRONTEND_RDOWN = Enter
+INPUT_SCRIPT_RDOWN = Enter
+INPUT_SKIP_CUTSCENE = Enter
+INPUT_SKIP_SEQUENCE = Enter
+INPUT_MINIGAME_ACTION = Enter
+# Phone calls: decline / hang up (the two unnamed actions on B during a call), accept on Enter.
+0xed3bb0ff = Backspace
+0x514cdf47 = Backspace
+0x085e9ac1 = Enter
+INPUT_CONTEXT_B = Backspace
+INPUT_RELEASE = Backspace
+INPUT_MELEE_GRAPPLE_RELEASE = Backspace
+INPUT_GAME_MENU_TAB_LEFT = Q
+INPUT_GAME_MENU_TAB_RIGHT = E
+# The other tab actions some screens use (the pad's LB / RB in the frontend): with only the
+# above, the map's tabs switched once and then no more.
+INPUT_GAME_MENU_TAB_LEFT_ALT = Q
+INPUT_GAME_MENU_TAB_RIGHT_ALT = E
+INPUT_FRONTEND_LB = Q
+INPUT_FRONTEND_RB = E
+# The frontend's X / Y buttons: F and Space (as the extra options above), and the map's.
+INPUT_FRONTEND_X = F
+INPUT_MAP_MENU_OPTION = F
+INPUT_FRONTEND_Y = Space
+INPUT_MAP_MENU_EXTRA_OPTION = Space
+# The map: left click sets a waypoint (accept), middle click the point of interest.
+INPUT_MAP_MENU_ACCEPT = LeftClick
+INPUT_MAP_POI = MiddleClick
+# Photo mode zooms on the secondary tabs: the scroll wheel there, written first so the prompt
+# shows the wheel (photo mode: the only menu with the move actions on; the wheel moves through
+# menus everywhere else, above). Z / X still do it.
+INPUT_GAME_MENU_TAB_LEFT_SECONDARY = WheelDown if INPUT_MOVE_LR, Z
+INPUT_GAME_MENU_TAB_RIGHT_SECONDARY = WheelUp if INPUT_MOVE_LR, X
+INPUT_GAME_MENU_EXTRA_OPTION = Space
+INPUT_GAME_MENU_OPTION = F
+
+# --- Left click ----------------------------------------------------------------------------
+# Fire / attack on an input of its own (it went through the stick's right trigger, through
+# whichever action came first, and did not always fire), in vehicles too; melee grapple, the
+# minigames' right-hand action, and accepting with the game's cursor.
+INPUT_ATTACK = LeftClick
+INPUT_VEH_ATTACK = LeftClick
+INPUT_VEH_CAR_ATTACK = LeftClick
+INPUT_VEH_BOAT_ATTACK = LeftClick
+INPUT_VEH_PASSENGER_ATTACK = LeftClick
+INPUT_VEH_PLANE_ATTACK = LeftClick
+INPUT_VEH_FLY_ATTACK = LeftClick
+INPUT_PARACHUTE_ATTACK = LeftClick
+INPUT_MELEE_GRAPPLE = LeftClick
+INPUT_CONTEXT_RT = LeftClick
+INPUT_MINIGAME_RIGHT_ACTION = LeftClick
+INPUT_MINIGAME_FISHING_HOOK = LeftClick
+INPUT_CURSOR_ACCEPT = LeftClick
+INPUT_SCRIPT_RT = LeftClick
+
+# --- Actions prompts are made for, named by the title's icon-list maker ------------------------
+# Each prompt shows the key below for an action of the prompt's button that no key drove.
+# R1 on the radio wheel (its tab to the right), shown as R:
+0x16f0c00f = R
+# R2 at DANCE and the other prompts of R2 made while the keyboard was in use, shown as left click:
+0x17da4117 = LeftClick
+# Circle at a car's prompt, shown as Backspace:
+0xbd4d8186 = Backspace
+# Triangle held to sit (INPUT_DYNAMIC_SCENARIO), shown as E:
+0x2eab0795 = E
+# Triangle on the house radio's wheel (VOLUME), shown as G:
+0x663c539b = G
+# The house radio: V opens its wheel (INPUT_PLAYER_MENU above),
+# Q / E the station left / right (L1 0xb8cf12de above / R1 here), R turns it on / off (Cross,
+# 0xca856cec above: on the weapon wheel the same action is E's use-the-item, so its keys split on
+# RICO_WEAPON_WHEEL_OPEN, which only Tab sets; a prompt shows the key that does it now).
+0x46493f28 = E
+# R2 at the prompts of 0x0d1cac3e, shown as left click:
+0x0d1cac3e = LeftClick
+# R2 at a ZOOM prompt (a view from a docked boat), shown as left click:
+0x07ce1e61 = LeftClick
+# Square at a docked boat's UNDOCK, shown as Caps (focus waits while it is active):
+0x65678015 = CapsLock
+
+# --- Planes (GTA style) ------------------------------------------------------------------
+# Throttle W / S and roll A / D are the native keys' lines. Yaw Z / C (in a plane Z is the rudder,
+# not the radio), pitch Shift (nose up) / Ctrl (nose down); E gets out as in any vehicle.
+# A flight-sim preset (W / S pitch, Shift / Ctrl throttle) is kept in the notes for a keybind menu.
+INPUT_VEH_PLANE_YAW_LEFT = Z
+INPUT_VEH_FLY_YAW_LEFT = Z
+INPUT_VEH_PLANE_YAW_RIGHT = C
+INPUT_VEH_FLY_YAW_RIGHT = C
+INPUT_VEH_PLANE_PITCH_UP_ONLY = Shift
+INPUT_VEH_FLY_PITCH_UP_ONLY = Shift
+INPUT_VEH_PLANE_PITCH_DOWN_ONLY = Ctrl
+INPUT_VEH_FLY_PITCH_DOWN_ONLY = Ctrl

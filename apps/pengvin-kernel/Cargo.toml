@@ -1,0 +1,14 @@
+[package]
+name = "pengvin-kernel"
+description = "The one piece of profiling that runs with CAP_BPF and CAP_PERFMON: loads the kernel's probes for one process and hands their memory to the recorder, then exits."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,5 @@
+[alias]
+profiling = "run --profile profiling --features profiling -p pengvin --"
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=native"]

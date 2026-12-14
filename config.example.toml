@@ -1,0 +1,19 @@
+# PengVIn settings. Copy this file to ~/.config/PengVIn/config.toml (under $XDG_CONFIG_HOME when that is set).
+#
+# Everything here is commented out, so copying it changes nothing. Remove the leading # from the keys you
+# want, together with the [section] line above them. The values shown are suggestions, not the defaults;
+# each line's comment gives the default.
+# Every other setting has a working default. `pengvin run --dry-run` prints every key, its resolved value and
+# where it came from; the definitions are in apps/pengvin/src/settings.rs.
+
+# The folder with the title's files: it must hold game_scarlett_master.exe and shaders.rpf.
+# Also given per run with --game.
+# game = "/path/to/your/dump"
+
+# [display]
+# output = "monitor"             # render size: "monitor" or WIDTHxHEIGHT like "2560x1440"; default: unset
+# fullscreen = true              # default: false
+# fsr4 = "quality"               # "off", "native", "ultra_quality", "quality", "balanced", "performance" or "ultra_performance"; default: "off"; needs AMD's DLLs: pengvin setup fsr4
+
+# [run]
+# precompile = "first"           # shaders compiled before the title starts: "first" (the ones it used on earlier runs), "all" or "off"; default: "first"

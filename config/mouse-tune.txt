@@ -1,0 +1,39 @@
+# RICO mouse tuning. Read again while playing (within a second of saving): edit, save, try.
+
+# --- Mouse turn (in play): the mouse's motion is added to the title's own turn each frame, 1:1
+# (no acceleration ramp, no curve).
+turn_deg_per_count = 0.022   # degrees of turn per mouse count
+turn_y_ratio = 1.0           # vertical relative to horizontal
+turn_aim_mult = 0.7          # multiplier while aiming (LT / right click held)
+turn_invert_y = 0            # 1 = inverted vertical
+turn_recentre_hold = 2.0     # seconds after the mouse stops before the title's own re-centre delay starts
+turn_vehicle_hold = 1.0      # in a vehicle: seconds after the mouse stops that the view stays where it was left
+
+# --- Stand-in stick: where the mouse drives the stand-in pad's stick (the map). The title's own
+# ramp and curve apply.
+
+# Overall sensitivity (multiplies mouse counts).
+sens = 2.5
+# Sensitivity while aiming (right click held), relative to sens.
+aim_sens = 1.0
+# Up / down relative to left / right.
+y_ratio = 1.0
+# Mouse speed (counts per second, after sens) that gives the full stick, the title's top turn
+# speed. Higher: slower, and fast sweeps cut off later.
+full_speed = 1500
+# Stick value where the title's camera starts to turn. Too high: tiny moves jump; too low:
+# tiny moves do nothing.
+deadzone = 0.4
+# The title's response curve to undo (1 = linear). Raise it if small moves feel too weak next
+# to big ones, lower it if they feel too strong.
+curve = 0.7
+# 0 = none (the camera stops the frame the mouse does). Up to 0.9.
+smoothing = 0
+
+# Hotwiring with the keys: each tap of W turns the left side's stick around its edge by
+# this much of a whole turn (it starts straight down and turns anticlockwise, stopping straight up).
+minigame_tap_step = 0.06
+# ...and it slides back this much of a turn each second while no tap comes.
+minigame_tap_fall = 0.15
+lockon_flick_counts = 50     # locked on (right click on someone): mouse counts that switch to the next target
+lockon_flick_ms = 120        # how long that switch holds the right stick, then rests as long

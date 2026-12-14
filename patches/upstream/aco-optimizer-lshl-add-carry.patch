@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PengVIn <noreply@example.invalid>
+Date: Wed, 9 Dec 2026 12:00:00 +0000
+Subject: [PATCH] aco/optimizer: don't fold s_lshl_b32 into an s_add_u32 whose
+ carry is used
+
+s_lshl1_add_u32..s_lshl4_add_u32 compute the sum of the shifted operand
+in 64 bits and set SCC when it is 2^32 or more, so the bits the shift
+drops count towards SCC. s_add_u32 sets SCC from the 32-bit shifted
+value only. In the low half of a 64-bit add the two disagree:
+
+   s1: %lo, s1: %c:scc = s_add_u32 (s_lshl_b32 %a, 4), %b
+   s1: %hi, s1: %_:scc = s_addc_u32 %c_hi, 0, %c:scc
+
+With %a = 0xf0000000 and %b = 0, s_lshl4_add_u32 sets SCC and %hi is
+one too large, so the address moves by 4 GiB.
+
+s_add_i32 already requires its SCC to be unused; require the same of
+s_add_u32, as the combine did before 483d4ec57ce.
+
+Seen on GFX12 in a 64-bit address computed from a uniform index
+shifted by 4.
+
+Fixes: 483d4ec57ce ("aco: improve SCC handling in some SALU combines")
+Cc: mesa-stable
+Generated-by: LLM
+---
+ src/amd/compiler/aco_optimizer.cpp        |  5 ++---
+ src/amd/compiler/tests/test_optimizer.cpp | 26 +++++++++++++++++++++++
+ 2 files changed, 28 insertions(+), 3 deletions(-)
+
+diff --git a/src/amd/compiler/aco_optimizer.cpp b/src/amd/compiler/aco_optimizer.cpp
+index 54e2cda4d..c8a8d1eac 100644
+--- a/src/amd/compiler/aco_optimizer.cpp
++++ b/src/amd/compiler/aco_optimizer.cpp
+@@ -4857,9 +4857,8 @@ combine_instruction(opt_ctx& ctx, aco_ptr<Instruction>& instr)
+          add_opt(v_mul_u32_u24, v_mad_i32_i24, 0x2, "120", and_cb<neg_mul_to_i24_cb, pop_def_cb>);
+          add_opt(s_mul_i32, v_mad_i32_i24, 0x2, "120", and_cb<neg_mul_to_i24_cb, pop_def_cb>);
+       }
+-   } else if ((info.opcode == aco_opcode::s_add_u32 ||
+-               (info.opcode == aco_opcode::s_add_i32 && !ctx.uses[info.defs[1].tempId()])) &&
+-              ctx.program->gfx_level >= GFX9) {
++   } else if ((info.opcode == aco_opcode::s_add_u32 || info.opcode == aco_opcode::s_add_i32) &&
++              !ctx.uses[info.defs[1].tempId()] && ctx.program->gfx_level >= GFX9) {
+       add_opt(s_lshl_b32, s_lshl1_add_u32, 0x3, "102", remove_const_cb<1>);
+       add_opt(s_lshl_b32, s_lshl2_add_u32, 0x3, "102", remove_const_cb<2>);
+       add_opt(s_lshl_b32, s_lshl3_add_u32, 0x3, "102", remove_const_cb<3>);
+diff --git a/src/amd/compiler/tests/test_optimizer.cpp b/src/amd/compiler/tests/test_optimizer.cpp
+index 86d7b57f9..4460fe5e4 100644
+--- a/src/amd/compiler/tests/test_optimizer.cpp
++++ b/src/amd/compiler/tests/test_optimizer.cpp
+@@ -334,6 +334,32 @@ BEGIN_TEST(optimize.add_lshl)
+    }
+ END_TEST
+ 
++BEGIN_TEST(optimize.add_lshl_carry)
++   for (unsigned i = GFX9; i <= GFX12; i++) {
++      //>> s1: %a:s[0], s1: %b:s[1], s1: %c:s[2] = p_startpgm
++      if (!setup_cs("s1 s1 s1", (amd_gfx_level)i))
++         continue;
++
++      /* The low half of a 64-bit add whose carry is used: s_lshl4_add_u32 would set SCC
++       * from the bits the shift drops too. */
++      //! s1: %lshl0, s1: %_:scc = s_lshl_b32 %a, 4
++      //! s1: %lo0, s1: %carry0:scc = s_add_u32 %lshl0, %b
++      //! s1: %hi0, s1: %_:scc = s_addc_u32 %c, 0, %carry0:scc
++      //! p_unit_test 0, %lo0
++      //! p_unit_test 1, %hi0
++      Temp shift = bld.sop2(aco_opcode::s_lshl_b32, bld.def(s1), bld.def(s1, scc),
++                            Operand(inputs[0]), Operand::c32(4u));
++      Builder::Result lo = bld.sop2(aco_opcode::s_add_u32, bld.def(s1), bld.def(s1, scc), shift,
++                                    Operand(inputs[1]));
++      Temp hi = bld.sop2(aco_opcode::s_addc_u32, bld.def(s1), bld.def(s1, scc), Operand(inputs[2]),
++                         Operand::zero(), bld.scc(lo.def(1).getTemp()));
++      writeout(0, lo.def(0).getTemp());
++      writeout(1, hi);
++
++      finish_opt_test();
++   }
++END_TEST
++
+ BEGIN_TEST(optimize.bcnt)
+    for (unsigned i = GFX8; i <= GFX10; i++) {
+       //>> v1: %a:v[0], s1: %b:s[0] = p_startpgm
+-- 
+2.56.1
+

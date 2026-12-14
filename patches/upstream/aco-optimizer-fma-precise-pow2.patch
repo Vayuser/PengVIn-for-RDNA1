@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PengVIn <noreply@example.invalid>
+Date: Wed, 9 Dec 2026 12:00:00 +0000
+Subject: [PATCH] aco/optimizer: only contract a precise multiplication by
+ +-1.0
+
+create_fma_cb() allows a precise multiplication by a power of two of at
+least 1.0 to be fused into an FMA, on the grounds that the product is
+exact. It is not when it overflows: with a = 2^127 and c = -2^127,
+
+   precise a * 2.0 + c = inf + c = inf
+   fma(a, 2.0, c)           = 2^127
+
+The same holds for f16 and f64, and for the packed f16 case in
+optimizer.pk_fma, whose expectation is updated.
+
+Only +-1.0 makes the product exact for every input.
+
+The new test keeps f32 denormals so that GFX9-10.3 reach the FMA
+combine rather than v_mad_f32.
+
+Fixes: 40db52488b6 ("aco: consider fma with multiplication by power-of-two unfused")
+Cc: mesa-stable
+Generated-by: LLM
+---
+ src/amd/compiler/aco_optimizer.cpp        |  7 +++---
+ src/amd/compiler/tests/test_optimizer.cpp | 27 +++++++++++++++++++++--
+ 2 files changed, 28 insertions(+), 6 deletions(-)
+
+diff --git a/src/amd/compiler/aco_optimizer.cpp b/src/amd/compiler/aco_optimizer.cpp
+index 54e2cda4d..fe8578799 100644
+--- a/src/amd/compiler/aco_optimizer.cpp
++++ b/src/amd/compiler/aco_optimizer.cpp
+@@ -4165,10 +4165,9 @@ create_fma_cb(opt_ctx& ctx, alu_opt_info& info)
+ 
+       for (unsigned comp = 0; comp < type.num_components; comp++) {
+          double val = extract_float(constant, type.bit_size, comp);
+-         /* Check if the value is a power of two. */
+-         if (fabs(val) < 1.0)
+-            return false;
+-         if (dui(val) & 0xf'ffff'ffff'ffffull)
++         /* Only a multiplication by +-1.0 is exact: by any larger power of two, the
++          * product can overflow to infinity where the fused result does not. */
++         if (fabs(val) != 1.0)
+             return false;
+       }
+ 
+diff --git a/src/amd/compiler/tests/test_optimizer.cpp b/src/amd/compiler/tests/test_optimizer.cpp
+index 86d7b57f9..9b063e515 100644
+--- a/src/amd/compiler/tests/test_optimizer.cpp
++++ b/src/amd/compiler/tests/test_optimizer.cpp
+@@ -1448,6 +1448,27 @@ BEGIN_TEST(optimize.mad_mix.fma.precision)
+    }
+ END_TEST
+ 
++BEGIN_TEST(optimize.fma_precise_pow2)
++   for (unsigned i = GFX9; i <= GFX12; i++) {
++      //>> v1: %a:v[0], v1: %b:v[1] = p_startpgm
++      if (!setup_cs("v1 v1", (amd_gfx_level)i))
++         continue;
++
++      /* With denormals flushed, GFX9-10.3 combine to v_mad_f32, which rounds the product. */
++      program->blocks[0].fp_mode.denorm32 = fp_denorm_keep;
++
++      /* a * 2.0 overflows to infinity for a large a, where fma(a, 2.0, b) may not. */
++      //! v1: (precise)%mul0 = v_mul_f32 2.0, %a
++      //! v1: (precise)%res0 = v_add_f32 %mul0, %b
++      //! p_unit_test 0, %res0
++      Temp mul = bld.precise().vop2(aco_opcode::v_mul_f32, bld.def(v1), Operand::c32(0x40000000u),
++                                    inputs[0]);
++      writeout(0, bld.precise().vop2(aco_opcode::v_add_f32, bld.def(v1), mul, inputs[1]));
++
++      finish_opt_test();
++   }
++END_TEST
++
+ BEGIN_TEST(optimize.mad_mix.clamp)
+    for (unsigned i = GFX9; i <= GFX10; i++) {
+       //>> v1: %a:v[0],  v2b: %b:v[1][0:16] = p_startpgm
+@@ -2281,9 +2302,11 @@ BEGIN_TEST(optimizer.pk_fma)
+       add = bld.precise().vop3p(aco_opcode::v_pk_add_f16, bld.def(v1), mul, c, 0x0, 0x3);
+       writeout(4, add);
+ 
++      /* a * 8.0 can overflow where the fused result does not. */
+       //~gfx9! s1: %const5 = p_parallelcopy 0x4800
+-      //~gfx9! v1: (precise)%res5 = v_pk_fma_f16 %a, %const5.xx, %c
+-      //~gfx(10|11)! v1: (precise)%res5 = v_pk_fma_f16 %a, 0x4800.xx, %c
++      //~gfx9! v1: %mul5 = v_pk_mul_f16 %a, %const5.xx
++      //~gfx(10|11)! v1: %mul5 = v_pk_mul_f16 %a, 0x4800.xx
++      //! v1: (precise)%res5 = v_pk_add_f16 %mul5, %c
+       //! p_unit_test 5, %res5
+       Temp constant = bld.copy(bld.def(s1), Operand::c32(0x4800));
+       mul = bld.vop3p(aco_opcode::v_pk_mul_f16, bld.def(v1), a, constant, 0x0, 0x1);
+-- 
+2.56.1
+

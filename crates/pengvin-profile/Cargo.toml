@@ -1,0 +1,25 @@
+[package]
+name = "pengvin-profile"
+description = "Recordings of a profiled run: the .pvprof format, the recorder the run's supervisor drives, and what the cli reads back from one."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libdeflater.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+rustc-demangle.workspace = true
+object = { workspace = true, features = ["elf"] }
+pengvin-probe.workspace = true
+gimli = { workspace = true, optional = true }
+pengvin-loader = { workspace = true, optional = true }
+pengvin-linux = { workspace = true, optional = true }
+
+[features]
+record = ["pengvin-probe/profiling", "dep:gimli", "dep:pengvin-loader", "dep:pengvin-linux"]
+
+[lints]
+workspace = true

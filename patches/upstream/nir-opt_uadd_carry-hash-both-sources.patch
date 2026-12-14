@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PengVIn <noreply@example.invalid>
+Date: Wed, 9 Dec 2026 12:00:00 +0000
+Subject: [PATCH] nir/opt_uadd_carry: hash both sources of a borrow instruction
+
+hash_borrow_instr() loops over the two sources but hashes src[0] both
+times, so every usub_borrow or ult that shares its first source with
+another lands in the same bucket and is compared against each of them.
+
+In a large compute shader with many 64-bit subtractions of one value,
+the pass took 5-6% of the compile in these collisions; hashing src[i]
+takes it to 0.1%, with the same NIR out.
+
+Fixes: 690d238afde ("nir: add nir_opt_uadd_carry")
+Generated-by: LLM
+---
+ src/compiler/nir/nir_opt_uadd_carry.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/compiler/nir/nir_opt_uadd_carry.c b/src/compiler/nir/nir_opt_uadd_carry.c
+index 92d9dbbe8..e8557fa05 100644
+--- a/src/compiler/nir/nir_opt_uadd_carry.c
++++ b/src/compiler/nir/nir_opt_uadd_carry.c
+@@ -54,8 +54,8 @@ hash_borrow_instr(const void *data)
+    uint32_t hash = 0;
+ 
+    for (unsigned i = 0; i < 2; i++) {
+-      hash = HASH(hash, alu->src[0].swizzle[0]);
+-      hash = HASH(hash, alu->src[0].src.ssa);
++      hash = HASH(hash, alu->src[i].swizzle[0]);
++      hash = HASH(hash, alu->src[i].src.ssa);
+    }
+ 
+    return hash;
+-- 
+2.56.1
+

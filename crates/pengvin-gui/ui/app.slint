@@ -1,0 +1,560 @@
+// `pengvin gui`. Rust fills the App global from the settings, the plan of a run and what is installed.
+import { Ink, Locale, Pressable, Glyph, Action, ActionKind, Card, Toggle, Select, Pill, PillVariant, Icon, TextLink, Mono, TextField, DashedOutlineButton } from "kit.slint";
+import { ScrollView } from "std-widgets.slint";
+export { Ink, Locale }
+export { AskWindow } from "ask.slint";
+
+export enum Page { home, profiles, settings, logs, setup, updates }
+export enum Activity { idle, playing, setting-up, updating }
+export enum Mark { ok, problem, note }
+export enum CheckAction { none, choose-game }
+export enum StepState { done, needed, optional, skipped, running, failed }
+export enum Component { mesa, fsr4 }
+export enum SettingKind { toggle, choice, text, path }
+
+export struct ProfileItem { name: string, place: string, colour: color, active: bool }
+export struct CheckItem { title: string, detail: string, mark: Mark, action: CheckAction }
+export struct StepItem { component: Component, title: string, command: string, state: StepState, meta: string, progress: float }
+export struct SettingItem { key: string, title: string, help: string, kind: SettingKind, on: bool, text: string, placeholder: string, choices: [string], chosen: int, shown: string, open: bool, here: bool, origin: string }
+export struct Place { label: string, shown: string, path: string }
+export struct Override { key: string, value: string }
+export struct LogItem { name: string, path: string, when: string, live: bool }
+
+export global App {
+    in-out property <Page> page;
+    in property <Activity> activity;
+    out property <bool> free: root.activity == Activity.idle;
+    in property <[ProfileItem]> profiles;
+    in property <string> profile;
+    in property <bool> default-profile: true;
+    in property <string> config-shown;
+    in property <string> config-path;
+    in property <bool> ready;
+    in property <string> headline;
+    in property <string> subline;
+    in property <string> command;
+    in property <[CheckItem]> checks;
+    in property <string> last-title;
+    in property <string> last-detail;
+    in property <bool> last-bad;
+    in property <bool> has-last;
+    in property <[Place]> places;
+    in property <[Override]> overrides;
+    in property <[StepItem]> steps;
+    in property <string> setup-title;
+    in property <string> setup-sub;
+    in property <[string]> output;
+    in property <string> output-name;
+    in property <string> job;
+    in property <float> job-progress;
+    in property <string> installed;
+    in property <string> running;
+    in property <bool> managed;
+    in property <string> unmanaged;
+    in property <bool> runs-installed;
+    in property <bool> restart-offered;
+    in property <string> update-message;
+    in property <bool> notify-updates;
+    in property <string> update-offer;
+    in property <string> update-check;
+    in-out property <string> message;
+    in property <[string]> groups;
+    in property <string> group;
+    in property <[SettingItem]> settings;
+    in property <string> settings-place;
+    in property <bool> show-diagnostics;
+    in property <[LogItem]> logs;
+    in property <string> logs-folder;
+    in property <[string]> log-lines;
+    in property <LogItem> log;
+    in property <[string]> log-levels;
+    in property <int> log-level;
+    in-out property <string> log-query;
+    in-out property <string> new-profile-name;
+    callback navigate(Page);
+    callback select-profile(int);
+    callback create-profile(string);
+    callback play();
+    callback stop();
+    callback setup(Component);
+    callback update();
+    callback install();
+    callback remove-shortcut();
+    callback restart();
+    callback set-update-notice(bool);
+    callback dismiss-update-notice();
+    callback refresh();
+    callback open(string);
+    callback choose-game();
+    callback set-switch(string, bool);
+    callback set-text(string, string);
+    callback choose(string, int);
+    callback clear(string);
+    callback choose-path(string);
+    callback select-group(string);
+    callback toggle-diagnostics(bool);
+    callback open-log(LogItem);
+    callback filter-log(int);
+    callback search-log(string);
+}
+
+component SunMark inherits Rectangle {
+    in property <length> size: 28px;
+    width: size; height: size;
+    Rectangle {
+        width: root.size; height: root.size; border-radius: root.size / 2; clip: true; background: Ink.accent;
+        for i in 5: Rectangle { x: 0; width: parent.width; y: parent.height * (0.52 + i * 0.1); height: max(1px, parent.height * 0.04); background: Ink.page; }
+        Path { width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24; fill: Ink.page; stroke-width: 0px;
+            commands: "M 9 6.2 L 12 3.6 L 15.4 4.8 L 17 9 L 17.6 15 L 16.2 22 L 8.8 22 L 8.4 15 L 9.8 10.2 L 9.4 8 L 5.6 7.6 Z"; }
+        Path { width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24; fill: #ffffff; stroke-width: 0px;
+            commands: "M 10.8 9.6 L 12.8 8.4 L 14.6 12 L 14.2 21 L 10.6 21 L 11.6 14.4 Z"; }
+    }
+}
+
+component Tab inherits Pressable {
+    in property <string> label;
+    in property <bool> selected;
+    min-width: caption.preferred-width + 34px; height: 60px; feedback-radius: 0px;
+    accessible-role: tab; accessible-label: label;
+    Rectangle {
+        background: root.selected ? Ink.raised : transparent;
+        caption := Text { text: root.label; color: root.selected ? Ink.text : Ink.muted; font-size: 15px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+        if root.selected: Rectangle { y: parent.height - 3px; height: 3px; background: Ink.accent; }
+    }
+}
+
+component Dot inherits Rectangle { in property <color> colour; width: 10px; height: 10px; border-radius: 5px; background: colour; }
+component SectionLabel inherits Text { color: Ink.muted; font-size: 13px; font-weight: 700; }
+component Title inherits Text { color: Ink.text; font-size: 30px; font-weight: 800; }
+
+component Header inherits Rectangle {
+    height: 60px; background: Ink.well;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line; }
+    HorizontalLayout {
+        padding-left: 22px; padding-right: 18px;
+        HorizontalLayout { spacing: 10px; alignment: start; VerticalLayout { alignment: center; SunMark {} }
+            Text { text: "PengVIn"; color: Ink.text; font-size: 16px; font-weight: 800; vertical-alignment: center; } }
+        Rectangle { width: 28px; }
+        Tab { label: "Home"; selected: App.page == Page.home; activate => { App.navigate(Page.home); } }
+        Tab { label: "Profiles"; selected: App.page == Page.profiles; activate => { App.navigate(Page.profiles); } }
+        Tab { label: "Settings"; selected: App.page == Page.settings; activate => { App.navigate(Page.settings); } }
+        Tab { label: "Logs"; selected: App.page == Page.logs; activate => { App.navigate(Page.logs); } }
+        Tab { label: "Setup"; selected: App.page == Page.setup; activate => { App.navigate(Page.setup); } }
+        Tab { label: "Updates"; selected: App.page == Page.updates; activate => { App.navigate(Page.updates); } }
+        Rectangle { horizontal-stretch: 1; }
+        if App.job != "": VerticalLayout { alignment: center; padding-right: 12px;
+            Pressable { height: 34px; width: 230px; feedback-radius: 17px; activate => { App.navigate(App.activity == Activity.playing ? Page.logs : App.activity == Activity.updating ? Page.updates : Page.setup); }
+                Rectangle { border-radius: 17px; background: Ink.raised; border-width: 1px; border-color: Ink.line; clip: true;
+                    Rectangle { x: 0; width: parent.width * App.job-progress; background: Ink.selected; }
+                    Text { text: App.job; color: Ink.text; font-size: 13px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                }
+            }
+        }
+        VerticalLayout { alignment: center;
+            Pressable { height: 34px; feedback-radius: 17px; activate => { App.navigate(Page.profiles); }
+                Rectangle { border-radius: 17px; background: Ink.raised; border-width: 1px; border-color: Ink.line;
+                    HorizontalLayout { padding-left: 14px; padding-right: 14px; spacing: 8px;
+                        VerticalLayout { alignment: center; Dot { colour: Ink.accent; } }
+                        Text { text: App.profile; color: Ink.text; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+                        VerticalLayout { alignment: center; Glyph { name: "chevron-down"; colour: Ink.muted; width: 14px; height: 14px; } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component StatusRow inherits Rectangle {
+    in property <CheckItem> item;
+    in property <bool> divider: true;
+    HorizontalLayout { padding-left: 18px; padding-right: 18px; padding-top: 10px; padding-bottom: 10px; spacing: 12px;
+        VerticalLayout { alignment: start; padding-top: 1px;
+            Icon { name: root.item.mark == Mark.ok ? "check" : root.item.mark == Mark.problem ? "cross" : "warning"; colour: root.item.mark == Mark.ok ? Ink.ok : root.item.mark == Mark.problem ? Ink.accent : Ink.warn; } }
+        VerticalLayout { spacing: 2px; horizontal-stretch: 1;
+            Text { text: root.item.title; color: Ink.text; font-size: 15px; font-weight: 600; }
+            Text { text: root.item.detail; color: Ink.muted; font-size: 13px; wrap: char-wrap; min-height: self.preferred-height; }
+        }
+        if root.item.action == CheckAction.choose-game: VerticalLayout { alignment: center; Action { label: "Choose folder…"; kind: ActionKind.primary; icon: "folder"; enabled: App.free; activate => { App.choose-game(); } } }
+    }
+    if root.divider: Rectangle { y: parent.height - 1px; x: 18px; width: parent.width - 36px; height: 1px; background: Ink.line; }
+}
+
+component PlaceRow inherits Rectangle {
+    in property <Place> item;
+    in property <length> label-width: 90px;
+    min-height: 34px;
+    HorizontalLayout { spacing: 10px;
+        Text { text: root.item.label; color: Ink.muted; font-size: 13px; width: root.label-width; vertical-alignment: center; }
+        Mono { text: root.item.shown; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+        if root.item.path != "": TextLink { label: "Open"; activate => { App.open(root.item.path); } }
+    }
+}
+
+component Sunset inherits Rectangle {
+    clip: true;
+    Rectangle {
+        x: parent.width - 250px; y: 30px; width: 300px; height: 300px; border-radius: 150px; background: App.ready ? Ink.accent : Ink.line; clip: true;
+        for i in 7: Rectangle { x: 0; width: parent.width; y: 120px + i * 26px; height: 6px + i * 1.6px; background: Ink.raised; }
+    }
+}
+
+component HomePage inherits Rectangle {
+    ScrollView {
+        HorizontalLayout { padding: 28px; spacing: 24px;
+            VerticalLayout { spacing: 18px; horizontal-stretch: 1; alignment: start;
+                Rectangle { height: 280px; border-radius: 12px; background: Ink.raised; border-width: 1px; border-color: Ink.line; clip: true;
+                    Sunset { width: parent.width; height: parent.height; }
+                    VerticalLayout { padding: 30px; padding-right: 250px; spacing: 6px; alignment: start;
+                        Text { text: "Profile " + App.profile + " · " + App.config-shown; color: Ink.muted; font-size: 13px; font-weight: 600; overflow: elide; }
+                        Text { text: App.activity == Activity.playing ? "Run in progress" : App.headline; color: Ink.text; font-size: 46px; font-weight: 800; }
+                        Text { text: App.subline; color: Ink.muted; font-size: 15px; wrap: char-wrap; }
+                        Rectangle { height: 14px; }
+                        HorizontalLayout { spacing: 12px; alignment: start;
+                            if App.activity != Activity.playing: Action { label: "Play"; kind: ActionKind.play; icon: "play"; target-height: 60px; horizontal-padding: 34px; enabled: App.ready && App.free; activate => { App.play(); } }
+                            if App.activity == Activity.playing: Action { label: "Stop"; kind: ActionKind.danger; icon: "stop"; target-height: 60px; horizontal-padding: 34px; activate => { App.stop(); } }
+                        }
+                        Mono { text: App.command; color: Ink.muted; font-size: 12px; overflow: elide; }
+                    }
+                }
+                if App.has-last: Card { height: 84px;
+                    HorizontalLayout { padding-left: 18px; padding-right: 16px; spacing: 12px;
+                        VerticalLayout { alignment: center; Icon { name: App.last-bad ? "warning" : "check"; colour: App.last-bad ? Ink.warn : Ink.ok; } }
+                        VerticalLayout { alignment: center; spacing: 3px; horizontal-stretch: 1;
+                            Text { text: App.last-title; color: Ink.text; font-size: 15px; font-weight: 600; }
+                            Text { text: App.last-detail; color: Ink.muted; font-size: 13px; overflow: elide; }
+                        }
+                        VerticalLayout { alignment: center; Action { label: "Logs"; icon: "list"; activate => { App.navigate(Page.logs); } } }
+                    }
+                }
+                Card { VerticalLayout {
+                    for c[i] in App.checks: StatusRow { item: c; divider: i < App.checks.length - 1; }
+                } }
+            }
+            VerticalLayout { width: 380px; spacing: 18px; alignment: start;
+                Card { VerticalLayout { padding: 18px; spacing: 4px;
+                    HorizontalLayout { Text { text: "Where this profile lives"; color: Ink.text; font-size: 17px; font-weight: 800; } Rectangle {} TextLink { label: "Refresh"; activate => { App.refresh(); } } }
+                    Rectangle { height: 4px; }
+                    for place in App.places: PlaceRow { item: place; label-width: 70px; }
+                    Text { text: "What Play will use."; color: Ink.disabled; font-size: 12px; }
+                } }
+                Card { VerticalLayout { padding-top: 14px; padding-bottom: 8px;
+                    HorizontalLayout { padding-left: 18px; padding-right: 18px; Text { text: "Profiles"; color: Ink.text; font-size: 17px; font-weight: 800; } }
+                    for p[i] in App.profiles: Pressable { height: 50px; feedback-radius: 0px; activate => { App.select-profile(i); }
+                        Rectangle { background: p.active ? Ink.selected : transparent;
+                            HorizontalLayout { padding-left: 18px; padding-right: 18px; spacing: 12px;
+                                VerticalLayout { alignment: center; Dot { colour: p.colour; } }
+                                VerticalLayout { alignment: center; spacing: 1px; horizontal-stretch: 1;
+                                    Text { text: p.name; color: Ink.text; font-size: 14px; font-weight: 600; }
+                                    Mono { text: p.place; color: Ink.muted; font-size: 11px; overflow: elide; }
+                                }
+                                if p.active: VerticalLayout { alignment: center; Icon { name: "check"; colour: Ink.accent; } }
+                            }
+                        }
+                    }
+                } }
+            }
+        }
+    }
+}
+
+component ProfilesPage inherits Rectangle {
+    HorizontalLayout { padding: 28px; spacing: 24px;
+        VerticalLayout { width: 300px; spacing: 10px; alignment: start;
+            Title { text: "Profiles"; }
+            Text { text: "Each is a [profile.NAME] table of config.toml."; color: Ink.muted; font-size: 14px; }
+            Rectangle { height: 4px; }
+            for p[i] in App.profiles: Pressable { height: 62px; feedback-radius: 10px; activate => { App.select-profile(i); }
+                Rectangle { border-radius: 10px; background: p.active ? Ink.selected : Ink.raised; border-width: 1px; border-color: p.active ? Ink.accent : Ink.line;
+                    HorizontalLayout { padding-left: 16px; padding-right: 16px; spacing: 12px;
+                        VerticalLayout { alignment: center; Dot { colour: p.colour; } }
+                        VerticalLayout { alignment: center; spacing: 2px;
+                            Text { text: p.name; color: Ink.text; font-size: 15px; font-weight: 700; }
+                            Mono { text: p.place; color: Ink.muted; font-size: 11px; overflow: elide; }
+                        }
+                    }
+                }
+            }
+            Rectangle { height: 8px; }
+            SectionLabel { text: "New profile"; }
+            HorizontalLayout { spacing: 8px;
+                TextField { text <=> App.new-profile-name; placeholder: "name, e.g. series-s"; horizontal-stretch: 1; }
+                Action { label: "Add"; icon: "plus"; enabled: App.new-profile-name != "" && App.free; activate => { App.create-profile(App.new-profile-name); } }
+            }
+            Text { text: "Adds an empty [profile.<name>] to config.toml: it starts as the default, and what it sets there wins for its runs."; color: Ink.disabled; font-size: 12px; wrap: word-wrap; }
+        }
+        ScrollView { horizontal-stretch: 1; VerticalLayout { spacing: 16px; alignment: start; padding-right: 12px;
+            HorizontalLayout { spacing: 12px;
+                VerticalLayout { spacing: 4px; horizontal-stretch: 1;
+                    Title { text: App.profile; }
+                    Mono { text: App.config-shown; color: Ink.muted; overflow: elide; }
+                }
+                VerticalLayout { alignment: center; Action { label: "Open config.toml"; icon: "folder"; activate => { App.open(App.config-path); } } }
+            }
+            Card { VerticalLayout { padding: 18px; spacing: 8px; alignment: start;
+                SectionLabel { text: App.default-profile ? "Set in config.toml" : "What this profile changes, in its [profile] table"; }
+                if App.overrides.length == 0: Text { text: "Nothing yet: every value is a default, or the in-game menu's."; color: Ink.muted; font-size: 13px; }
+                for kv in App.overrides: Rectangle { height: 32px; border-radius: 6px; background: Ink.well;
+                    HorizontalLayout { padding-left: 12px; padding-right: 12px; Mono { text: kv.key + " = " + kv.value; vertical-alignment: center; overflow: elide; } } }
+                Mono { text: App.settings-place; color: Ink.disabled; font-size: 11px; overflow: elide; }
+            } }
+            Card { VerticalLayout { padding: 18px; spacing: 4px; alignment: start;
+                SectionLabel { text: "Folders a run uses"; }
+                for place in App.places: PlaceRow { item: place; }
+            } }
+        } }
+    }
+}
+
+component SettingRow inherits Rectangle {
+    in property <SettingItem> item;
+    in property <bool> divider: true;
+    property <bool> custom;
+    HorizontalLayout { padding-left: 4px; padding-right: 22px; spacing: 18px;
+        Rectangle { width: 0px; min-height: 78px; }
+        VerticalLayout { alignment: center; spacing: 3px; horizontal-stretch: 1; padding-top: 10px; padding-bottom: 10px;
+            HorizontalLayout { spacing: 8px; alignment: start;
+                Text { text: root.item.title; color: Ink.text; font-size: 15px; font-weight: 600; vertical-alignment: center; }
+                if root.item.here: VerticalLayout { alignment: center; Pill { label: App.default-profile ? "set" : "this profile"; } }
+                if root.item.here: TextLink { label: "Reset"; enabled: App.free; activate => { root.custom = false; App.clear(root.item.key); } }
+                if root.item.kind == SettingKind.choice && root.item.open && !root.custom: TextLink { label: "Another value…"; enabled: App.free; activate => { root.custom = true; } }
+            }
+            if root.item.help != "": Text { text: root.item.help; color: Ink.muted; font-size: 13px; wrap: word-wrap; }
+            Mono { text: root.item.key + "   " + root.item.origin; color: Ink.disabled; font-size: 11px; overflow: elide; }
+        }
+        VerticalLayout { alignment: center; spacing: 8px; padding-top: 10px; padding-bottom: 10px; width: root.item.kind == SettingKind.path ? 380px : 260px;
+            if root.item.kind == SettingKind.choice: Select {
+                model: root.item.choices;
+                current-index: root.item.chosen;
+                display-value: root.item.shown;
+                enabled: App.free;
+                picked(index) => { root.custom = false; App.choose(root.item.key, index); }
+            }
+            if root.custom: HorizontalLayout { spacing: 8px;
+                typed := TextField {
+                    text: root.item.text; placeholder: "Another value"; enabled: App.free;
+                    horizontal-stretch: 1;
+                    accepted(value) => { App.set-text(root.item.key, value); }
+                }
+                Action { label: "Apply"; enabled: App.free; activate => { App.set-text(root.item.key, typed.text); } }
+            }
+            if root.item.kind == SettingKind.toggle: HorizontalLayout { alignment: end; Toggle { checked: root.item.on; label: root.item.title; enabled: App.free; toggled(on) => { App.set-switch(root.item.key, on); } } }
+            if root.item.kind == SettingKind.text: TextField { text: root.item.text; placeholder: root.item.placeholder; enabled: App.free; committed(value) => { App.set-text(root.item.key, value); } }
+            if root.item.kind == SettingKind.path: HorizontalLayout { spacing: 8px;
+                TextField { text: root.item.text; placeholder: root.item.placeholder; enabled: App.free; horizontal-stretch: 1; committed(value) => { App.set-text(root.item.key, value); } }
+                Action { icon: "folder"; label: ""; horizontal-padding: 12px; horizontal-stretch: 0; enabled: App.free; accessible-label: "Choose " + root.item.title; activate => { App.choose-path(root.item.key); } } }
+        }
+    }
+    if root.divider: Rectangle { y: parent.height - 1px; x: 22px; width: parent.width - 44px; height: 1px; background: Ink.line; }
+}
+
+component NavItem inherits Pressable {
+    in property <string> label; in property <bool> on;
+    height: 42px; feedback-radius: 8px;
+    Rectangle { border-radius: 8px; background: root.on ? Ink.selected : transparent;
+        HorizontalLayout { padding-left: 14px; Text { text: root.label; color: root.on ? Ink.text : Ink.muted; font-size: 15px; font-weight: 600; vertical-alignment: center; } }
+        if root.on: Rectangle { x: 0; width: 3px; height: 22px; y: 10px; border-radius: 2px; background: Ink.accent; }
+    }
+}
+
+component SettingsPage inherits Rectangle {
+    HorizontalLayout { padding: 28px; spacing: 28px;
+        VerticalLayout { width: 230px; spacing: 4px; alignment: start;
+            Title { text: "Settings"; }
+            Text { text: "for " + App.profile; color: Ink.muted; font-size: 14px; }
+            Rectangle { height: 12px; }
+            for g in App.groups: NavItem { label: g; on: g == App.group; activate => { App.select-group(g); } }
+            Rectangle { height: 14px; }
+            Rectangle { height: 1px; background: Ink.line; }
+            Rectangle { height: 10px; }
+            HorizontalLayout { spacing: 10px;
+                Text { text: "Diagnostic settings"; color: Ink.muted; font-size: 14px; vertical-alignment: center; horizontal-stretch: 1; }
+                Toggle { small: true; checked: App.show-diagnostics; label: "Diagnostic settings"; toggled(v) => { App.toggle-diagnostics(v); } }
+            }
+            Text { text: "For test runs; some cost speed."; color: Ink.disabled; font-size: 12px; wrap: word-wrap; }
+        }
+        VerticalLayout { horizontal-stretch: 1; spacing: 12px;
+            Text { text: App.group; color: Ink.text; font-size: 22px; font-weight: 800; }
+            ScrollView { vertical-stretch: 1;
+                VerticalLayout { spacing: 14px; alignment: start;
+                    Card { VerticalLayout {
+                        for s[i] in App.settings: SettingRow { item: s; divider: i < App.settings.length - 1; }
+                    } }
+                }
+            }
+            HorizontalLayout { spacing: 6px;
+                Text { text: "Saved to"; color: Ink.muted; font-size: 13px; vertical-alignment: center; }
+                Mono { text: App.settings-place; color: Ink.muted; font-size: 12px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+            }
+        }
+    }
+}
+
+component StepRow inherits Rectangle {
+    in property <StepItem> item;
+    property <bool> running: item.state == StepState.running;
+    property <bool> quiet: item.state == StepState.needed || item.state == StepState.skipped || item.state == StepState.optional;
+    min-height: root.running ? 78px : 56px;
+    background: root.running ? Ink.selected : transparent;
+    border-radius: 8px;
+    HorizontalLayout { padding-left: 16px; padding-right: 16px; spacing: 12px;
+        VerticalLayout { alignment: center; Icon {
+            name: root.item.state == StepState.done ? "check" : root.running ? "active-dot" : root.item.state == StepState.failed ? "cross" : "pending-ring";
+            colour: root.item.state == StepState.done ? Ink.ok : root.running || root.item.state == StepState.failed ? Ink.accent : Ink.line; } }
+        VerticalLayout { alignment: center; spacing: 4px; horizontal-stretch: 1;
+            HorizontalLayout { spacing: 10px;
+                Text { text: root.item.title; color: root.quiet ? Ink.muted : Ink.text; font-size: 15px; font-weight: 600; }
+                Mono { text: root.item.command; color: Ink.muted; font-size: 12px; vertical-alignment: center; }
+                Rectangle {}
+            }
+            Text { text: root.item.meta; color: Ink.muted; font-size: 13px; wrap: word-wrap; }
+            if root.running && root.item.progress > 0: Rectangle { height: 6px; border-radius: 3px; background: Ink.line;
+                Rectangle { x: 0; width: parent.width * root.item.progress; border-radius: 3px; background: Ink.accent; } }
+        }
+        VerticalLayout { alignment: center;
+            Action { label: root.item.state == StepState.done ? "Again" : "Set up"; icon: "download"; enabled: App.free; activate => { App.setup(root.item.component); } }
+        }
+    }
+}
+
+component LogPane inherits Rectangle {
+    in property <string> name;
+    in property <[string]> lines;
+    in property <string> empty;
+    border-radius: 10px; background: Ink.well; border-width: 1px; border-color: Ink.line; clip: true;
+    VerticalLayout { padding: 16px; spacing: 6px;
+        Mono { text: root.name != "" ? root.name : root.empty; color: Ink.muted; font-size: 12px; overflow: elide; }
+        log := ScrollView { vertical-stretch: 1;
+            // Follows the end, as tail -f does.
+            changed content-height => { self.content-y = min(0px, self.visible-height - self.content-height); }
+            VerticalLayout { alignment: start; spacing: 2px;
+                for l in root.lines: Mono { text: l; color: Ink.muted; font-size: 12px; overflow: elide; }
+            }
+        }
+    }
+}
+
+component SetupPage inherits Rectangle {
+    HorizontalLayout { padding: 28px; spacing: 24px;
+        VerticalLayout { width: 520px; spacing: 14px; alignment: start;
+            Title { text: App.setup-title; }
+            Text { text: App.setup-sub; color: Ink.muted; font-size: 15px; wrap: word-wrap; }
+            Card { VerticalLayout { padding: 8px; spacing: 2px; for step in App.steps: StepRow { item: step; } } }
+            HorizontalLayout { alignment: start;
+                if App.activity == Activity.setting-up: Action { label: "Cancel"; kind: ActionKind.danger; icon: "stop"; activate => { App.stop(); } }
+            }
+        }
+        LogPane { horizontal-stretch: 1; name: App.output-name; lines: App.output; empty: "What a step prints shows here while it works."; }
+    }
+}
+
+component UpdateNotice inherits Rectangle {
+    in property <string> detail;
+    background: Ink.well;
+    HorizontalLayout { padding: 12px; padding-left: 28px; padding-right: 28px; spacing: 12px;
+        VerticalLayout { alignment: center; Glyph { name: "download"; colour: Ink.muted; width: 20px; height: 20px; } }
+        VerticalLayout { alignment: center; spacing: 2px; horizontal-stretch: 1;
+            Text { text: "Update available"; color: Ink.text; font-size: 15px; font-weight: 700; }
+            Text { text: root.detail; color: Ink.muted; font-size: 13px; }
+        }
+        Action { label: "Later"; activate => { App.dismiss-update-notice(); } }
+        Action { label: "Update now"; kind: ActionKind.primary; enabled: App.free;
+            activate => { App.update(); }
+        }
+    }
+}
+
+component UpdatesPage inherits Rectangle {
+    HorizontalLayout { padding: 28px; spacing: 24px;
+        VerticalLayout { width: 520px; spacing: 14px; alignment: start;
+            Title { text: "Updates"; }
+            Card {
+                VerticalLayout { padding: 18px; spacing: 10px; alignment: start;
+                    SectionLabel { text: "Installed"; }
+                    Text { text: App.installed; color: Ink.text; font-size: 15px; wrap: word-wrap; }
+                    if !App.runs-installed: Text { text: App.running; color: Ink.muted; font-size: 13px; wrap: word-wrap; }
+                    HorizontalLayout { spacing: 12px; alignment: start;
+                        if App.managed: Action { label: "Update"; icon: "download"; kind: ActionKind.primary; enabled: App.free; activate => { App.update(); } }
+                        if !App.runs-installed: Action { label: "Install this build"; enabled: App.free; activate => { App.install(); } }
+                        if App.restart-offered: Action { label: "Restart into it"; kind: ActionKind.primary; enabled: App.free; activate => { App.restart(); } }
+                    }
+                    if !App.managed: Text { text: App.unmanaged; color: Ink.muted; font-size: 13px; wrap: word-wrap; }
+                    if App.update-message != "": Text { text: App.update-message; color: Ink.text; font-size: 14px; wrap: word-wrap; }
+                }
+            }
+            Card {
+                VerticalLayout { padding: 18px; spacing: 10px; alignment: start;
+                    HorizontalLayout { spacing: 12px;
+                        Text { text: "Tell me when there is an update"; color: Ink.text; font-size: 14px; vertical-alignment: center; horizontal-stretch: 1; }
+                        Toggle { label: "Tell me when there is an update"; checked: App.notify-updates; enabled: App.managed; toggled(value) => { App.set-update-notice(value); } }
+                    }
+                    if App.update-check != "": Text { text: App.update-check; color: Ink.muted; font-size: 13px; wrap: word-wrap; }
+                    HorizontalLayout { alignment: start; TextLink { label: "Remove the application shortcut"; activate => { App.remove-shortcut(); } } }
+                }
+            }
+        }
+        LogPane { horizontal-stretch: 1; name: App.output-name; lines: App.output; empty: "What the update prints shows here while it builds."; }
+    }
+}
+
+component LogsPage inherits Rectangle {
+    HorizontalLayout { padding: 28px; spacing: 24px;
+        VerticalLayout { width: 340px; spacing: 8px; alignment: start;
+            Title { text: "Logs"; }
+            Text { text: "paths.logs: each run's log and record, and rest.log."; color: Ink.muted; font-size: 14px; wrap: word-wrap; }
+            Rectangle { height: 6px; }
+            if App.logs.length == 0: Text { text: "No runs yet."; color: Ink.muted; font-size: 14px; }
+            ScrollView { vertical-stretch: 1; min-height: 100px;
+                VerticalLayout { alignment: start; spacing: 4px;
+                    for l in App.logs: Pressable { height: 48px; feedback-radius: 8px; activate => { App.open-log(l); }
+                        Rectangle { border-radius: 8px; background: l.live == App.log.live && l.path == App.log.path ? Ink.selected : transparent;
+                            HorizontalLayout { padding-left: 12px; padding-right: 12px; spacing: 10px;
+                                VerticalLayout { alignment: center; Glyph { name: "list"; colour: Ink.muted; width: 16px; height: 16px; } }
+                                VerticalLayout { alignment: center; spacing: 1px;
+                                    Mono { text: l.name; overflow: elide; }
+                                    Text { text: l.when; color: Ink.muted; font-size: 12px; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Action { label: "Open the folder"; icon: "folder"; activate => { App.open(App.logs-folder); } }
+        }
+        VerticalLayout { horizontal-stretch: 1; spacing: 8px;
+            HorizontalLayout { spacing: 8px;
+                TextField { text <=> App.log-query; placeholder: "Search the lines shown"; horizontal-stretch: 1; edited(text) => { App.search-log(text); } }
+                Select { width: 140px; model: App.log-levels; current-index: App.log-level; picked(index) => { App.filter-log(index); } }
+            }
+            LogPane { vertical-stretch: 1; name: App.log.live ? App.log.name : App.log.path; lines: App.log-lines; }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "PengVIn";
+    icon: @image-url("../assets/icon-256.png");
+    preferred-width: 1280px; preferred-height: 800px;
+    min-width: 1100px; min-height: 700px;
+    background: Ink.page;
+    default-font-family: "Inter";
+    VerticalLayout {
+        Header {}
+        if App.update-offer != "": UpdateNotice { detail: App.update-offer; }
+        Rectangle { vertical-stretch: 1;
+            if App.page == Page.home: HomePage {}
+            if App.page == Page.profiles: ProfilesPage {}
+            if App.page == Page.settings: SettingsPage {}
+            if App.page == Page.logs: LogsPage {}
+            if App.page == Page.setup: SetupPage {}
+            if App.page == Page.updates: UpdatesPage {}
+        }
+        if App.message != "": Rectangle {
+            background: Ink.well;
+            HorizontalLayout {
+                padding: 12px; spacing: 12px;
+                Text { text: App.message; color: Ink.warn-text; font-size: 14px; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+                Action { label: "Dismiss"; activate => { App.message = ""; } }
+            }
+        }
+    }
+}

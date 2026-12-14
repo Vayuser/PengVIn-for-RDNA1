@@ -1,0 +1,23 @@
+[package]
+name = "pengvin-shader"
+description = "Xbox shader containers and their precompiled GFX10 programs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+zlib-rs.workspace = true
+
+[features]
+# Counts the emitted SPIR-V by GFX op and helper (`spirv::op_tally`, #755 U80k): for
+# `examples/denormal_cost.rs --by-op`, never in a build that translates for a run.
+op-tally = []
+
+[dev-dependencies]
+pengvin-core.workspace = true
+
+[lints]
+workspace = true

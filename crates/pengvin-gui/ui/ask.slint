@@ -1,0 +1,49 @@
+// The title's text-entry dialog (`pengvin ask`, #1624): the title's own heading and description, a field
+// with its default text, and OK / Cancel. Enter accepts, Esc cancels; OK waits while the text is over the limit.
+// `count` is Rust's: characters, as the title's side cuts them, not Slint's grapheme clusters.
+import { Ink, Action, ActionKind, TextField } from "kit.slint";
+
+export component AskWindow inherits Window {
+    in property <string> heading;
+    in property <string> description;
+    in-out property <string> text;
+    in property <int> max-length: 1024;
+    callback ok(string);
+    callback cancel();
+    pure callback count(string) -> int;
+    property <bool> fits: root.count(root.text) <= root.max-length;
+    // Focus with the default selected, so typing replaces it: called once the default is set.
+    public function select-default() { field.focus-all(); }
+    title: root.heading;
+    icon: @image-url("../assets/icon-256.png");
+    preferred-width: 560px;
+    min-width: 420px;
+    background: Ink.page;
+    default-font-family: "Inter";
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.cancel(); return accept; }
+            reject
+        }
+        VerticalLayout {
+            padding: 24px; spacing: 14px; alignment: start;
+            if root.heading != "": Text { text: root.heading; color: Ink.text; font-size: 18px; font-weight: 700; wrap: word-wrap; }
+            if root.description != "": Text { text: root.description; color: Ink.muted; font-size: 15px; wrap: word-wrap; }
+            field := TextField {
+                text <=> root.text;
+                error: !root.fits;
+                accepted(typed) => { if root.fits { root.ok(typed); } }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                Text {
+                    text: root.count(root.text) + " / " + root.max-length;
+                    color: root.fits ? Ink.muted : Ink.warn-text;
+                    font-size: 13px; vertical-alignment: center; horizontal-stretch: 1;
+                }
+                Action { label: "Cancel"; activate => { root.cancel(); } }
+                Action { label: "OK"; kind: ActionKind.primary; enabled: root.fits; activate => { root.ok(root.text); } }
+            }
+        }
+    }
+}

@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PengVIn <noreply@example.invalid>
+Date: Wed, 9 Dec 2026 12:00:00 +0000
+Subject: [PATCH] aco/optimizer: don't fold a precise f32 result into its f16
+ conversion
+
+apply_f2f16() and opt_split_cvt_pkrtz() fold the f32 instruction that
+feeds a conversion to f16 into v_fma_mixlo_f16, so the result is rounded
+once, to f16. When the f32 instruction is precise, it has to round to
+f32 first.
+
+Round to nearest even, a = b = 0x3f800800 (1 + 2^-12):
+
+   a * b exactly         = 1 + 2^-11 + 2^-24
+   v_mul_f32             = 0x3f801000 (1 + 2^-11, an f16 tie)
+   then v_cvt_f16_f32    = 0x3c00
+   v_fma_mixlo_f16 a, b, -0 = 0x3c01
+
+Round toward zero, a = 0x3f800225, b = 0x3f801dda:
+
+   a * b exactly         = 1 + 2^-10 - 5.96e-8, under half an f32
+                           ulp below 1 + 2^-10
+   v_mul_f32             = 0x3f802000 (1 + 2^-10)
+   then RTZ to f16       = 0x3c01
+   one RTZ rounding      = 0x3c00
+
+Both were checked with exact rational arithmetic and with C _Float16
+conversions of the f32 and the exact (f64) product.
+
+Don't fold when the f32 instruction is precise.
+
+Fixes: 1092f378054 ("aco: use v_fma_mix to combine mul/add/fma output conversions")
+Fixes: 939b4a6476f ("aco/optimizer: apply v_cvt_pkrtz_f16_f32 as fma_mix to operands")
+Cc: mesa-stable
+Generated-by: LLM
+---
+ src/amd/compiler/aco_optimizer.cpp        |  8 ++++++
+ src/amd/compiler/tests/test_optimizer.cpp | 33 +++++++++++++++++++++++
+ 2 files changed, 41 insertions(+)
+
+diff --git a/src/amd/compiler/aco_optimizer.cpp b/src/amd/compiler/aco_optimizer.cpp
+index 54e2cda4d..b617b9954 100644
+--- a/src/amd/compiler/aco_optimizer.cpp
++++ b/src/amd/compiler/aco_optimizer.cpp
+@@ -3920,6 +3920,10 @@ apply_f2f16(opt_ctx& ctx, aco_ptr<Instruction>& instr, Instruction* parent)
+    if (!alu_opt_gather_info(ctx, parent, parent_info))
+       return nullptr;
+ 
++   /* A precise f32 result rounds to f32 before the conversion. */
++   if (parent_info.defs[0].isNoContract())
++      return nullptr;
++
+    if (parent_info.uses_insert() || parent_info.f32_to_f16)
+       return nullptr;
+ 
+@@ -5727,6 +5731,10 @@ opt_split_cvt_pkrtz(opt_ctx& ctx, aco_ptr<Instruction>& instr)
+       if (!alu_opt_gather_info(ctx, parent[i], parent_info[i]))
+          return;
+ 
++      /* A precise f32 result rounds to f32 before the RTZ conversion. */
++      if (parent_info[i].defs[0].isNoContract())
++         return;
++
+       if (parent_info[i].uses_insert() || parent_info[i].f32_to_f16)
+          return;
+ 
+diff --git a/src/amd/compiler/tests/test_optimizer.cpp b/src/amd/compiler/tests/test_optimizer.cpp
+index 86d7b57f9..89002b436 100644
+--- a/src/amd/compiler/tests/test_optimizer.cpp
++++ b/src/amd/compiler/tests/test_optimizer.cpp
+@@ -1283,6 +1283,39 @@ BEGIN_TEST(optimize.mad_mix.output_conv.precision)
+    }
+ END_TEST
+ 
++static Builder::Result cvt_pk_rtz(Definition def, Builder::Op op1, Builder::Op op2);
++
++BEGIN_TEST(optimize.mad_mix.output_conv.precise_producer)
++   for (unsigned i = GFX9; i <= GFX12; i++) {
++      //>> v1: %a:v[0], v1: %b:v[1] = p_startpgm
++      if (!setup_cs("v1 v1", (amd_gfx_level)i))
++         continue;
++
++      program->blocks[0].fp_mode.denorm16_64 = fp_denorm_flush;
++
++      Temp a = inputs[0];
++      Temp b = inputs[1];
++
++      /* A precise f32 result rounds to f32 before its conversion to f16. */
++      //! v1: (precise)%tmp0 = v_mul_f32 %a, %b
++      //~gfx(9|10_3|10)! v2b: %res0 = v_cvt_f16_f32 %tmp0
++      //~gfx(11_5|11_7|11|12)! v2b: %res0 = v_fma_mixlo_f16 1.0, %tmp0, neg(lo(0))
++      //! p_unit_test 0, %res0
++      writeout(0, f2f16(fmul(a, b, bld.precise())));
++
++      //! v1: (precise)%tmp1 = v_mul_f32 %a, %a
++      //! v1: (precise)%tmp2 = v_mul_f32 %b, %b
++      //~gfx9! v1: %res1 = v_cvt_pkrtz_f16_f32_e64 %tmp1, %tmp2
++      //~gfx(10_3|10|11_5|11_7|11|12)! v1: %res1 = v_cvt_pkrtz_f16_f32 %tmp1, %tmp2
++      //! p_unit_test 1, %res1
++      Temp lo = fmul(a, a, bld.precise());
++      Temp hi = fmul(b, b, bld.precise());
++      writeout(1, cvt_pk_rtz(bld.def(v1), lo, hi));
++
++      finish_opt_test();
++   }
++END_TEST
++
+ BEGIN_TEST(optimize.mad_mix.output_conv.modifiers)
+    for (unsigned i = GFX9; i <= GFX10; i++) {
+       //>> v1: %a:v[0], v1: %b:v[1], v2b: %a16:v[2][0:16], v2b: %b16:v[3][0:16] = p_startpgm
+-- 
+2.56.1
+

@@ -1,0 +1,108 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*"]
+# Fixtures are standalone crates built on demand by integration tests.
+exclude = ["tests/fixtures"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+pengvin-core = { path = "crates/pengvin-core" }
+pengvin-pe = { path = "crates/pengvin-pe" }
+pengvin-loader = { path = "crates/pengvin-loader" }
+pengvin-hle = { path = "crates/pengvin-hle" }
+pengvin-gpu = { path = "crates/pengvin-gpu" }
+pengvin-shader = { path = "crates/pengvin-shader" }
+pengvin-formats = { path = "crates/pengvin-formats" }
+pengvin-game = { path = "crates/pengvin-game" }
+pengvin-win32 = { path = "crates/pengvin-win32" }
+pengvin-linux = { path = "crates/pengvin-linux" }
+rico = { path = "crates/rico" }
+pengvin-probe = { path = "crates/pengvin-probe" }
+pengvin-profile = { path = "crates/pengvin-profile" }
+pengvin-gui = { path = "crates/pengvin-gui" }
+
+# External crates
+anyhow = "1.0.104"
+thiserror = "2.0.21"
+clap = { version = "4.6.9", features = ["derive"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.2"
+# config.toml is the player's file: an edit keeps its comments and order.
+toml_edit = "0.25.21"
+serde_json = "1.0.154"
+object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
+blake3 = "1.8.7"
+memchr = "2.8.3"
+# SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
+zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# libdeflate (C, MIT; Rust bindings Apache-2.0), pinned: whole-buffer inflate for
+# DirectStorage's zlib streams. Its build script only compiles libdeflate's C
+# files with cc (no network, no processes).
+libdeflater = "=1.26.1"
+walkdir = "2.5.1"
+# Native Linux memory, threads and files (pengvin-win32, the no-wine track).
+libc = "0.2.191"
+# Reading .eh_frame to walk our own frames in a stack dump (#1196 `N25a`): read only.
+gimli = { version = "0.34.0", default-features = false, features = ["read"] }
+# Rust symbol names in a recording's stacks (MIT OR Apache-2.0, no dependencies).
+rustc-demangle = "0.1.28"
+tempfile = "3.27.0"
+sha1 = "0.10.7"
+sha2 = "0.10.9"
+# Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
+opus-pure = "0.2.4"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+# This fork: two style lints are let through until the newer code is tidied
+# (tuple-heavy signatures and indexed loops in the translator and GPU side).
+type_complexity = "allow"
+needless_range_loop = "allow"
+chunks_exact_to_as_chunks = "allow"
+# Upstream warns on unsafe blocks without a SAFETY comment; eleven blocks in
+# this fork's newer GPU code still lack one.
+undocumented_unsafe_blocks = "allow"
+mem_forget = "warn"
+lossy_float_literal = "warn"
+unchecked_time_subtraction = "warn"
+map_err_ignore = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+let_underscore_future = "warn"
+
+[profile.dev.package."*"]
+# Dependencies (hashing, parsing) are hot paths when chewing through
+# gigabytes of game data; keep them fast even in debug builds.
+opt-level = 2
+
+[profile.release]
+debug = "line-tables-only"
+lto = "thin"
+codegen-units = 1
+
+# The development build: release code generation plus the `diagnostics`
+# feature (`cargo build --profile diag -p pengvin --features diagnostics`),
+# kept in its own folder so it does not evict the plain release build.
+[profile.diag]
+inherits = "release"
+lto = false
+codegen-units = 16
+
+# The profiling build: release code generation plus the probes
+# (`cargo profiling run --profiling`), in its own folder.
+[profile.profiling]
+inherits = "release"

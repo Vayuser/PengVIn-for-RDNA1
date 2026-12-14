@@ -1,0 +1,2 @@
+# Spin stop: busydowntown (stop 1 of config/routes/tour.txt), z at the feet.
+busydowntown -652.87 -182.82 2.39 - 150  # figure at -652.87 -182.82 3.42

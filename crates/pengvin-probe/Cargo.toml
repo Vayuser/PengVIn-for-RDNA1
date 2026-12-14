@@ -1,0 +1,14 @@
+[package]
+name = "pengvin-probe"
+description = "The profiling probes the runtime carries: spans, tallies, marks and boundary thunks, written to memory the run's supervisor reads. Nothing of it is in a build without the `profiling` feature."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+profiling = []
+
+[lints]
+workspace = true
