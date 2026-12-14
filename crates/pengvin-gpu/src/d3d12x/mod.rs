@@ -183,6 +183,7 @@ pub(crate) fn root_layout(rts0: &[u8], compute: bool) -> Option<RootLayout> {
 static FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
 static LOST_REASON: AtomicI32 = AtomicI32::new(0);
 static DRAWS: AtomicU64 = AtomicU64::new(0);
+static DISPATCHES: AtomicU64 = AtomicU64::new(0);
 static GUARDED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn on_failure(report: fn(&str) -> !) {
@@ -353,9 +354,46 @@ pub(crate) fn drawn() -> u64 {
     DRAWS.load(Ordering::Relaxed)
 }
 
+pub(crate) fn dispatched() -> u64 {
+    DISPATCHES.load(Ordering::Relaxed)
+}
+
 
 pub(crate) fn count_draw() {
     DRAWS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Batched per-list flush: one contended atomic per list instead of one per draw.
+pub(crate) fn add_draws(n: u64) {
+    if n != 0 {
+        DRAWS.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn add_dispatches(n: u64) {
+    if n != 0 {
+        DISPATCHES.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Default-on kill-switches: unset (or any value other than `0`) enables, `0` restores legacy behaviour.
+fn on_unless_zero(name: &'static str) -> bool {
+    std::env::var_os(name).map_or(true, |v| v != "0")
+}
+
+pub(crate) fn per_list_counts() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on_unless_zero("PENGVIN_PER_LIST_COUNTS"))
+}
+
+pub(crate) fn skip_empty_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on_unless_zero("PENGVIN_SKIP_EMPTY_LISTS"))
+}
+
+pub(crate) fn indirect_bounds() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on_unless_zero("PENGVIN_INDIRECT_BOUNDS"))
 }
 
 pub(crate) const fn device_methods(mut f: [*const (); 160]) -> [*const (); 160] {

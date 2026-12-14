@@ -966,6 +966,11 @@ pub(crate) struct CommandList {
     compute_pipe_cache: [(usize, bool, Option<Arc<Bound>>); PIPE_CACHE_SLOTS],
     graphics_pipe_cache: [(usize, pipeline::Targets, Option<Arc<Bound>>); PIPE_CACHE_SLOTS],
     readback: ReadbackListState,
+    /// Watermarks for the per-list counts flush: deltas past these go to the globals at close/reset/drop.
+    draws_flushed: u64,
+    dispatches_flushed: u64,
+    /// Set by every helper that records commands into `cmd`; false means the buffer was begun and ended empty.
+    work_recorded: bool,
 }
 
 const _: () = assert!(offset_of!(CommandList, put) == 0x18);
@@ -1000,6 +1005,7 @@ pub(crate) fn record_foreign<R>(this: This, f: impl FnOnce(VkCommandBuffer) -> R
     crate::d3d12x::sync::memory_barrier(l.cmd);
     l.reset_cmd_vulkan_state();
     l.seg_work = true;
+    l.work_recorded = true;
     Some(out)
 }
 
@@ -1019,6 +1025,25 @@ pub(crate) fn recorded_gates(this: This) -> Vec<(VkCommandBuffer, Option<Hold>)>
     if l.closed && !l.gates.is_empty() { l.gates.clone() } else { Vec::new() }
 }
 
+/// A closed list that recorded nothing into its command buffer (begun and immediately ended),
+/// so submitting it would be pure overhead. Multi-signal by design: any recorded draws or
+/// dispatches, barriers, segment/query/foreign work (`seg_work`), gated segments, or an
+/// explicit recording-helper flag all mean the list is submitted exactly as before.
+pub(crate) fn closed_untouched(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let l = list(this);
+    l.closed
+        && l.cmd != 0
+        && !l.work_recorded
+        && !l.seg_work
+        && l.draws_recorded == 0
+        && l.dispatches_recorded == 0
+        && l.barriers == 0
+        && l.gates.is_empty()
+}
+
 /// `D3d12GraphicsCommandList6_DispatchMesh` reports "ThreadGroupCountY and Z should be 1" and
 /// emits a packet (0x4003d500, `xgs12_pc_xs+0xab700`) that carries x and the payload address only.
 fn console_mesh_groups(x: u32, _y: u32, _z: u32) -> [u32; 3] {
@@ -1036,6 +1061,7 @@ fn warn_once(what: &'static str) {
 
 impl Drop for CommandList {
     fn drop(&mut self) {
+        self.flush_draw_counts();
         self.abandon();
     }
 }
@@ -1097,7 +1123,21 @@ impl CommandList {
         }
     }
 
+    /// Flushes this recording session's per-list draw/dispatch deltas into the global counters.
+    /// In legacy mode (`PENGVIN_PER_LIST_COUNTS=0`) draws already counted themselves one by one,
+    /// so this only keeps the watermarks caught up. Called at close, at reset (before the counts
+    /// are zeroed, covering reset-without-close), and at drop.
+    fn flush_draw_counts(&mut self) {
+        if crate::d3d12x::per_list_counts() {
+            crate::d3d12x::add_draws(self.draws_recorded.saturating_sub(self.draws_flushed));
+            crate::d3d12x::add_dispatches(self.dispatches_recorded.saturating_sub(self.dispatches_flushed));
+        }
+        self.draws_flushed = self.draws_recorded;
+        self.dispatches_flushed = self.dispatches_recorded;
+    }
+
     fn reset_state(&mut self, alloc: This, initial_pso: This) {
+        self.flush_draw_counts();
         self.abandon();
         self.gates.clear();
         self.readback.clear();
@@ -1125,8 +1165,12 @@ impl CommandList {
         self.reset_cmd_vulkan_state();
         self.draws_recorded = 0;
         self.dispatches_recorded = 0;
+        self.draws_flushed = 0;
+        self.dispatches_flushed = 0;
         self.bounds.clear();
         self.seg_work = false;
+        self.barriers = 0;
+        self.work_recorded = false;
         self.reset_commands();
         if self.kind == 1 {
             warn_once("bundle command lists are not supported: their commands are not recorded");
@@ -1304,6 +1348,7 @@ impl CommandList {
     }
 
     fn twin_to(&mut self, att: &BoundAttachment, to_depth: bool) {
+        self.work_recorded = true;
         let same = TwinSame::of(self.cmd, att);
         if same.is_some() && same == self.twin_same {
             return;
@@ -1946,7 +1991,10 @@ impl CommandList {
 
     fn draw(&mut self, mesh: bool, call: DrawCall) {
         self.draws_recorded += 1;
-        crate::d3d12x::count_draw();
+        self.work_recorded = true;
+        if !crate::d3d12x::per_list_counts() {
+            crate::d3d12x::count_draw();
+        }
         if self.cmd == 0 {
             return;
         }
@@ -2247,6 +2295,7 @@ impl CommandList {
         if self.mesh_batch.is_empty() {
             return;
         }
+        self.work_recorded = true;
         let mut batch = std::mem::take(&mut self.mesh_batch);
         let Some(vk) = backend::get() else {
             batch.clear();
@@ -2480,6 +2529,7 @@ impl CommandList {
             self.flush_mesh_batch();
         }
         self.dispatches_recorded += 1;
+        self.work_recorded = true;
         if self.cmd == 0 {
             return;
         }
@@ -2701,6 +2751,7 @@ impl CommandList {
         if dst == 0 || src == 0 || bytes == 0 || self.cmd == 0 {
             return;
         }
+        self.work_recorded = true;
         crate::um::used("a copy's destination", dst, bytes);
         crate::um::used("a copy's source", src, bytes);
         crate::um::reach("a copy's destination", dst, bytes);
@@ -2919,6 +2970,7 @@ impl CommandList {
         if self.cmd == 0 {
             return;
         }
+        self.work_recorded = true;
         self.run_batch();
         self.end_rendering();
         let Some(vk) = backend::get() else {
@@ -2955,6 +3007,7 @@ impl CommandList {
         if self.cmd == 0 || regions.is_empty() {
             return;
         }
+        self.work_recorded = true;
         if a8_copy::needs_staging(src_dxgi, dst_dxgi, src, dst) {
             let Some(packed) = a8_copy::pack(src, dst, regions) else {
                 a8_copy::invalid();
@@ -3122,6 +3175,9 @@ pub(crate) extern "win64" fn create_list(
         compute_pipe_cache: std::array::from_fn(|_| (0, false, None)),
         graphics_pipe_cache: std::array::from_fn(|_| (0, pipeline::Targets::default(), None)),
         readback: ReadbackListState::default(),
+        draws_flushed: 0,
+        dispatches_flushed: 0,
+        work_recorded: false,
     });
     l.reset_state(allocator_ptr, initial_pso);
     object::hand_out(LIST, l, iid, &LIST_IIDS, out)
@@ -3175,6 +3231,7 @@ extern "win64" fn close(this: This) -> HRESULT {
     {
         vk.end_command_buffer(l.cmd);
     }
+    l.flush_draw_counts();
     l.closed = true;
     l.upload_cur = (0, 0);
     if !l.bounds.is_empty() {
@@ -3583,6 +3640,7 @@ extern "win64" fn barrier(this: This, n: u32, ptr: *const D3d12ResourceBarrier) 
     l.run_batch();
     l.pause_rendering();
     l.barriers += 1;
+    l.work_recorded = true;
     let slice = unsafe { std::slice::from_raw_parts(ptr, n as usize) };
     if super::readback::has_targets() {
         const WRITE_STATES: u32 = barriers::STATE_RENDER_TARGET
@@ -3683,6 +3741,7 @@ extern "win64" fn barrier_groups(this: This, n: u32, groups: *const D3d12Barrier
     };
     l.pause_rendering();
     l.barriers += 1;
+    l.work_recorded = true;
     let slice = unsafe { std::slice::from_raw_parts(groups, n as usize) };
     let queue = if l.kind == 2 { QueueKind::Compute } else { l.barrier_queue() };
     let mut cleared = Vec::new();
@@ -3701,6 +3760,7 @@ extern "win64" fn sync_x(this: This, _: u32, _: u32, _: u64, _: u64) {
     l.run_batch();
     l.pause_rendering();
     l.barriers += 1;
+    l.work_recorded = true;
     barriers::full_barrier(l.cmd);
     l.dirty_stages.clear_all();
 }
@@ -3711,6 +3771,7 @@ extern "win64" fn flush_pipeline_x(this: This, _: u32, _: u64, _: usize) {
     l.run_batch();
     l.pause_rendering();
     l.barriers += 1;
+    l.work_recorded = true;
     barriers::full_barrier(l.cmd);
     l.dirty_stages.clear_all();
 }
@@ -3759,6 +3820,7 @@ fn clear_attachment(
     };
     l.run_batch();
     l.pause_rendering();
+    l.work_recorded = true;
     let full = matches!(rects, [r] if r.offset.x == 0 && r.offset.y == 0 && r.extent.width == att.width && r.extent.height == att.height);
     let layers = att.layer_count.max(1);
     let need_twin_in = !full
@@ -3949,6 +4011,7 @@ extern "win64" fn clear_dsv(
 }
 
 fn clear_uav(l: &mut CommandList, cpu: u64, res: This, value: VkClearColorValue, raw: [u32; 4]) {
+    l.work_recorded = true;
     l.run_batch();
     l.end_rendering();
     let Some(made) = resource::made(res) else {
@@ -4443,6 +4506,7 @@ extern "win64" fn copy_texture_region_x(
 
 extern "win64" fn resolve(this: This, dst: This, dst_sub: u32, src: This, src_sub: u32, _format: u32) {
     let l = list(this);
+    l.work_recorded = true;
     l.run_batch();
     l.end_rendering();
     let (Some(d), Some(s)) = (resource::made(dst), resource::made(src)) else {

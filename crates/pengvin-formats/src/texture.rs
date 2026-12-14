@@ -17,6 +17,9 @@
 //! Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
 //! EXPRESS OR IMPLIED.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
+
 /// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Swizzle(pub u32);
@@ -774,6 +777,125 @@ impl Layout {
             body.iter()
                 .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
         });
+        // Multi-threaded row-band detile for large (>= 16 MiB) mips. The
+        // pitch gates above (`row_pitch >= bytes`, `depth_pitch >=
+        // slice_bytes`, checked `need`) guarantee rows and slices do not
+        // overlap, so bands split at row boundaries are disjoint. Only the
+        // detile direction bands; `tile` and small mips keep the serial walk.
+        const PARALLEL_MIN_BYTES: usize = 16 << 20;
+        let height = m.height as usize;
+        let units = depth as usize * height;
+        let total = units.saturating_mul(bytes);
+        let wanted = if DETILE && height > 0 && units >= 8 && total >= PARALLEL_MIN_BYTES {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(4)
+                .min(total / (2 << 20))
+                .min(units)
+        } else {
+            1
+        };
+        let helpers = Helpers::take(&DETILE_HELPERS_BUSY, wanted.saturating_sub(1));
+        let workers = 1 + helpers.0;
+        if workers > 1 {
+            let unit_at = |u: usize| (u / height) * depth_pitch + (u % height) * row_pitch;
+            let per_band = units.div_ceil(workers);
+            let end = need;
+            let runs_ref = &runs;
+            std::thread::scope(|scope| {
+                let mut rest = &mut dst[..end];
+                let mut at = 0usize;
+                let mut u0 = 0usize;
+                while u0 < units {
+                    let u1 = (u0 + per_band).min(units);
+                    let band_end = if u1 < units { unit_at(u1) } else { end };
+                    debug_assert!(band_end >= at);
+                    let (band, tail) = std::mem::take(&mut rest).split_at_mut(band_end - at);
+                    rest = tail;
+                    let band_start = at;
+                    at = band_end;
+                    let mut run = move || {
+                        for u in u0..u1 {
+                            let z = (u / height) as u32;
+                            let y = (u % height) as u32;
+                            let (s, _) = self.split(first + z);
+                            let base = u64::from(s) * self.slice_size + m.offset;
+                            let linear_row = z as usize * depth_pitch + y as usize * row_pitch
+                                - band_start;
+                            let Some(flips) = &self.flips else {
+                                let tiled_row =
+                                    base + u64::from(y) * u64::from(m.pitch) * n as u64;
+                                copy_run::<true>(src, band, tiled_row as usize, linear_row, bytes);
+                                continue;
+                            };
+                            let (row, xor) = self.row(flips, m, y, first + z);
+                            let mut tiled_row = (base + row) as usize;
+                            let columns = flips[0].iter().fold(0, |a, &f| a | f);
+                            if xor & columns == 0 {
+                                tiled_row += xor as usize;
+                            }
+                            if xor & columns != 0 {
+                                for &(tiled, linear, len) in runs_ref {
+                                    copy_run::<true>(
+                                        src,
+                                        band,
+                                        tiled_row + (tiled ^ xor as usize),
+                                        linear_row + linear,
+                                        len,
+                                    );
+                                }
+                            } else {
+                                match chunk_size {
+                                    Some(8) if tiled_row.is_multiple_of(8) => {
+                                        copy_runs::<8, true>(
+                                            src,
+                                            band,
+                                            body,
+                                            tiled_row,
+                                            linear_row,
+                                        )
+                                    }
+                                    Some(16) if tiled_row.is_multiple_of(16) => {
+                                        copy_runs::<16, true>(
+                                            src,
+                                            band,
+                                            body,
+                                            tiled_row,
+                                            linear_row,
+                                        )
+                                    }
+                                    Some(32) if tiled_row.is_multiple_of(32) => {
+                                        copy_runs::<32, true>(
+                                            src,
+                                            band,
+                                            body,
+                                            tiled_row,
+                                            linear_row,
+                                        )
+                                    }
+                                    _ => copy_runs::<0, true>(
+                                        src,
+                                        band,
+                                        body,
+                                        tiled_row,
+                                        linear_row,
+                                    ),
+                                }
+                                copy_runs::<0, true>(src, band, last, tiled_row, linear_row);
+                            }
+                        }
+                    };
+                    if u1 < units {
+                        scope.spawn(run);
+                    } else {
+                        run();
+                    }
+                    u0 = u1;
+                }
+            });
+            drop(helpers);
+            return Ok(());
+        }
         for z in 0..depth {
             let (s, _) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
@@ -820,6 +942,50 @@ impl Layout {
             }
         }
         Ok(())
+    }
+}
+
+/// Process-wide budget of helper threads across concurrent large detiles.
+/// `PENGVIN_DETILE_HELPERS` (default 3, clamped to 16) sizes it; `0` keeps
+/// detile serial. The budget counts helpers excluding the calling thread.
+fn detile_helpers_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("PENGVIN_DETILE_HELPERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(3, |n| n.min(16))
+    })
+}
+
+static DETILE_HELPERS_BUSY: AtomicUsize = AtomicUsize::new(0);
+
+struct Helpers<'a>(usize, &'a AtomicUsize);
+
+impl<'a> Helpers<'a> {
+    fn take(busy: &'a AtomicUsize, want: usize) -> Self {
+        if want == 0 {
+            return Helpers(0, busy);
+        }
+        let mut now = busy.load(Ordering::Relaxed);
+        loop {
+            let n = want.min(detile_helpers_cap().saturating_sub(now));
+            if n == 0 {
+                return Helpers(0, busy);
+            }
+            match busy.compare_exchange_weak(now, now + n, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Helpers(n, busy),
+                Err(seen) => now = seen,
+            }
+        }
+    }
+}
+
+impl Drop for Helpers<'_> {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            self.1.fetch_sub(self.0, Ordering::AcqRel);
+        }
     }
 }
 
@@ -1557,6 +1723,86 @@ mod tests {
         // lands on address bit 15; bits above it are ignored.
         let l3 = Layout::for_gpu(&l.desc, Pipes::SERIES_X, 0x180).unwrap();
         assert_eq!(l3.offset(0, 0, 0, 0), Ok(1 << 15));
+    }
+
+    /// A mip large enough to band (>= 16 MiB) detiles identically to the
+    /// offset-by-offset expectation, whatever the helper budget allows.
+    #[test]
+    fn detile_of_a_large_mip_bands_its_rows() {
+        let d = desc(2048, 2048, 1, 4, Swizzle::SW_64KB_S);
+        assert!(d.width as usize * d.height as usize * d.element_bytes as usize >= 16 << 20);
+        let l = Layout::new(&d).unwrap();
+        let m = l.mips[0];
+        let n = d.element_bytes as usize;
+        let bytes = m.width as usize * n;
+        let pitch = bytes + 3;
+        let len = (m.height as usize - 1) * pitch + bytes;
+        let tiled: Vec<_> = (0..l.size as usize)
+            .map(|i| (i.wrapping_mul(0x9e37_79b9) >> 24) as u8)
+            .collect();
+        let mut linear = vec![0xcc; len];
+        let mut expected = linear.clone();
+        for y in 0..m.height {
+            for x in 0..m.width {
+                let s = l.offset(0, x, y, 0).unwrap() as usize;
+                let dst = y as usize * pitch + x as usize * n;
+                expected[dst..][..n].copy_from_slice(&tiled[s..][..n]);
+            }
+        }
+        l.detile(&tiled, 0, 0, &mut linear, pitch, len).unwrap();
+        assert_eq!(linear, expected);
+    }
+
+    /// A large 3D mip bands rows across its slices without overlap.
+    #[test]
+    fn detile_of_a_large_3d_mip_bands_rows_across_slices() {
+        let d = Desc {
+            dimension: Dimension::Tex3d,
+            depth: 4,
+            ..desc(1024, 1024, 1, 4, Swizzle::SW_64KB_S)
+        };
+        let l = Layout::new(&d).unwrap();
+        let m = l.mips[0];
+        assert_eq!(m.depth, 4);
+        let n = d.element_bytes as usize;
+        let bytes = m.width as usize * n;
+        let pitch = bytes + 5;
+        let plane = (m.height as usize - 1) * pitch + bytes;
+        let depth_pitch = plane + 7;
+        let len = (m.depth as usize - 1) * depth_pitch + plane;
+        let tiled: Vec<_> = (0..l.size as usize)
+            .map(|i| (i.wrapping_mul(0x85eb_ca6b) >> 24) as u8)
+            .collect();
+        let mut linear = vec![0xcc; len];
+        let mut expected = linear.clone();
+        for z in 0..m.depth {
+            for y in 0..m.height {
+                for x in 0..m.width {
+                    let s = l.offset(0, x, y, z).unwrap() as usize;
+                    let dst = z as usize * depth_pitch + y as usize * pitch + x as usize * n;
+                    expected[dst..][..n].copy_from_slice(&tiled[s..][..n]);
+                }
+            }
+        }
+        l.detile(&tiled, 0, 0, &mut linear, pitch, depth_pitch)
+            .unwrap();
+        assert_eq!(linear, expected);
+    }
+
+    #[test]
+    fn detile_helpers_are_bounded_and_returned_on_drop() {
+        let busy = AtomicUsize::new(0);
+        let all = Helpers::take(&busy, usize::MAX);
+        assert_eq!(busy.load(Ordering::Relaxed), all.0);
+        let none = Helpers::take(&busy, 1);
+        assert_eq!(none.0, 0, "budget exhausted while held");
+        drop(none);
+        drop(all);
+        assert_eq!(busy.load(Ordering::Relaxed), 0);
+        let again = Helpers::take(&busy, 1);
+        assert!(again.0 <= detile_helpers_cap());
+        drop(again);
+        assert_eq!(busy.load(Ordering::Relaxed), 0);
     }
 
 }

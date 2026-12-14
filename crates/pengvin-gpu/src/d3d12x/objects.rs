@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use std::sync::{Arc, OnceLock, Weak};
 use pengvin_probe::{Condvar, Mutex};
 
@@ -159,6 +160,15 @@ pub(crate) enum Made {
     Compiled,
 }
 
+/// A bounded wait (`get_or_make_until`) gave up before the object was made: the caller
+/// (the title-thread hitch policy in `pipeline.rs`) drops this draw and retries next
+/// frame. Distinct from a creation failure, which is final for the run.
+pub(crate) const NOT_READY: &str = "not ready: frame wait budget exhausted";
+
+pub(crate) fn is_not_ready(err: &str) -> bool {
+    err == NOT_READY
+}
+
 enum Slot {
     Making,
     Made(Weak<StageObject>),
@@ -225,6 +235,15 @@ impl Registry {
         self.slots.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
+    /// The made object for `key`, if it is already made: never waits, never makes.
+    pub(crate) fn peek(&self, key: &[u8; 32]) -> Option<Arc<StageObject>> {
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        match slots.get(key) {
+            Some(Slot::Made(object)) => object.upgrade(),
+            _ => None,
+        }
+    }
+
     fn forget(&self, key: &[u8; 32]) {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(slots.get(key), Some(Slot::Made(gone)) if gone.strong_count() == 0) {
@@ -237,6 +256,19 @@ impl Registry {
         key: [u8; 32],
         stage: u32,
         make: impl FnOnce() -> Result<(VkShaderEXT, Made, Option<[u8; 32]>), String>,
+    ) -> Result<(Arc<StageObject>, Made), String> {
+        self.get_or_make_until(key, stage, make, None)
+    }
+
+    /// `get_or_make` with an optional deadline on waiting for another maker: on
+    /// expiry the waiter returns `NOT_READY` (the maker is unaffected and still
+    /// publishes its object). The maker itself always runs to completion.
+    fn get_or_make_until(
+        self: &Arc<Self>,
+        key: [u8; 32],
+        stage: u32,
+        make: impl FnOnce() -> Result<(VkShaderEXT, Made, Option<[u8; 32]>), String>,
+        deadline: Option<Instant>,
     ) -> Result<(Arc<StageObject>, Made), String> {
         {
             let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
@@ -254,7 +286,23 @@ impl Registry {
                             self.waiting.fetch_add(1, Ordering::SeqCst);
                             self.parked.notify_all();
                         }
-                        slots = self.changed.wait(slots).unwrap_or_else(|e| e.into_inner());
+                        let expired = matches!(deadline, Some(d) if Instant::now() >= d);
+                        if expired {
+                            #[cfg(test)]
+                            self.waiting.fetch_sub(1, Ordering::SeqCst);
+                            return Err(NOT_READY.into());
+                        }
+                        slots = match deadline {
+                            Some(d) => {
+                                let remaining = d.saturating_duration_since(Instant::now());
+                                let (waiting, _timed_out) = self
+                                    .changed
+                                    .wait_timeout(slots, remaining)
+                                    .unwrap_or_else(|e| e.into_inner());
+                                waiting
+                            }
+                            None => self.changed.wait(slots).unwrap_or_else(|e| e.into_inner()),
+                        };
                         #[cfg(test)]
                         self.waiting.fetch_sub(1, Ordering::SeqCst);
                     }
@@ -335,6 +383,19 @@ pub(crate) fn stage(
     stage_in(Registry::global(), vk, input, stored, stored_spirv, translate)
 }
 
+/// `stage` with a deadline on waiting for another maker (`NOT_READY` on expiry):
+/// only the title-thread hitch path passes one.
+pub(crate) fn stage_bounded(
+    vk: &backend::VkBackend,
+    input: &StageInput,
+    stored: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
+    stored_spirv: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
+    translate: &dyn Fn() -> Arc<Result<Vec<u32>, String>>,
+    deadline: Option<Instant>,
+) -> Result<(Arc<StageObject>, Made), String> {
+    stage_in_until(Registry::global(), vk, input, stored, stored_spirv, translate, deadline)
+}
+
 fn first_refusal(key: &[u8; 32]) -> bool {
     static SAID: std::sync::LazyLock<pengvin_probe::Mutex<std::collections::HashSet<[u8; 32]>>> =
         std::sync::LazyLock::new(Default::default);
@@ -349,8 +410,20 @@ fn stage_in(
     stored_spirv: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
     translate: &dyn Fn() -> Arc<Result<Vec<u32>, String>>,
 ) -> Result<(Arc<StageObject>, Made), String> {
+    stage_in_until(registry, maker, input, stored, stored_spirv, translate, None)
+}
+
+fn stage_in_until(
+    registry: &Arc<Registry>,
+    maker: &dyn Maker,
+    input: &StageInput,
+    stored: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
+    stored_spirv: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
+    translate: &dyn Fn() -> Arc<Result<Vec<u32>, String>>,
+    deadline: Option<Instant>,
+) -> Result<(Arc<StageObject>, Made), String> {
     let key = input.key();
-    registry.get_or_make(key, input.stage, || {
+    registry.get_or_make_until(key, input.stage, || {
         if let Some(binary) = stored(&key) {
             match maker.create(&input.desc(ShaderCode::Binary(&binary))) {
                 Ok(shader) => return Ok((shader, Made::Binary, None)),
@@ -377,7 +450,7 @@ fn stage_in(
         maker
             .create(&input.desc(ShaderCode::Spirv(words)))
             .map(|shader| (shader, Made::Compiled, Some(spirv_key)))
-    })
+    }, deadline)
 }
 
 pub(crate) fn internal_compute(vk: &backend::VkBackend, words: &[u32]) -> Result<Arc<Bound>, String> {

@@ -108,7 +108,7 @@ fn card_room(hosts: &HostTextures) -> Option<Room> {
     Some(Room {
         used,
         target,
-        reserve: crate::d3d12x::accounts::vram_reserve_bytes(heaps[heap].size),
+        reserve: crate::d3d12x::accounts::vram_reserve_bytes(target),
         heaps: blocks.block_bytes,
         taken: blocks.used_bytes,
     })

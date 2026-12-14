@@ -42,6 +42,14 @@ struct Tally {
     first_builds: AtomicU64,
     busy_us: AtomicU64,
     built_total: AtomicU64,
+    pso_wait_us: AtomicU64,
+    pso_waits: AtomicU64,
+    pso_wait_longest_us: AtomicU64,
+    pso_dropped: AtomicU64,
+    in_play_blob_n: AtomicU64,
+    in_play_blob_us: AtomicU64,
+    in_play_compiled_n: AtomicU64,
+    in_play_compiled_us: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -55,6 +63,14 @@ pub(crate) struct Counts {
     pub(crate) window_ms: u64,
     pub(crate) busy_ms: u64,
     pub(crate) built_total: u64,
+    pub(crate) pso_waits: u64,
+    pub(crate) pso_wait_ms: u64,
+    pub(crate) pso_wait_longest_ms: u64,
+    pub(crate) pso_dropped: u64,
+    pub(crate) in_play_blob: u64,
+    pub(crate) in_play_blob_ms: u64,
+    pub(crate) in_play_compiled: u64,
+    pub(crate) in_play_compiled_ms: u64,
 }
 
 impl Tally {
@@ -67,6 +83,14 @@ impl Tally {
             first_builds: AtomicU64::new(0),
             busy_us: AtomicU64::new(0),
             built_total: AtomicU64::new(0),
+            pso_wait_us: AtomicU64::new(0),
+            pso_waits: AtomicU64::new(0),
+            pso_wait_longest_us: AtomicU64::new(0),
+            pso_dropped: AtomicU64::new(0),
+            in_play_blob_n: AtomicU64::new(0),
+            in_play_blob_us: AtomicU64::new(0),
+            in_play_compiled_n: AtomicU64::new(0),
+            in_play_compiled_us: AtomicU64::new(0),
         }
     }
 
@@ -88,6 +112,25 @@ impl Tally {
         self.busy_us.fetch_add(took.as_micros() as u64, Ordering::Relaxed);
     }
 
+    fn pso_wait(&self, took: Duration, dropped: bool) {
+        self.pso_waits.fetch_add(1, Ordering::Relaxed);
+        self.pso_wait_us.fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+        self.pso_wait_longest_us.fetch_max(took.as_micros() as u64, Ordering::Relaxed);
+        if dropped {
+            self.pso_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn in_play_split(&self, from_blob: bool, took: Duration) {
+        let (n, us) = if from_blob {
+            (&self.in_play_blob_n, &self.in_play_blob_us)
+        } else {
+            (&self.in_play_compiled_n, &self.in_play_compiled_us)
+        };
+        n.fetch_add(1, Ordering::Relaxed);
+        us.fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+    }
+
     fn take(&self) -> Counts {
         Counts {
             ahead_hits: self.ahead_hits.swap(0, Ordering::Relaxed),
@@ -99,6 +142,14 @@ impl Tally {
             window_ms: 0,
             busy_ms: self.busy_us.swap(0, Ordering::Relaxed) / 1000,
             built_total: self.built_total.load(Ordering::Relaxed),
+            pso_waits: self.pso_waits.swap(0, Ordering::Relaxed),
+            pso_wait_ms: self.pso_wait_us.swap(0, Ordering::Relaxed) / 1000,
+            pso_wait_longest_ms: self.pso_wait_longest_us.swap(0, Ordering::Relaxed) / 1000,
+            pso_dropped: self.pso_dropped.swap(0, Ordering::Relaxed),
+            in_play_blob: self.in_play_blob_n.swap(0, Ordering::Relaxed),
+            in_play_blob_ms: self.in_play_blob_us.swap(0, Ordering::Relaxed) / 1000,
+            in_play_compiled: self.in_play_compiled_n.swap(0, Ordering::Relaxed),
+            in_play_compiled_ms: self.in_play_compiled_us.swap(0, Ordering::Relaxed) / 1000,
         }
     }
 }
@@ -127,7 +178,9 @@ fn line(c: &Counts) -> String {
     format!(
         "ahead_hits={} ahead_compiles={} urgent_hits={} urgent_compiles={} \
          first_builds={} queued_urgent={} queued_first={} \
-         queued_later={} window_ms={} busy_ms={} built_total={}",
+         queued_later={} window_ms={} busy_ms={} built_total={} \
+         pso_waits={} pso_wait_ms={} pso_wait_longest_ms={} pso_dropped={} \
+         in_play_blob={}/{}ms in_play_compiled={}/{}ms",
         c.ahead_hits,
         c.ahead_compiles,
         c.urgent_hits,
@@ -138,7 +191,15 @@ fn line(c: &Counts) -> String {
         c.queued[2],
         c.window_ms,
         c.busy_ms,
-        c.built_total
+        c.built_total,
+        c.pso_waits,
+        c.pso_wait_ms,
+        c.pso_wait_longest_ms,
+        c.pso_dropped,
+        c.in_play_blob,
+        c.in_play_blob_ms,
+        c.in_play_compiled,
+        c.in_play_compiled_ms
     )
 }
 
@@ -209,6 +270,14 @@ pub(crate) fn built(ahead: bool, hit: bool) {
         (ahead, hit, FIRST_LANE.with(Cell::get)),
         start.elapsed().as_millis() as u64,
     );
+}
+
+pub(crate) fn pso_wait(took: Duration, dropped: bool) {
+    TALLY.pso_wait(took, dropped);
+}
+
+pub(crate) fn in_play_split(from_blob: bool, took: Duration) {
+    TALLY.in_play_split(from_blob, took);
 }
 
 pub(crate) fn on_worker() -> bool {

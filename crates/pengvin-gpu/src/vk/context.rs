@@ -1273,11 +1273,8 @@ impl VkContext {
             features: en_features,
         };
 
-        let mut queue_plan = plan_queues(
-            physical_device,
-            &inst,
-            QueueFacts::of(driver_props.driverID, arena_wanted),
-        )?;
+        let queue_facts = QueueFacts::of(driver_props.driverID, arena_wanted);
+        let mut queue_plan = plan_queues(physical_device, &inst, queue_facts)?;
         let framegen_acquire_family = super::framegen::wanted().then_some(queue_plan.spare).flatten();
         if let Some(family) = framegen_acquire_family {
             queue_plan.family_counts.push((family, 1));
@@ -1482,6 +1479,7 @@ impl VkContext {
             transfer_family = transfer_queue.family(),
             compute_lanes = lanes.iter().filter(|q| q.family() == compute_queue.family() && q.family() != graphics_queue.family()).count(),
             urgent_lane = ?urgent_lane,
+            async_compute = queue_facts.async_compute,
             framegen_present = framegen_present.is_some(),
             framegen_acquire = ?framegen_acquire.as_ref().map(|q| (q.family(), q.index())),
             transfer_lanes = lanes.iter().filter(|q| q.family() == transfer_queue.family() && q.family() != compute_queue.family()).count(),
@@ -1751,6 +1749,47 @@ impl VkContext {
         };
         let slack = self.heap_headroom(heap);
         usage.saturating_add(bytes).saturating_add(slack) <= budget
+    }
+
+    /// Unified placement target for a heap: `target_for(heapBudget)` with the EXT usage.
+    /// `None` when `VK_EXT_memory_budget` is absent (callers fall back to the physical
+    /// heap size, mirroring `device_local_fits`).
+    pub fn heap_target(&self, heap: u32) -> Option<(u64, u64)> {
+        let (budget, usage) = self.heap_budget(heap)?;
+        Some((super::host::target_for(budget), usage))
+    }
+
+    /// Copy/slab placement gate: usage + bytes must stay under 80% of the heap budget
+    /// (minus 512 MiB frame-generation room when FG is asked for). Title allocations
+    /// keep using `device_local_fits`; this cap is for copy/block growth only.
+    pub fn copy_fits(&self, memory_type: u32, bytes: u64) -> bool {
+        let types = &self.memory_properties.memoryTypes;
+        let Some(kind) = types.get(memory_type as usize) else {
+            return false;
+        };
+        let heap = kind.heapIndex;
+        let Some((budget, usage)) = self.heap_budget(heap) else {
+            return true;
+        };
+        usage.saturating_add(bytes) <= super::host::copy_cap_for(budget, super::framegen::wanted())
+    }
+
+    /// Budget of the largest device-local heap (`heapBudget` when the EXT is present
+    /// and nonzero, else the physical heap size; 0 when there is none). Sizes texture
+    /// blocks once at heap creation.
+    pub fn card_budget_bytes(&self) -> u64 {
+        let props = &self.memory_properties;
+        let heaps = &props.memoryHeaps[..(props.memoryHeapCount as usize).min(16)];
+        heaps
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT != 0)
+            .map(|(i, h)| match self.heap_budget(i as u32) {
+                Some((budget, _)) if budget > 0 => budget,
+                _ => h.size,
+            })
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn find_memory_type(
@@ -2467,7 +2506,7 @@ fn plan_from_families(
         .ok_or_else(|| VkError::Unsupported("physical device has no graphics queue family".into()))?
         as u32;
 
-    let dedicated_compute = if facts.extra_groups_costly {
+    let dedicated_compute = if facts.extra_groups_costly || !facts.async_compute {
         None
     } else {
         families.iter().position(|f| {
@@ -2941,7 +2980,9 @@ mod title_submission_tests {
 
 #[cfg(test)]
 mod lane_plan_tests {
-    use super::{QueuePlan, URGENT_QUEUE_INDEX, lane_queues, shared_queue};
+    use super::{QueuePlan, URGENT_QUEUE_INDEX, lane_queues, plan_from_families, shared_queue};
+    use crate::vk::ffi::{VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT, VkQueueFamilyProperties};
+    use crate::vk::host::QueueFacts;
 
 
     use std::sync::{Arc, Mutex};
@@ -2998,6 +3039,34 @@ mod lane_plan_tests {
         assert!(lane_4.try_lock().is_ok());
         drop(_held);
         assert_eq!(made, 2);
+    }
+
+    fn queue_family(flags: u32, queues: u32) -> VkQueueFamilyProperties {
+        VkQueueFamilyProperties {
+            queueFlags: flags,
+            queueCount: queues,
+            timestampValidBits: 64,
+            minImageTransferGranularity: Default::default(),
+        }
+    }
+
+    #[test]
+    fn async_compute_off_forces_compute_onto_the_graphics_lane() {
+        let families = vec![
+            queue_family(VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT, 1),
+            queue_family(VK_QUEUE_COMPUTE_BIT, 4),
+        ];
+        let facts = |async_compute| QueueFacts {
+            extra_groups_costly: false,
+            provider_takes_a_queue: false,
+            async_compute,
+        };
+        let on = plan_from_families(&families, facts(true)).expect("a graphics family exists");
+        assert_eq!(on.compute, (COMPUTE, 0));
+        assert!(on.family_counts.iter().any(|&(f, c)| f == COMPUTE && c == 4));
+        let off = plan_from_families(&families, facts(false)).expect("a graphics family exists");
+        assert_eq!(off.compute, off.graphics);
+        assert!(!off.family_counts.iter().any(|&(f, _)| f == COMPUTE));
     }
 }
 

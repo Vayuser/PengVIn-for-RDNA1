@@ -66,6 +66,33 @@ pub struct Frame {
     pub next: Option<usize>,
 }
 
+/// Cached within-packet frame index from sequential
+/// [`read_frame_with_cursor`] calls so advancing within a packet is O(1)
+/// instead of rescanning from `first_frame_bit` on every frame. Validated
+/// against buffer identity and the expected next bit before use, so a stale
+/// cursor (seek, buffer reuse, loop restart) simply misses and rescans.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PacketCursor {
+    data_ptr: usize,
+    data_len: usize,
+    expected_bit: Option<usize>,
+    packet_index: usize,
+    frame_index: Option<u32>,
+}
+
+/// Whether the packed VLC tables, quant table and cursor fast paths are on
+/// (`PENGVIN_XMA_FAST=0` keeps the binary-search reader, the per-band `powf`
+/// and the rescanning next-frame walk). Parsed once.
+fn xma_fast() -> bool {
+    static FAST: OnceLock<bool> = OnceLock::new();
+    *FAST.get_or_init(|| {
+        !matches!(
+            std::env::var("PENGVIN_XMA_FAST").as_deref().map(str::trim),
+            Ok("0" | "off" | "false")
+        )
+    })
+}
+
 /// Bit positions in a buffer of packets, skipping each packet's header and
 /// the packets of other streams.
 struct Cursor<'a> {
@@ -114,22 +141,8 @@ impl Cursor<'_> {
 }
 
 pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
-    let mut cursor = Cursor { data, pos: start };
-    let bits = cursor.bits(LENGTH_BITS)? as usize;
-    if bits <= LENGTH_BITS as usize || bits == 0x7fff {
-        return None;
-    }
-    let mut out = Vec::with_capacity(bits.div_ceil(8));
-    let mut cursor = Cursor { data, pos: start };
-    for _ in 0..bits / 8 {
-        out.push(cursor.byte()?);
-    }
-    let tail = (bits % 8) as u32;
-    if tail != 0 {
-        out.push((cursor.bits(tail)? << (8 - tail)) as u8);
-    }
-    let end = cursor.pos;
-    let next = next_frame(data, start, end);
+    let mut out = Vec::new();
+    let (bits, next, _) = read_frame_inner(data, start, &mut out, None)?;
     Some(Frame {
         data: out,
         bits,
@@ -138,48 +151,180 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     })
 }
 
+/// Sequential variant of [`read_frame`] that carries the within-packet frame
+/// index in `cursor` across consecutive frames, avoiding rescans from
+/// `first_frame_bit` on every frame while matching [`read_frame`] identically
+/// on seeks or buffer changes (the cursor records buffer ptr/len and the
+/// expected next bit, and resets whenever they do not line up).
+pub fn read_frame_with_cursor(
+    data: &[u8],
+    start: usize,
+    cursor: &mut PacketCursor,
+) -> Option<Frame> {
+    if !xma_fast() {
+        *cursor = PacketCursor::default();
+        return read_frame(data, start);
+    }
+    let packet_index = start / PACKET_BITS;
+    let known_index = if cursor.data_ptr == data.as_ptr() as usize
+        && cursor.data_len == data.len()
+        && cursor.expected_bit == Some(start)
+        && cursor.packet_index == packet_index
+    {
+        cursor.frame_index
+    } else {
+        None
+    };
+    let mut out = Vec::new();
+    let Some((bits, next, next_frame_index)) =
+        read_frame_inner(data, start, &mut out, known_index)
+    else {
+        *cursor = PacketCursor::default();
+        return None;
+    };
+    *cursor = match next {
+        Some(next_bit) => {
+            let next_packet = next_bit / PACKET_BITS;
+            PacketCursor {
+                data_ptr: data.as_ptr() as usize,
+                data_len: data.len(),
+                expected_bit: Some(next_bit),
+                packet_index: next_packet,
+                frame_index: if next_packet == packet_index {
+                    next_frame_index
+                } else {
+                    None
+                },
+            }
+        }
+        None => PacketCursor::default(),
+    };
+    Some(Frame {
+        data: out,
+        bits,
+        start,
+        next,
+    })
+}
+
+fn read_frame_inner(
+    data: &[u8],
+    start: usize,
+    out: &mut Vec<u8>,
+    known_index: Option<u32>,
+) -> Option<(usize, Option<usize>, Option<u32>)> {
+    out.clear();
+    let mut cursor = Cursor { data, pos: start };
+    let bits = cursor.bits(LENGTH_BITS)? as usize;
+    if bits <= LENGTH_BITS as usize || bits == 0x7fff {
+        return None;
+    }
+    out.reserve(bits.div_ceil(8));
+    cursor.pos = start;
+    for _ in 0..bits / 8 {
+        out.push(cursor.byte()?);
+    }
+    let tail = (bits % 8) as u32;
+    if tail != 0 {
+        out.push((cursor.bits(tail)? << (8 - tail)) as u8);
+    }
+    let end = cursor.pos;
+    let (next, next_frame_index) = next_frame_indexed(data, start, end, known_index);
+    Some((bits, next, next_frame_index))
+}
+
 /// Where the frame after the one at `start`..`end` begins: right after it,
 /// unless it was the last frame to begin in its packet and the rest of that
-/// packet is padding.
-fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
+/// packet is padding. Also returns the next frame's within-packet index when
+/// it stays in the same packet, for [`PacketCursor`]; `known_index` (from a
+/// cursor hit) skips the scan from `first_frame_bit` that finds it.
+fn next_frame_indexed(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    known_index: Option<u32>,
+) -> (Option<usize>, Option<u32>) {
     let index = start / PACKET_BITS;
-    let header = packet(data, index)?;
-    let mut at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
-    let mut number = 0;
-    while at < start {
-        let mut cursor = Cursor { data, pos: at };
-        let bits = cursor.bits(LENGTH_BITS)? as usize;
-        // The same rule as `read_frame`: a length that does not cover its own
-        // field is not a frame. A zero length would never move `at`, so a
-        // damaged packet would loop here for good.
-        if bits <= LENGTH_BITS as usize {
-            return None;
+    let Some(header) = packet(data, index) else {
+        return (None, None);
+    };
+    let first_frame_at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
+    let number = if let Some(known) = known_index {
+        known
+    } else {
+        let mut at = first_frame_at;
+        let mut number = 0u32;
+        let packet_end = (index + 1) * PACKET_BITS;
+        while at < start {
+            let bits = if at + LENGTH_BITS as usize <= packet_end
+                && let Some(chunk) = data.get(at >> 3..(at >> 3) + 4)
+            {
+                let raw = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                ((raw << (at & 7)) >> (32 - LENGTH_BITS)) as usize
+            } else {
+                let mut cursor = Cursor { data, pos: at };
+                let Some(bits) = cursor.bits(LENGTH_BITS) else {
+                    return (None, None);
+                };
+                bits as usize
+            };
+            // The same rule as `read_frame_inner`: a length that does not
+            // cover its own field (or the reserved padding length) is not a
+            // frame. A zero length would never move `at`, so a damaged
+            // packet would loop here for good.
+            if bits <= LENGTH_BITS as usize || bits == 0x7fff {
+                return (None, None);
+            }
+            at += bits;
+            number += 1;
         }
-        at += bits;
-        number += 1;
-    }
+        number
+    };
     let last = number + 1 >= header.frames;
     let mut end = end;
-    // A frame that ends in a packet where no frame begins (the tail of a frame
-    // that crossed packets, then padding) is the last one before the next
-    // packet that has frames.
-    let ends_in_packet_without_frames = end / PACKET_BITS != index
-        && !end.is_multiple_of(PACKET_BITS)
-        && packet(data, end / PACKET_BITS)?.frames == 0;
-    if end.is_multiple_of(PACKET_BITS)
-        || (last && end / PACKET_BITS == index)
-        || ends_in_packet_without_frames
-    {
-        let mut next =
-            (end - 1) / PACKET_BITS + 1 + packet(data, (end - 1) / PACKET_BITS)?.skip as usize;
-        let mut header = packet(data, next)?;
+    let end_packet = end / PACKET_BITS;
+    // A frame that ends in a packet where no frame begins (the tail of a
+    // frame that crossed packets, then padding) is the last one before the
+    // next packet that has frames.
+    let ends_in_packet_without_frames = if end_packet != index && !end.is_multiple_of(PACKET_BITS) {
+        let Some(p) = packet(data, end_packet) else {
+            return (None, None);
+        };
+        p.frames == 0
+    } else {
+        false
+    };
+    let jumped = end.is_multiple_of(PACKET_BITS)
+        || (last && end_packet == index)
+        || ends_in_packet_without_frames;
+    if jumped {
+        let last_packet = (end - 1) / PACKET_BITS;
+        let skip = if last_packet == index {
+            header.skip
+        } else {
+            let Some(p) = packet(data, last_packet) else {
+                return (None, None);
+            };
+            p.skip
+        } as usize;
+        let mut next = last_packet + 1 + skip;
+        let Some(mut header) = packet(data, next) else {
+            return (None, None);
+        };
         while header.frames == 0 {
             next += 1 + header.skip as usize;
-            header = packet(data, next)?;
+            let Some(next_header) = packet(data, next) else {
+                return (None, None);
+            };
+            header = next_header;
         }
         end = next * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
     }
-    (end / 8 < data.len()).then_some(end)
+    let next = (end / 8 < data.len()).then_some(end);
+    let next_cursor_index = (!jumped && end_packet == index && start >= first_frame_at)
+        .then(|| number.checked_add(1))
+        .flatten();
+    (next, next_cursor_index)
 }
 
 
@@ -225,10 +370,22 @@ impl Bits<'_> {
     }
 }
 
-/// A prefix code built like FFmpeg's `ff_vlc_init_from_lengths`: codes are
-/// handed out in table order, each the next free one of its length.
+/// First-level VLC lookup width in bits (2048 entries x 4 bytes = 8 KiB/table).
+const VLC_PRIMARY_BITS: usize = 11;
+const VLC_SUBTABLE_FLAG: u32 = 0x8000_0000;
+const VLC_SYM_BIAS: i32 = 128;
+
+/// A two-level O(1) prefix code table built like FFmpeg's
+/// `ff_vlc_init_from_lengths`: codes are handed out in table order, each the
+/// next free one of its length. The canonical `(code, len, symbol)` list is
+/// kept alongside the packed tables for the legacy binary-search reader
+/// (`PENGVIN_XMA_FAST=0`) and for tests that index it directly.
 struct Vlc {
     codes: Vec<(u32, u8, i32)>,
+    /// Packed primary entries: leaf `(len << 24) | ((sym + VLC_SYM_BIAS) & 0x00ff_ffff)`,
+    /// or subtable `VLC_SUBTABLE_FLAG | (sub_bits << 24) | (base & 0x00ff_ffff)`.
+    primary: [u32; 1 << VLC_PRIMARY_BITS],
+    sub: Vec<u32>,
 }
 
 impl Vlc {
@@ -239,15 +396,87 @@ impl Vlc {
             codes.push((code as u32, len, symbol));
             code += 1 << (32 - len);
         }
-        Vlc { codes }
+        let mut primary = [0u32; 1 << VLC_PRIMARY_BITS];
+        let mut sub = Vec::new();
+        let pack_leaf = |sym: i32, len: u8| -> u32 {
+            debug_assert!(len > 0 && len < 64);
+            let biased = sym + VLC_SYM_BIAS;
+            debug_assert!((0..0x0100_0000).contains(&biased));
+            (u32::from(len) << 24) | (biased as u32)
+        };
+        let n = codes.len();
+        let bucket_shift = 32 - VLC_PRIMARY_BITS;
+        let mut idx = 0usize;
+        for (p, slot) in primary.iter_mut().enumerate() {
+            let lo = (p as u64) << bucket_shift;
+            let hi = ((p + 1) as u64) << bucket_shift;
+            while idx + 1 < n && u64::from(codes[idx + 1].0) <= lo {
+                idx += 1;
+            }
+            let next_start = if idx + 1 < n {
+                u64::from(codes[idx + 1].0)
+            } else {
+                1u64 << 32
+            };
+            if next_start >= hi {
+                *slot = pack_leaf(codes[idx].2, codes[idx].1);
+                continue;
+            }
+            let mut j = idx;
+            let mut max_len = 0u8;
+            while j < n && u64::from(codes[j].0) < hi {
+                max_len = max_len.max(codes[j].1);
+                j += 1;
+            }
+            let sub_bits = usize::from(max_len) - VLC_PRIMARY_BITS;
+            let sub_len = 1usize << sub_bits;
+            let base = sub.len();
+            sub.resize(base + sub_len, 0);
+            let sub_shift = 32 - usize::from(max_len);
+            let mut k = idx;
+            while k < j {
+                let start = u64::from(codes[k].0).max(lo);
+                let end = if k + 1 < n {
+                    u64::from(codes[k + 1].0)
+                } else {
+                    1u64 << 32
+                }
+                .min(hi);
+                let a = ((start - lo) >> sub_shift) as usize;
+                let b = ((end - lo) >> sub_shift) as usize;
+                let entry = pack_leaf(codes[k].2, codes[k].1);
+                sub[base + a..base + b].fill(entry);
+                k += 1;
+            }
+            *slot = VLC_SUBTABLE_FLAG | ((sub_bits as u32) << 24) | (base as u32);
+        }
+        Vlc {
+            codes,
+            primary,
+            sub,
+        }
     }
 
+    #[inline(always)]
     fn read(&self, bits: &mut Bits) -> i32 {
+        if !xma_fast() {
+            let v = bits.peek32();
+            let i = self.codes.partition_point(|c| c.0 <= v) - 1;
+            let (_, len, symbol) = self.codes[i];
+            bits.pos += len as usize;
+            return symbol;
+        }
         let v = bits.peek32();
-        let i = self.codes.partition_point(|c| c.0 <= v) - 1;
-        let (_, len, symbol) = self.codes[i];
-        bits.pos += len as usize;
-        symbol
+        let p = (v >> (32 - VLC_PRIMARY_BITS)) as usize;
+        let mut e = self.primary[p];
+        if e & VLC_SUBTABLE_FLAG != 0 {
+            let sub_bits = (e >> 24) & 0x7f;
+            let base = (e & 0x00ff_ffff) as usize;
+            let idx = ((v << VLC_PRIMARY_BITS) >> (32 - sub_bits)) as usize;
+            e = self.sub[base + idx];
+        }
+        bits.pos += (e >> 24) as usize;
+        (e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS
     }
 }
 
@@ -287,6 +516,16 @@ fn codes() -> &'static Codes {
             vec2: pairs(&VEC2, -1),
             vec1: pairs(&VEC1, 0),
         }
+    })
+}
+
+const QUANT_MIN: i32 = -64;
+const QUANT_LEN: usize = 320;
+
+fn quant_table() -> &'static [f32; QUANT_LEN] {
+    static QUANT: OnceLock<[f32; QUANT_LEN]> = OnceLock::new();
+    QUANT.get_or_init(|| {
+        std::array::from_fn(|i| 10f32.powf((i as i32 + QUANT_MIN) as f32 / 20.0))
     })
 }
 
@@ -1055,6 +1294,7 @@ impl Decoder {
             self.inverse_channel_transform();
             let scale = 2.0 / subframe_len as f32 / 32768.0;
             let sfb = self.sfb_offsets[self.table_idx];
+            let quants = quant_table();
             let mut tmp = [0f32; FRAME_SAMPLES];
             for i in 0..self.channels_for_cur_subframe {
                 let ch = &mut self.ch[self.channel_indexes[i]];
@@ -1063,7 +1303,16 @@ impl Decoder {
                     let end = sfb[band + 1].min(subframe_len);
                     let exp =
                         ch.quant_step - (ch.max_scale_factor - sf[band]) * ch.scale_factor_step;
-                    let quant = 10f32.powf(exp as f32 / 20.0);
+                    let quant = if xma_fast() {
+                        let qi = exp - QUANT_MIN;
+                        if qi >= 0 && (qi as usize) < QUANT_LEN {
+                            quants[qi as usize]
+                        } else {
+                            10f32.powf(exp as f32 / 20.0)
+                        }
+                    } else {
+                        10f32.powf(exp as f32 / 20.0)
+                    };
                     for (t, &c) in tmp[sfb[band]..end]
                         .iter_mut()
                         .zip(&ch.coeffs[sfb[band]..end])
@@ -1162,7 +1411,9 @@ mod tests {
 
     fn put_bits(data: &mut [u8], pos: usize, n: u32, value: u32) {
         for i in 0..n as usize {
-            if value >> (n as usize - 1 - i) & 1 == 1 {
+            let shift = n as usize - 1 - i;
+            let bit = if shift >= 32 { (value >> 31) & 1 } else { (value >> shift) & 1 };
+            if bit == 1 {
                 data[(pos + i) / 8] |= 1 << (7 - (pos + i) % 8);
             }
         }
@@ -1371,5 +1622,97 @@ mod tests {
                 "sample {i}: {got}, pinned {want}"
             );
         }
+    }
+
+    /// Every table is a complete prefix code, and reading a code gives its
+    /// symbol and takes its length: the codes are handed out in table order,
+    /// each the next free one of its length.
+    #[test]
+    fn code_tables_are_complete_and_read_back() {
+        fn check(name: &str, vlc: &Vlc, entries: &[(i32, u8)]) {
+            let mut code = 0u64;
+            for &(symbol, len) in entries {
+                assert!((1..=32).contains(&len), "{name}");
+                // The code, then ones: a longer code must not be taken for it.
+                let word = code as u32 | (u32::MAX >> 1 >> (len - 1));
+                let bytes = word.to_be_bytes();
+                let mut b = Bits {
+                    data: &bytes,
+                    pos: 0,
+                    end: 32,
+                };
+                assert_eq!(vlc.read(&mut b), symbol, "{name}: code {code:#x}/{len}");
+                assert_eq!(
+                    b.consumed(),
+                    usize::from(len),
+                    "{name}: code {code:#x}/{len}"
+                );
+                code += 1 << (32 - len);
+            }
+            assert_eq!(code, 1 << 32, "{name}");
+        }
+        let pairs = |t: &[(u16, u8)], offset: i32| -> Vec<(i32, u8)> {
+            t.iter().map(|&(s, l)| (s as i32 + offset, l)).collect()
+        };
+        let split = |syms: &[u16], lens: &[u8], offset: i32| -> Vec<(i32, u8)> {
+            syms.iter()
+                .zip(lens)
+                .map(|(&s, &l)| (s as i32 + offset, l))
+                .collect()
+        };
+        let codes = codes();
+        check("scale", &codes.scale, &pairs(&SCALE, -60));
+        check("scale_rl", &codes.scale_rl, &pairs(&SCALE_RL, 0));
+        check("coef0", &codes.coef[0], &split(&COEF0_SYMS, &COEF0_LENS, 0));
+        check("coef1", &codes.coef[1], &pairs(&COEF1, 0));
+        check("vec4", &codes.vec4, &split(&VEC4_SYMS, &VEC4_LENS, -1));
+        check("vec2", &codes.vec2, &pairs(&VEC2, -1));
+        check("vec1", &codes.vec1, &pairs(&VEC1, 0));
+        // What the decoder indexes with a symbol is as long as the alphabet.
+        assert!(COEF0_SYMS.iter().all(|&s| usize::from(s) < COEF0_RUN.len()));
+        assert!(COEF1.iter().all(|&(s, _)| usize::from(s) < COEF1_RUN.len()));
+        assert!(
+            SCALE_RL
+                .iter()
+                .all(|&(s, _)| usize::from(s) < SCALE_RL_RUN.len())
+        );
+    }
+
+    /// Walking frames with a cursor (reusing the within-packet index) gives
+    /// exactly the legacy `read_frame` chain, including the frame that
+    /// crosses into the next packet; a seek miss simply rescans.
+    #[test]
+    fn cursor_walk_matches_read_frame_walk() {
+        let mut data = vec![0u8; 2 * PACKET_BYTES];
+        let header = |frames: u32, first: u32| (frames << 26) | (first << 11);
+        put_bits(&mut data, 0, 32, header(2, 0));
+        put_bits(&mut data, PACKET_BITS, 32, header(1, 48));
+        put_bits(&mut data, 32, 15, 100);
+        put_bits(&mut data, 132, 15, 16300);
+        let c_start = PACKET_BITS + 32 + 48;
+        put_bits(&mut data, c_start, 15, 60);
+        let mut cursor = PacketCursor::default();
+        let mut at = 32usize;
+        loop {
+            let via_cursor = read_frame_with_cursor(&data, at, &mut cursor).unwrap();
+            let via_legacy = read_frame(&data, at).unwrap();
+            assert_eq!(via_cursor.data, via_legacy.data, "at {at}");
+            assert_eq!(
+                (via_cursor.bits, via_cursor.start, via_cursor.next),
+                (via_legacy.bits, via_legacy.start, via_legacy.next),
+                "at {at}"
+            );
+            match via_cursor.next {
+                Some(next) => at = next,
+                None => break,
+            }
+        }
+        assert_eq!(at, c_start);
+        // Seeking back to the first frame misses the cache and rescans.
+        let again = read_frame_with_cursor(&data, 32, &mut cursor).unwrap();
+        assert_eq!(again.bits, 100);
+        // A different buffer (length) also misses safely.
+        let short = read_frame_with_cursor(&data[..PACKET_BYTES], 32, &mut cursor).unwrap();
+        assert_eq!(short.bits, 100);
     }
 }

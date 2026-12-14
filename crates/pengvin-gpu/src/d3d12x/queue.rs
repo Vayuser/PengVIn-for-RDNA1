@@ -830,6 +830,7 @@ static STOOD_ON_UNSENT: AtomicU64 = AtomicU64::new(0);
 static STORE_WAITS_LONG: AtomicU64 = AtomicU64::new(0);
 static TICK_DRAINS: AtomicU64 = AtomicU64::new(0);
 static RELEASED_ON_TICK: AtomicU64 = AtomicU64::new(0);
+static SKIPPED_EMPTY: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static TICKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -837,6 +838,10 @@ thread_local! {
 
 pub(crate) fn memory_stalls() -> u64 {
     MEMORY_STALLS.load(Ordering::Relaxed)
+}
+
+pub(crate) fn skipped_empty_lists() -> u64 {
+    SKIPPED_EMPTY.load(Ordering::Relaxed)
 }
 
 pub(crate) fn memory_wait_counts() -> (u64, u64, u64, u64, u64) {
@@ -1285,8 +1290,16 @@ extern "win64" fn execute(this: This, count: u32, lists_ptr: *const This) {
             }
         }
         if let Some(cmd) = list::recorded_cmd(l).filter(|&c| c != 0) {
-            cmds.push(cmd);
-            batch.push(cmd);
+            // A closed list that recorded nothing carries a begun-and-ended empty buffer;
+            // submitting it is pure overhead. Waits drained below are unaffected: if every
+            // list is skipped and waits remain, the empty batch still enqueues and drains
+            // as a wait-only submit, the same shape signal-only submits already take.
+            if crate::d3d12x::skip_empty_lists() && list::closed_untouched(l) {
+                SKIPPED_EMPTY.fetch_add(1, Ordering::Relaxed);
+            } else {
+                cmds.push(cmd);
+                batch.push(cmd);
+            }
         }
     }
     pending.push(Pending::new(Vec::new(), hold, Op::Execute(batch)));

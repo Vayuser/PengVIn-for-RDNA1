@@ -21,7 +21,6 @@ const FACTORY: Guid = Guid::new(
     0x4884,
     [0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae],
 );
-const WORKERS: usize = 8;
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
@@ -404,6 +403,39 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+/// Physical-RAM worker tiers. RAM shared with pipeline compilation, staging
+/// and per-worker decode buffers limits the default worker pool. Explicit
+/// overrides still take precedence. Workers keep their Io class; raising the
+/// count never changes their priority.
+fn memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb <= 16 => 4,
+        Some(gb) if gb <= 24 => 6,
+        Some(gb) if gb <= 32 => 12,
+        Some(gb) if gb <= 64 => 16,
+        Some(_) => 24,
+        None => 8,
+    }
+}
+
+fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
+    parallelism.max(1).min(memory_cap(ram_gib))
+}
+
+/// Total physical RAM from `/proc/meminfo` (the same source the GPU compile
+/// permits use), in GiB. `None` when it cannot be read.
+fn total_ram_gib() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("MemTotal:") else {
+            continue;
+        };
+        let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+        return kib.checked_mul(1024).map(|bytes| bytes >> 30);
+    }
+    None
+}
+
 fn scheduler() -> Option<&'static Scheduler> {
     static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -432,8 +464,14 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let workers = logical.min(WORKERS);
+        let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = std::env::var("PENGVIN_DSTORAGE_WORKERS")
+            .ok()
+            .and_then(|n| n.trim().parse::<usize>().ok())
+            .map_or_else(
+                || dstorage_workers_for(total_ram_gib(), parallelism),
+                |n| n.clamp(1, 64),
+            );
         let started = (0..workers)
             .filter(|&i| {
                 pengvin_linux::thread::spawn(
@@ -1079,17 +1117,97 @@ fn execute_into(request: &Request, target: Target) -> Result<(), HRESULT> {
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream ending short of `out` returns what it wrote, and [`execute`] fails it.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    thread_local! {
-        static DECOMPRESSOR: std::cell::RefCell<libdeflater::Decompressor> =
-            std::cell::RefCell::new(libdeflater::Decompressor::new());
+    stages::timed(stages::ZLIB, || inflate_into(source, out))
+}
+
+/// Whether `libdeflate` is used for whole-buffer zlib decompression (default
+/// on; set `PENGVIN_INFLATE=zlib` to fall back to `zlib-rs`).
+fn use_libdeflate() -> bool {
+    static USE: OnceLock<bool> = OnceLock::new();
+    *USE.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("PENGVIN_INFLATE").as_deref().map(str::trim),
+            Ok("zlib" | "zlib-rs" | "0")
+        );
+        if on {
+            tracing::info!("dstorage: zlib streams inflated with libdeflate (set PENGVIN_INFLATE=zlib for zlib-rs)");
+        }
+        on
+    })
+}
+
+fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    if use_libdeflate() {
+        return inflate_libdeflate(source, out);
     }
-    stages::timed(stages::ZLIB, || {
-        DECOMPRESSOR.with_borrow_mut(|d| {
-            d.zlib_decompress(source, out).map_err(|e| {
-                tracing::debug!(?e, "dstorage: zlib stream");
-                INVALID_DATA
-            })
+    inflate_zlib(source, out).map_err(|_| INVALID_DATA)
+}
+
+fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    thread_local! {
+        // `libdeflater::Decompressor::new` is infallible here, so the `None`
+        // arm is defensive parity with upstream's alloc-fail fallback: if
+        // the slot is ever empty, zlib-rs takes the stream instead.
+        static DECOMPRESSOR: std::cell::RefCell<Option<libdeflater::Decompressor>> =
+            std::cell::RefCell::new(Some(libdeflater::Decompressor::new()));
+    }
+    DECOMPRESSOR.with_borrow_mut(|slot| {
+        let Some(d) = slot.as_mut() else {
+            return inflate_zlib(source, out).map_err(|_| INVALID_DATA);
+        };
+        d.zlib_decompress(source, out).map_err(|e| {
+            tracing::debug!(?e, "dstorage: zlib stream");
+            INVALID_DATA
         })
+    })
+}
+
+fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
+    thread_local! {
+        static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
+            std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
+    }
+    INFLATE.with_borrow_mut(|state| {
+        state.reset(true);
+        // `Inflate::decompress` cannot distinguish a valid empty stream from
+        // an insufficient buffer when `avail_out == 0`, so use a 1-byte scratch
+        // destination and verify `written <= out_len` afterward.
+        let out_len = out.len();
+        let mut scratch = [0u8; 1];
+        let dest = if out_len == 0 { &mut scratch[..] } else { out };
+        let (mut in_pos, mut out_pos) = (0usize, 0usize);
+        let status = loop {
+            match state.decompress(
+                &source[in_pos..],
+                &mut dest[out_pos..],
+                zlib_rs::InflateFlush::NoFlush,
+            ) {
+                Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
+                Ok(zlib_rs::Status::Ok) => {
+                    let next_in = state.total_in() as usize;
+                    let next_out = state.total_out() as usize;
+                    if next_in == in_pos && next_out == out_pos {
+                        break Ok(zlib_rs::Status::BufError);
+                    }
+                    in_pos = next_in;
+                    out_pos = next_out;
+                }
+                other => break other,
+            }
+        };
+        let written = state.total_out() as usize;
+        match status {
+            Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
+            other => {
+                tracing::debug!(?other, "dstorage: zlib stream");
+                Err(state.error_message().unwrap_or(match other {
+                    Ok(zlib_rs::Status::BufError) => "incomplete stream or insufficient output space",
+                    Ok(zlib_rs::Status::StreamEnd) => "output exceeds destination",
+                    Err(error) => error.as_str(),
+                    _ => "zlib stream did not end",
+                }))
+            }
+        }
     })
 }
 

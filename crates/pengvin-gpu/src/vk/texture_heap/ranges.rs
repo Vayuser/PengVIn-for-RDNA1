@@ -1,6 +1,30 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 pub const BLOCK: u64 = 64 << 20;
+
+/// Texture-block size for a card budget: 32 MiB under 10 GiB, 128 MiB over 12 GiB,
+/// 64 MiB between (and when the budget is unknown). `PENGVIN_TEX_BLOCK_MB` overrides,
+/// clamped to 8..=256 MiB. Chosen once at `TextureHeap::new`; existing blocks keep
+/// their size for the session.
+pub fn block_for_budget(budget: u64) -> u64 {
+    static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    let override_mb = *OVERRIDE.get_or_init(|| match std::env::var("PENGVIN_TEX_BLOCK_MB") {
+        Ok(v) => v.trim().parse::<u64>().ok().filter(|&mb| mb > 0),
+        Err(_) => None,
+    });
+    if let Some(mb) = override_mb {
+        return mb.clamp(8, 256) << 20;
+    }
+    const GIB: u64 = 1 << 30;
+    if budget == 0 || budget < 10 * GIB {
+        32 << 20
+    } else if budget > 12 * GIB {
+        128 << 20
+    } else {
+        BLOCK
+    }
+}
 
 pub const SMALL_MOST: u64 = 128 << 10;
 

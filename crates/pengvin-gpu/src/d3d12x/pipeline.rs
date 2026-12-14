@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
-use pengvin_probe::Mutex;
+use std::time::{Duration, Instant};
+use pengvin_probe::{Condvar, Mutex};
 
 use pengvin_shader::native::{self, HwStage, NativeProgram, StageIo, header as nh, primitive_header as ph};
 use pengvin_shader::linkage::InputElement;
@@ -716,22 +717,211 @@ enum PipelineKind {
     StateObject,
 }
 
+/// Title-thread hitch policy knobs (`PENGVIN_HITCH_*`): runtime-only. These are parsed
+/// once here and never reach `SpirvTranslateOptions`, `shader_hash`, or any object or
+/// variant key, so they cannot change cache identity between runs.
+struct HitchCfg {
+    /// `auto`: droppable geometry may budget-wait, then drop and enqueue. Legacy
+    /// (`PENGVIN_HITCH_POLICY=0/off/legacy`): always block, as before this policy.
+    auto: bool,
+    /// Shared per-frame waiting budget over all recording threads, in milliseconds.
+    budget_ms: u64,
+    /// `pso_wait` warn threshold in milliseconds; `0` disables the log (counters stay).
+    hitch_ms: u64,
+}
+
+fn hitch_env_ms(name: &str, default: u64) -> u64 {
+    match std::env::var(name) {
+        Ok(value) => value.trim().parse::<u64>().unwrap_or_else(|_| {
+            tracing::warn!(name, value = %value, "invalid {name}: using the default");
+            default
+        }),
+        Err(_) => default,
+    }
+}
+
+fn hitch_cfg() -> &'static HitchCfg {
+    static CFG: OnceLock<HitchCfg> = OnceLock::new();
+    CFG.get_or_init(|| {
+        let auto = match std::env::var("PENGVIN_HITCH_POLICY") {
+            Ok(value) if value == "0" || value == "off" || value == "legacy" => false,
+            Ok(value) if value.is_empty() || value == "auto" || value == "1" => true,
+            Ok(value) => {
+                tracing::warn!(value = %value, "unknown PENGVIN_HITCH_POLICY: using auto");
+                true
+            }
+            Err(_) => true,
+        };
+        HitchCfg {
+            auto,
+            budget_ms: hitch_env_ms("PENGVIN_HITCH_BUDGET_MS", 500).min(60_000),
+            hitch_ms: hitch_env_ms("PENGVIN_HITCH_MS", 50),
+        }
+    })
+}
+
+/// The frame budget's spent time: `(frame, spent)`, one for all threads together. A
+/// claimant takes all the budget left and gives back what it did not use, so one
+/// frame's slow makes cannot stall every recording thread in turn.
+fn frame_spent() -> &'static Mutex<(u64, Duration)> {
+    static SPENT: OnceLock<Mutex<(u64, Duration)>> = OnceLock::new();
+    SPENT.get_or_init(|| Mutex::new((u64::MAX, Duration::ZERO)))
+}
+
+fn hitch_claim(frame: u64, budget: Duration) -> Duration {
+    let mut spent = frame_spent().lock().unwrap_or_else(|e| e.into_inner());
+    if spent.0 != frame {
+        *spent = (frame, Duration::ZERO);
+    }
+    let left = budget.saturating_sub(spent.1);
+    spent.1 += left;
+    left
+}
+
+fn hitch_refund(frame: u64, claimed: Duration, used: Duration) {
+    let mut spent = frame_spent().lock().unwrap_or_else(|e| e.into_inner());
+    if spent.0 == frame {
+        spent.1 = spent.1.saturating_sub(claimed - used.min(claimed));
+    }
+}
+
+/// No drop recorded for this cell yet.
+const NO_DROPPED_FRAME: u64 = u64::MAX;
+
+enum CellState {
+    Empty,
+    Making,
+    Ready(Option<Arc<Bound>>),
+    Failed,
+}
+
 struct ObjectCell {
-    bound: OnceLock<Option<Arc<Bound>>>,
+    inner: Mutex<CellState>,
+    changed: Condvar,
     noted: AtomicBool,
+    dropped_frame: AtomicU64,
 }
 
 impl ObjectCell {
-    const fn empty() -> Self {
-        Self { bound: OnceLock::new(), noted: AtomicBool::new(false) }
+    fn empty() -> Self {
+        Self {
+            inner: Mutex::new(CellState::Empty),
+            changed: Condvar::new(),
+            noted: AtomicBool::new(false),
+            dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+        }
+    }
+
+    /// The bound pipeline if it is already made: never waits, never makes.
+    fn peek(&self) -> Option<Arc<Bound>> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match &*inner {
+            CellState::Ready(Some(bound)) => Some(Arc::clone(bound)),
+            _ => None,
+        }
+    }
+
+    fn is_making(&self) -> bool {
+        matches!(&*self.inner.lock().unwrap_or_else(|e| e.into_inner()), CellState::Making)
+    }
+
+    fn is_failed(&self) -> bool {
+        matches!(&*self.inner.lock().unwrap_or_else(|e| e.into_inner()), CellState::Failed)
+    }
+
+    /// Claim the Empty -> Making transition; exactly one caller wins.
+    fn begin_make(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(&*inner, CellState::Empty) {
+            *inner = CellState::Making;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Publish the make's result (`None` = genuine failure, final for the run) and
+    /// wake every waiter. Never called on a budget timeout: that stays `Making`
+    /// for the enqueued worker completion.
+    fn complete(&self, bound: Option<Bound>) -> Option<Arc<Bound>> {
+        let result = bound.map(Arc::new);
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            *inner = if result.is_some() {
+                CellState::Ready(result.clone())
+            } else {
+                CellState::Failed
+            };
+        }
+        self.changed.notify_all();
+        result
+    }
+
+    fn record_dropped(&self, frame: u64) {
+        let recorded = frame.min(NO_DROPPED_FRAME - 1);
+        let _ = self.dropped_frame.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            if cur == NO_DROPPED_FRAME || recorded > cur {
+                Some(recorded)
+            } else {
+                None
+            }
+        });
+    }
+
+    fn dropped_at(&self) -> u64 {
+        self.dropped_frame.load(Ordering::Relaxed)
+    }
+
+    /// Wait for the bound pipeline: to `deadline` if given (`None` returned on
+    /// expiry while still `Making`), or without limit (legacy always-block).
+    fn wait_ready(&self, deadline: Option<Instant>) -> Option<Arc<Bound>> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let terminal: Option<Option<Arc<Bound>>> = match &*inner {
+                CellState::Ready(bound) => Some(bound.clone()),
+                CellState::Failed => Some(None),
+                CellState::Empty | CellState::Making => None,
+            };
+            if let Some(result) = terminal {
+                return result;
+            }
+            inner = match deadline {
+                Some(d) => {
+                    let Some(remaining) = d.checked_duration_since(Instant::now()) else {
+                        return None;
+                    };
+                    if remaining.is_zero() {
+                        return None;
+                    }
+                    let (guard, _timed_out) =
+                        self.changed.wait_timeout(inner, remaining).unwrap_or_else(|e| e.into_inner());
+                    guard
+                }
+                None => self.changed.wait(inner).unwrap_or_else(|e| e.into_inner()),
+            };
+        }
     }
 
     fn get_or_make(&self, make: impl FnOnce() -> Option<Bound>) -> Option<Arc<Bound>> {
-        self.bound
-            .get_or_init(|| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).ok().flatten().map(Arc::new)
-            })
-            .clone()
+        {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let CellState::Ready(bound) = &*inner {
+                return bound.clone();
+            }
+            if matches!(&*inner, CellState::Failed) {
+                return None;
+            }
+        }
+        if self.is_making() {
+            return self.wait_ready(None);
+        }
+        if !self.begin_make() {
+            // Lost the claim to a concurrent caller between the checks above.
+            return self.wait_ready(None);
+        }
+        // The cell lock is dropped during the make; waiters park on `changed`.
+        let bound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).ok().flatten();
+        self.complete(bound)
     }
 }
 
@@ -794,6 +984,26 @@ impl PipelineState {
         self.graphics_template().is_none_or(|g| u32_at(&g.state.depth, 0) != 0 || u32_at(&g.state.depth, 12) != 0)
     }
 
+    /// Whether a draw with this pipeline can be dropped for a frame or two while
+    /// its stages are made on a compiler worker: depth-tested color geometry
+    /// only. Compute, depth-only/shadow passes (no render targets: dropping
+    /// casters poisons the shadow cache), fullscreen/no-depth graphics, mesh
+    /// fallback pipelines, and quad-mask variants all stay lasting (blocking).
+    pub(crate) fn is_async_droppable(&self, targets: &Targets) -> bool {
+        let Some(t) = self.graphics_template() else {
+            return false;
+        };
+        if self.mesh
+            || targets.quad_mask
+            || targets.count == 0
+            || targets.depth == 0
+            || t.programs.iter().any(|(s, ..)| *s == HwStage::Ms)
+        {
+            return false;
+        }
+        self.tests_depth_or_stencil()
+    }
+
     pub(crate) fn shaders(&self) -> Option<super::crumbs::Shaders> {
         match &self.kind {
             PipelineKind::Compute(c) => Some(super::crumbs::Shaders::Compute(Arc::clone(&c.program))),
@@ -819,7 +1029,32 @@ impl PipelineState {
     pub(crate) fn compute_bound(&self, counted: bool) -> Option<Arc<Bound>> {
         let c = self.compute_template()?;
         self.first_compute(c, counted);
-        c.cell(counted).get_or_make(|| use_compute(&c.program, counted))
+        let cell = c.cell(counted);
+        if let Some(bound) = cell.peek() {
+            return Some(bound);
+        }
+        // Lasting: a dispatch's results are read by later passes, so compute
+        // always makes (or waits) inline, unbounded. Telemetry only.
+        let started = Instant::now();
+        let result = cell.get_or_make(|| use_compute(&c.program, counted));
+        self.note_pso_wait(started, "lasting-compute", false, result.is_some());
+        result
+    }
+
+    fn note_pso_wait(&self, started: Instant, pso_class: &str, dropped: bool, ready: bool) {
+        let took = started.elapsed();
+        crate::d3d12x::compiler::pso_wait(took, dropped);
+        let threshold = hitch_cfg().hitch_ms;
+        if threshold > 0 && took.as_millis() as u64 >= threshold {
+            tracing::warn!(
+                waited_ms = took.as_millis() as u64,
+                pso_class,
+                dropped,
+                ready,
+                programs = ?self.program_ids(),
+                "pso_wait: the title waited for a stage object"
+            );
+        }
     }
 
     fn first_compute(&self, c: &ComputeTemplate, counted: bool) {
@@ -835,7 +1070,115 @@ impl PipelineState {
 
     pub(crate) fn graphics_bound(&self, targets: &Targets) -> Option<Arc<Bound>> {
         let t = self.graphics_template()?;
-        self.drawn_variant(t, targets).get_or_make(|| use_graphics(&t.programs, &t.state, targets))
+        let cell = self.drawn_variant(t, targets);
+        if let Some(bound) = cell.peek() {
+            return Some(bound);
+        }
+        let droppable = hitch_cfg().auto && self.is_async_droppable(targets);
+        let started = Instant::now();
+        let (result, dropped) = if droppable {
+            self.graphics_bound_droppable(t, &cell, targets)
+        } else {
+            (cell.get_or_make(|| use_graphics(&t.programs, &t.state, targets, true)), false)
+        };
+        self.note_pso_wait(
+            started,
+            if droppable { "droppable" } else { "lasting" },
+            dropped,
+            result.is_some(),
+        );
+        result
+    }
+
+    /// Droppable path from `graphics_bound`: spend the frame's shared budget
+    /// making (or waiting for) this variant; past the budget, drop the draw
+    /// (the caller already skips on `None`) and finish the make on a compiler
+    /// worker. Same-frame repeats return at once (`SkipInFlight`).
+    fn graphics_bound_droppable(
+        &self,
+        t: &GraphicsTemplate,
+        cell: &Arc<ObjectCell>,
+        targets: &Targets,
+    ) -> (Option<Arc<Bound>>, bool) {
+        let frame = backend::presents_completed();
+        let dropped = cell.dropped_at();
+        if dropped != NO_DROPPED_FRAME && dropped >= frame {
+            return (None, true);
+        }
+        let budget = Duration::from_millis(hitch_cfg().budget_ms);
+        if cell.is_making() {
+            // A worker (or an earlier frame's claimant) is already making it:
+            // wait bounded by what is left of this frame's budget.
+            let left = hitch_claim(frame, budget);
+            if left.is_zero() {
+                cell.record_dropped(frame);
+                return (None, true);
+            }
+            let started = Instant::now();
+            let result = cell.wait_ready(Some(started + left));
+            hitch_refund(frame, left, started.elapsed());
+            if result.is_some() || cell.is_failed() {
+                return (result, false);
+            }
+            cell.record_dropped(frame);
+            return (None, true);
+        }
+        let left = hitch_claim(frame, budget);
+        if left.is_zero() {
+            if cell.begin_make() {
+                self.enqueue_graphics(cell, t, targets);
+            }
+            cell.record_dropped(frame);
+            return (None, true);
+        }
+        if !cell.begin_make() {
+            // A concurrent caller claimed the make after our checks: drop this
+            // draw; the claimant (or its enqueued worker) publishes the cell.
+            hitch_refund(frame, left, Duration::ZERO);
+            cell.record_dropped(frame);
+            return (None, true);
+        }
+        let started = Instant::now();
+        match use_graphics_bounded(&t.programs, &t.state, targets, true, Some(started + left)) {
+            Ok(Some(bound)) => {
+                let result = cell.complete(Some(bound));
+                hitch_refund(frame, left, started.elapsed());
+                (result, false)
+            }
+            Ok(None) => {
+                cell.complete(None);
+                hitch_refund(frame, left, started.elapsed());
+                (None, false)
+            }
+            Err(_) => {
+                // The budget deadline passed while waiting for a stage maker:
+                // stay Making, hand completion to a compiler worker, drop.
+                self.enqueue_graphics(cell, t, targets);
+                cell.record_dropped(frame);
+                hitch_refund(frame, left, started.elapsed());
+                (None, true)
+            }
+        }
+    }
+
+    /// Finish this cell's make on a compiler worker (First lane, the same pool
+    /// and priority as precompile builds), publishing into the cell so the
+    /// next frame's `peek` hits. The caller already claimed Empty -> Making.
+    fn enqueue_graphics(&self, cell: &Arc<ObjectCell>, t: &GraphicsTemplate, targets: &Targets) {
+        let cell = Arc::clone(cell);
+        let programs = Arc::clone(&t.programs);
+        let state = t.state.clone();
+        let targets = *targets;
+        crate::d3d12x::compiler::submit(move || {
+            match use_graphics_bounded(&programs, &state, &targets, false, None) {
+                Ok(Some(bound)) => {
+                    cell.complete(Some(bound));
+                }
+                Ok(None) | Err(_) => {
+                    cell.complete(None);
+                }
+            }
+        });
     }
 
     fn drawn_variant(&self, t: &GraphicsTemplate, targets: &Targets) -> Arc<ObjectCell> {
@@ -1823,6 +2166,7 @@ fn used_in_title(stages: &[MadeStage], programs: &str, kind: &str, variant: impl
         }
         let from_binary = matches!(stage.made, Made::Binary | Made::DeltaBinary);
         crate::d3d12x::compiler::built(false, from_binary);
+        crate::d3d12x::compiler::in_play_split(from_binary, stage.took);
         if from_binary {
             continue;
         }
@@ -2451,6 +2795,16 @@ fn make_graphics(
     state: &FixedState,
     targets: &Targets,
 ) -> Result<Vec<MadeStage>, Refusal> {
+    make_graphics_deadline(vk, programs, state, targets, None)
+}
+
+fn make_graphics_deadline(
+    vk: &backend::VkBackend,
+    programs: &[(HwStage, CodeBlob, SpirvTranslateOptions)],
+    state: &FixedState,
+    targets: &Targets,
+    deadline: Option<Instant>,
+) -> Result<Vec<MadeStage>, Refusal> {
     let rect = targets.topology_type == RECT_STAGE;
     let name = || {
         let stages: Vec<_> = programs.iter().map(|(stage, code, _)| format!("{stage:?}-{:08x}", code.program_id())).collect();
@@ -2475,7 +2829,7 @@ fn make_graphics(
         let refused: RefCell<Option<StageRefusal>> = RefCell::new(None);
         let _making = pengvin_probe::span!("pipeline: a graphics stage is made");
         let started = std::time::Instant::now();
-        let object = objects::stage(
+        let object = objects::stage_bounded(
             vk,
             &planned.input,
             &|key| vk.stored_object(key),
@@ -2488,7 +2842,9 @@ fn make_graphics(
                     Arc::new(Err(String::new()))
                 }
             }
-        });
+        },
+        deadline,
+        );
         let took = started.elapsed();
         let (object, how) = match (object, refused.into_inner()) {
             (Ok(object), _) => {
@@ -2508,6 +2864,11 @@ fn make_graphics(
                 return Err(Refusal { programs: name(), why: Why::Translation(why) });
             }
             (Err(why), None) => {
+                if objects::is_not_ready(&why) {
+                    // The caller's frame budget expired while waiting for this
+                    // stage's maker: not a refusal, and said nowhere here.
+                    return Err(Refusal { programs: name(), why: Why::Driver(why) });
+                }
                 tracing::warn!(%why, ?targets, stage = planned.input.stage, "graphics stage object creation failed");
                 return Err(Refusal { programs: name(), why: Why::Driver(why) });
             }
@@ -2606,20 +2967,63 @@ fn use_graphics_mesh_fallback(
         .ok()
 }
 
-fn use_graphics(programs: &[(HwStage, CodeBlob, SpirvTranslateOptions)], state: &FixedState, targets: &Targets) -> Option<Bound> {
-    let vk = backend::get()?;
+fn use_graphics(
+    programs: &[(HwStage, CodeBlob, SpirvTranslateOptions)],
+    state: &FixedState,
+    targets: &Targets,
+    title: bool,
+) -> Option<Bound> {
+    use_graphics_bounded(programs, state, targets, title, None).ok().flatten()
+}
+
+/// `use_graphics` with an optional budget deadline on stage waits. `Err` is
+/// only ever `objects::NOT_READY`; `Ok(None)` is a genuine failure (or no
+/// device). `title` selects the title-thread reporting in `used_in_title`;
+/// worker completions (enqueued drops) report the in-play split without it.
+fn use_graphics_bounded(
+    programs: &[(HwStage, CodeBlob, SpirvTranslateOptions)],
+    state: &FixedState,
+    targets: &Targets,
+    title: bool,
+    deadline: Option<Instant>,
+) -> Result<Option<Bound>, String> {
+    let Some(vk) = backend::get() else {
+        return Ok(None);
+    };
     if !vk.ctx.extensions.mesh_shader && programs.iter().any(|(s, ..)| *s == HwStage::Ms) {
-        return use_graphics_mesh_fallback(vk, programs, targets);
+        return Ok(use_graphics_mesh_fallback(vk, programs, targets));
     }
-    let stages = make_graphics(vk, programs, state, targets).ok()?;
+    let stages = match make_graphics_deadline(vk, programs, state, targets, deadline) {
+        Ok(stages) => stages,
+        Err(refusal) => {
+            return if matches!(&refusal.why, Why::Driver(why) if objects::is_not_ready(why)) {
+                Err(objects::NOT_READY.into())
+            } else {
+                Ok(None)
+            };
+        }
+    };
     let ids: Vec<String> = programs.iter().map(|(_, code, _)| format!("{:08x}", code.program_id())).collect();
-    used_in_title(&stages, &ids.join("/"), "graphics", || variant_key(programs, state, targets));
-    Bound::graphics(vk.stage_set(), stages.into_iter().map(|stage| stage.object).collect())
+    if title {
+        used_in_title(&stages, &ids.join("/"), "graphics", || variant_key(programs, state, targets));
+    } else {
+        for stage in &stages {
+            MISSES.note(stage.made, stage.took);
+            if stage.made != Made::Registry {
+                crate::d3d12x::compiler::in_play_split(
+                    matches!(stage.made, Made::Binary | Made::DeltaBinary),
+                    stage.took,
+                );
+            }
+        }
+        keep_after_title(&stages);
+    }
+    Ok(Bound::graphics(vk.stage_set(), stages.into_iter().map(|stage| stage.object).collect())
         .inspect_err(|why| {
             static REFUSED: std::sync::Once = std::sync::Once::new();
             REFUSED.call_once(|| tracing::error!(%why, programs = ids.join("/"), "a program's stage objects cannot be bound on this device: its draws are skipped (this logs once)"));
         })
-        .ok()
+        .ok())
 }
 
 fn precompile_graphics(

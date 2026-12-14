@@ -15,6 +15,21 @@ thread_local! {
     static SEEN_HERE: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The range `[offset, offset + stride * max_count)` must lie inside its buffer of extent
+/// `width`. Checked arithmetic only; alignment stays with the direct/non-direct routing
+/// in the list (`can_direct_indirect`), which tolerates unaligned ranges via readback.
+fn indirect_extent_ok(offset: u64, stride: u32, max_count: u32, width: u64) -> bool {
+    u64::from(stride)
+        .checked_mul(u64::from(max_count))
+        .and_then(|bytes| offset.checked_add(bytes))
+        .is_some_and(|end| end <= width)
+}
+
+fn warn_indirect_outside() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| tracing::warn!("ExecuteIndirect with an argument range outside its buffer is not run"));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_indirect(
     list: &mut CommandList,
@@ -69,10 +84,41 @@ pub(crate) fn execute_indirect(
         }
         return;
     }
-    let base_va = arg_made.address + arg_offset;
+    let bounds_on = crate::d3d12x::indirect_bounds();
+    if bounds_on && !indirect_extent_ok(arg_offset, stride, max_count, arg_made.desc.width) {
+        warn_indirect_outside();
+        return;
+    }
+    let base_va = if bounds_on {
+        match arg_made.address.checked_add(arg_offset) {
+            Some(va) => va,
+            None => {
+                warn_indirect_outside();
+                return;
+            }
+        }
+    } else {
+        arg_made.address + arg_offset
+    };
     let count_va = match resource::made(count_buffer) {
         None => 0,
-        Some(c) if c.address != 0 => c.address + count_offset,
+        Some(c) if c.address != 0 => {
+            if bounds_on && !indirect_extent_ok(count_offset, 4, 1, c.desc.width) {
+                warn_indirect_outside();
+                return;
+            }
+            if bounds_on {
+                match c.address.checked_add(count_offset) {
+                    Some(va) => va,
+                    None => {
+                        warn_indirect_outside();
+                        return;
+                    }
+                }
+            } else {
+                c.address + count_offset
+            }
+        }
         Some(_) => {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| tracing::warn!("ExecuteIndirect with a count buffer that has no memory is not run"));
@@ -80,4 +126,22 @@ pub(crate) fn execute_indirect(
         }
     };
     list.record_indirect(kind, base_va, stride, max_count, count_va);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::indirect_extent_ok;
+
+    #[test]
+    fn indirect_extent_accepts_exact_fit_and_rejects_overrun() {
+        assert!(indirect_extent_ok(0, 16, 4, 64));
+        assert!(!indirect_extent_ok(4, 16, 4, 64));
+        assert!(indirect_extent_ok(60, 4, 1, 64));
+        assert!(!indirect_extent_ok(61, 4, 1, 64));
+    }
+
+    #[test]
+    fn indirect_extent_rejects_offset_overflow() {
+        assert!(!indirect_extent_ok(u64::MAX - 8, 4, 4, u64::MAX));
+    }
 }

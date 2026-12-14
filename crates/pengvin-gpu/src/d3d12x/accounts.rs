@@ -9,13 +9,11 @@ use crate::um::{ORIGINS, Origin};
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 const HEAP_DEVICE_LOCAL: u32 = 1;
-/// Physical VRAM headroom kept before pool expansion: `max(2048 MiB, vram_total / 8)` on >= 15 GiB cards, `max(1280 MiB, vram_total / 8)` below.
+/// Physical VRAM headroom kept before pool expansion. Unified with the Vulkan heap
+/// budget in `vk::host::reserve_for` (`clamp(budget/16, 256 MiB, 1 GiB)`; the legacy
+/// `max(floor, total/8)` sysfs formula stays behind `PENGVIN_CARD_BUDGET_MB=legacy`).
 pub(crate) fn vram_reserve_bytes(vram_total: u64) -> u64 {
-    if vram_total == 0 {
-        return 0;
-    }
-    let floor = if vram_total >= 15 * GIB { 2048 * MIB } else { 1280 * MIB };
-    (vram_total / 8).max(floor)
+    crate::vk::host::reserve_for(vram_total)
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]

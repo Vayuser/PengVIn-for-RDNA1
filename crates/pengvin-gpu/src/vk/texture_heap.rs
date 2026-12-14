@@ -8,7 +8,7 @@ use std::sync::{Arc, PoisonError};
 use pengvin_probe::{Mutex, MutexGuard};
 
 pub use self::ranges::{BLOCK, Stats};
-use self::ranges::{Fit, Place, Ranges};
+use self::ranges::{Fit, Place, Ranges, block_for_budget};
 use super::VkError;
 use super::context::VkContext;
 use super::ffi::*;
@@ -20,6 +20,7 @@ const NOT_PLAIN: VkFlags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT
 
 pub struct TextureHeap {
     ctx: &'static VkContext,
+    block: u64,
     state: Mutex<State>,
     calls: Arc<DriverCalls>,
 }
@@ -64,13 +65,15 @@ impl HeapImage {
 
 impl TextureHeap {
     pub fn new(ctx: &'static VkContext) -> Self {
+        let block = block_for_budget(ctx.card_budget_bytes());
         let state = State {
-            ranges: Ranges::new(BLOCK),
+            ranges: Ranges::new(block),
             memory: Vec::new(),
             images: 0,
         };
         Self {
             ctx,
+            block,
             state: Mutex::new(state),
             calls: Arc::default(),
         }
@@ -156,7 +159,7 @@ impl TextureHeap {
         let (memory, place) = match fit {
             Fit::Placed(place) => (placed_in, Some(place)),
             Fit::NewBlock(key) => {
-                let memory = allocate(BLOCK, memory_type, "vkAllocateMemory(texture block)")?;
+                let memory = allocate(self.block, memory_type, "vkAllocateMemory(texture block)")?;
                 let mut state = self.state();
                 let block = state.ranges.add_block(key);
                 state.memory.push(memory);
@@ -166,7 +169,7 @@ impl TextureHeap {
                     memory_type,
                     class = ?key.class,
                     "texture heap: a block of {} MiB made",
-                    BLOCK >> 20
+                    self.block >> 20
                 );
                 (
                     memory,

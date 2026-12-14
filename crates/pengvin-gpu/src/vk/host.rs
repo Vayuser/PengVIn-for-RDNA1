@@ -1,4 +1,5 @@
 use pengvin_shader::HostGfx;
+use std::sync::OnceLock;
 
 use super::context::{UmFeatures, VkContext};
 use super::image::FormatSupport;
@@ -17,6 +18,7 @@ const GFX11_0: u32 = 0x0b00;
 
 const KIB: u64 = 1 << 10;
 const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
 
 const UNIFIED_BLOCK: u64 = 64 * MIB;
 const UNIFIED_STEP: u64 = 2 * MIB;
@@ -55,6 +57,81 @@ impl HeadroomRule {
             None => raw,
         }
     }
+}
+
+/// Unified card budget: one target/reserve derived from the device-local heap
+/// budget, with the pre-unification sysfs reserve kept behind
+/// `PENGVIN_CARD_BUDGET_MB=legacy` for one release. The pure functions take the
+/// budget explicitly so tests never depend on the process env; the env is
+/// parsed once.
+pub const TARGET_SLACK_MIN: u64 = 160 * MIB;
+pub const RESERVE_MIN: u64 = 256 * MIB;
+pub const RESERVE_MAX: u64 = 1 * GIB;
+pub const FG_ROOM_BYTES: u64 = 512 * MIB;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardBudget {
+    System,
+    Legacy,
+    Clamp(u64),
+}
+
+pub fn card_budget() -> CardBudget {
+    static CELL: OnceLock<CardBudget> = OnceLock::new();
+    *CELL.get_or_init(|| match std::env::var("PENGVIN_CARD_BUDGET_MB") {
+        Ok(v) => {
+            let v = v.trim().to_ascii_lowercase();
+            if v.is_empty() {
+                CardBudget::System
+            } else if v == "legacy" {
+                CardBudget::Legacy
+            } else {
+                match v.parse::<u64>() {
+                    Ok(mb) if mb > 0 => CardBudget::Clamp(mb.saturating_mul(MIB)),
+                    _ => {
+                        tracing::warn!(value = %v, "PENGVIN_CARD_BUDGET_MB: unrecognised value, using the system budget");
+                        CardBudget::System
+                    }
+                }
+            }
+        }
+        Err(_) => CardBudget::System,
+    })
+}
+
+pub fn effective_budget(budget: u64) -> u64 {
+    match card_budget() {
+        CardBudget::Clamp(cap) => budget.min(cap),
+        _ => budget,
+    }
+}
+
+/// Placement target: `budget - max(budget/32, 160 MiB)` (legacy: plain `/32` slack).
+pub fn target_for(budget: u64) -> u64 {
+    let b = effective_budget(budget);
+    match card_budget() {
+        CardBudget::Legacy => b.saturating_sub(b / 32),
+        _ => b.saturating_sub((b / 32).max(TARGET_SLACK_MIN)),
+    }
+}
+
+/// VRAM headroom kept before pool expansion (replaces the sysfs-floor reserve):
+/// `clamp(budget/16, 256 MiB, 1 GiB)`, or the legacy `max(floor, budget/8)` under
+/// `PENGVIN_CARD_BUDGET_MB=legacy`.
+pub fn reserve_for(budget: u64) -> u64 {
+    if budget == 0 {
+        return 0;
+    }
+    if matches!(card_budget(), CardBudget::Legacy) {
+        let floor = if budget >= 15 * GIB { 2048 * MIB } else { 1280 * MIB };
+        return (budget / 8).max(floor);
+    }
+    (effective_budget(budget) / 16).clamp(RESERVE_MIN, RESERVE_MAX)
+}
+
+/// Copy/slab placement cap: 80% of budget, minus frame-generation room when FG is asked for.
+pub fn copy_cap_for(budget: u64, fg: bool) -> u64 {
+    (effective_budget(budget).saturating_mul(4) / 5).saturating_sub(if fg { FG_ROOM_BYTES } else { 0 })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -174,7 +251,7 @@ impl PoolPolicy {
         } else {
             HeadroomRule {
                 share: DEFAULT_VRAM_SLACK_SHARE,
-                clamp: None,
+                clamp: Some((TARGET_SLACK_MIN, u64::MAX)),
             }
         };
         policy.spill_types = SpillTypes::from_flags(memory_type_flags, nvidia_proprietary);
@@ -215,6 +292,7 @@ impl PoolPolicy {
 pub struct QueueFacts {
     pub extra_groups_costly: bool,
     pub provider_takes_a_queue: bool,
+    pub async_compute: bool,
 }
 
 impl QueueFacts {
@@ -225,8 +303,27 @@ impl QueueFacts {
         Self {
             extra_groups_costly: driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY,
             provider_takes_a_queue: arena,
+            async_compute: async_compute_enabled(),
         }
     }
+}
+
+/// `PENGVIN_ASYNC_COMPUTE`: unset/empty/`1` keeps title compute on a dedicated compute
+/// lane when the device offers one; `0` forces compute onto the graphics lane at device
+/// creation (queue choice only — no thread priorities change). Parsed once.
+fn async_compute_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("PENGVIN_ASYNC_COMPUTE") {
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "" | "1" | "true" | "on" => true,
+            "0" | "false" | "off" => false,
+            other => {
+                tracing::warn!(value = %other, "PENGVIN_ASYNC_COMPUTE: unrecognised value, keeping async compute on");
+                true
+            }
+        },
+        Err(_) => true,
+    })
 }
 
 /// The memory type the patched RADV gives for objects at title addresses: no property flags, on a

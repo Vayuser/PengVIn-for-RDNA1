@@ -2915,7 +2915,7 @@ impl VkBackend {
                 given_to_the_compiler("stage object");
                 in_driver(create)
             }
-            ShaderCode::Binary(_) => create(),
+            ShaderCode::Binary(_) => in_driver(create),
         };
         if res == VK_SUCCESS && shader != VK_NULL_HANDLE {
             Ok(shader)
