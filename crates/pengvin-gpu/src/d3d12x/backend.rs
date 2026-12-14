@@ -1815,6 +1815,7 @@ pub(crate) struct VkBackend {
     shader_target: pengvin_shader::Target,
     pub descriptors: crate::d3d12x::descriptors::DescriptorBackend,
     object_store: crate::d3d12x::object_store::ObjectStore,
+    object_store_identity: crate::d3d12x::object_store::ObjectStoreIdentity,
     stage_set: crate::d3d12x::objects::StageSet,
     retiler: OnceLock<Option<crate::vk::GpuRetiler>>,
     presenter: Mutex<Option<crate::vk::SwapchainPresenter>>,
@@ -2118,13 +2119,14 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         "d3d12x Vulkan 1.4 backend attached to single VkContext"
     );
 
+    let object_store_identity = crate::d3d12x::object_store::ObjectStoreIdentity::of(
+        ctx.shader_binary_uuid,
+        ctx.shader_binary_version,
+        &object_layout(&descriptors.layout_description()),
+    );
     let object_store = crate::d3d12x::object_store::ObjectStore::open(
         crate::d3d12x::object_store::resolve_object_store_dir(),
-        crate::d3d12x::object_store::ObjectStoreIdentity::of(
-            ctx.shader_binary_uuid,
-            ctx.shader_binary_version,
-            &object_layout(&descriptors.layout_description()),
-        ),
+        object_store_identity,
     );
     tracing::info!(
         dir = %object_store.root().display(),
@@ -2145,6 +2147,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         shader_target,
         descriptors,
         object_store,
+        object_store_identity,
         stage_set: crate::d3d12x::objects::StageSet::graphics(
             ctx.tessellation_shader,
             ctx.geometry_shader,
@@ -2225,6 +2228,10 @@ pub(crate) fn initialized() -> Option<&'static VkBackend> {
 }
 
 impl VkBackend {
+    pub(crate) fn object_store_identity(&self) -> crate::d3d12x::object_store::ObjectStoreIdentity {
+        self.object_store_identity
+    }
+
     pub(crate) fn stored_object(&self, key: &[u8; 32]) -> Option<Vec<u8>> {
         self.object_store.load(key)
     }

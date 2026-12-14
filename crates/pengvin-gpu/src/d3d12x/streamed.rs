@@ -1041,7 +1041,7 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
             layout: rs.layout,
             shift: rs.shift,
         };
-        match self.hosts.create(&shaped.full, first) {
+        match self.hosts.create_ahead(&shaped.full, first) {
             Ok(t) => (Some(t), Some(shaped)),
             Err(why) => {
                 add(&self.counts.no_texture[1]);
@@ -1097,7 +1097,7 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
         let texture = match self.model.kind(handle) {
             Some(Kind::InPlace) => {
                 let full = locked(&self.shaped).get(&handle).map(|s| s.full);
-                full.and_then(|full| match self.hosts.create(&full, first) {
+                full.and_then(|full| match self.hosts.create_ahead(&full, first) {
                     Ok(t) => Some(t),
                     Err(why) => {
                         add(&self.counts.no_texture[1]);

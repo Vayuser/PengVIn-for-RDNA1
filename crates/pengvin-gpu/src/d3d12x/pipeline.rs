@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use pengvin_probe::{Condvar, Mutex};
@@ -26,6 +26,8 @@ use crate::object::{
     self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid,
 };
 use crate::resource::PAGEABLE_IIDS;
+
+pub(crate) mod manifest;
 
 const PIPELINE_IIDS: [Iid; 4] = [
     guid(
@@ -940,6 +942,7 @@ pub(crate) struct PipelineState {
     pub wave32: bool,
     pub depth_bounds: bool,
     derived_parts: Option<u8>,
+    pub warmed: bool,
 }
 
 impl PipelineState {
@@ -1277,6 +1280,7 @@ impl PipelineState {
             wave32: self.wave32,
             depth_bounds,
             derived_parts,
+            warmed: false,
         }
     }
 }
@@ -2662,6 +2666,7 @@ fn build_compute_pso(cs: NativeProgram, compact: bool) -> PipelineState {
         wave32,
         depth_bounds: false,
         derived_parts: None,
+        warmed: false,
     }
 }
 
@@ -3214,6 +3219,7 @@ fn build_graphics_pso(
         wave32,
         depth_bounds,
         derived_parts: None,
+        warmed: false,
     }
 }
 
@@ -3319,6 +3325,37 @@ fn plain_compute(container: &[u8], compact: bool) -> Result<PipelineState, Strin
     Ok(pso)
 }
 
+/// Warm Manifest v2 (Phase 1 only): flag the PSO advisory-warmed when its
+/// recorded origin is already in the manifest; otherwise record it. Never
+/// affects PSO creation, and no correctness path is skipped on a hit.
+fn mark_warmed(pso: &mut PipelineState, kind: u8) {
+    if manifest::mode() == manifest::Mode::Off {
+        return;
+    }
+    let Some(source) = pso.source.as_ref() else {
+        return;
+    };
+    let origin_id = source.id();
+    let scope = manifest::scope_for(kind, &origin_id, &[]);
+    if manifest::contains_default(&origin_id, &scope) {
+        pso.warmed = true;
+        manifest::note_hit();
+        if manifest::mode() == manifest::Mode::Verify {
+            static VERIFY_WARNS: AtomicU32 = AtomicU32::new(0);
+            if VERIFY_WARNS.fetch_add(1, Ordering::Relaxed) < 16 {
+                tracing::warn!(
+                    kind,
+                    "warm manifest verify hit (advisory only in phase 1; no blob check): {}",
+                    manifest::stats_line()
+                );
+            }
+        }
+    } else {
+        manifest::note_miss();
+        manifest::record_default(&origin_id, &scope);
+    }
+}
+
 pub(crate) extern "win64" fn create_graphics(
     _: This,
     desc: *const u8,
@@ -3338,6 +3375,7 @@ pub(crate) extern "win64" fn create_graphics(
                 super::first_use::PLAIN_GRAPHICS,
                 origin_payload(bytes, &PLAIN_GRAPHICS_STAGES, &PLAIN_GRAPHICS_POINTERS, &layout),
             ));
+            mark_warmed(&mut pso, super::first_use::PLAIN_GRAPHICS);
             object::hand_out(PIPELINE, Box::new(pso), iid, &PIPELINE_IIDS, out)
         }
         Err(why) => {
@@ -3377,6 +3415,7 @@ pub(crate) extern "win64" fn create_compute(
                 super::first_use::PLAIN_COMPUTE,
                 origin_payload(bytes, &[PLAIN_COMPUTE_STAGE], &PLAIN_COMPUTE_POINTERS, &[]),
             ));
+            mark_warmed(&mut pso, super::first_use::PLAIN_COMPUTE);
             object::hand_out(PIPELINE, Box::new(pso), iid, &PIPELINE_IIDS, out)
         }
         Err(why) => {
@@ -4388,6 +4427,7 @@ pub(crate) extern "win64" fn create_state_object(
         wave32: true,
         depth_bounds: false,
         derived_parts: None,
+        warmed: false,
     });
     object::hand_out(PIPELINE, pso, iid, &STATE_OBJECT_IIDS, out)
 }

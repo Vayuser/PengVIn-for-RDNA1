@@ -738,6 +738,18 @@ impl CommandList {
             backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
         );
         for run in batch.records.chunk_by(|a, b| a.kernel as usize == b.kernel as usize) {
+            // A ClampRecords chunk reads the previous chunk's records buffer in
+            // place: the batch's bracketing barriers do not order producer ->
+            // clamp (chunks were independent until now), so scope one here.
+            if run.first().is_some_and(|r| matches!(r.kernel, Kernel::ClampRecords)) {
+                barriers::emit(
+                    cmd,
+                    backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                    backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                );
+            }
             if !self.run_tabled(cmd, vk, run) {
                 run_each(cmd, vk, run);
             }
@@ -819,8 +831,11 @@ impl CommandList {
             return None;
         }
         let args = kernels::RecordArgs { source: to_gpu_va(va), destination: to_gpu_va(out), count: to_gpu_va(count_va), stats: to_gpu_va(stats), stride, max, words: 3, pad: 0 };
-        self.run_records(Kernel::DispatchRecords, bytes_of(&args), max)
-            .then_some(out)
+        if !self.run_records(Kernel::DispatchRecords, bytes_of(&args), max) {
+            return None;
+        }
+        self.clamp_records_in_place(out, 12, max, kernels::CLAMP_MOST_GROUPS);
+        Some(out)
     }
 
     pub(super) fn draw_records(&mut self, va: u64, stride: u32, max: u32, count_va: u64, words: u32) -> Option<u64> {
@@ -830,8 +845,35 @@ impl CommandList {
             return None;
         }
         let args = kernels::RecordArgs { source: to_gpu_va(va), destination: to_gpu_va(out), count: to_gpu_va(count_va), stats: to_gpu_va(stats), stride, max, words, pad: 0 };
-        self.run_records(Kernel::DrawRecords, bytes_of(&args), max)
-            .then_some(out)
+        if !self.run_records(Kernel::DrawRecords, bytes_of(&args), max) {
+            return None;
+        }
+        self.clamp_records_in_place(out, kernels::DRAW_RECORD as u32, max, kernels::CLAMP_MOST_DRAW);
+        Some(out)
+    }
+
+    /// Wave2 lead wiring: clamp garbage per-record counts in the records buffer just
+    /// written, in place, before the indirect issue reads it. `run_batch` scopes a
+    /// compute-write -> compute-read barrier before each ClampRecords chunk (producer
+    /// -> clamp) and its post barrier orders compute -> draw-indirect;
+    /// `run_records_here` brackets inline runs the same way. Failure is ignored (the
+    /// unclamped records remain valid). Mesh records are never clamped, and
+    /// PENGVIN_INDIRECT_CLAMP=0 returns above before the kernel is ever bound.
+    fn clamp_records_in_place(&mut self, records: u64, stride: u32, max: u32, most: u32) {
+        if max == 0 || !crate::d3d12x::indirect::clamp_enabled() {
+            return;
+        }
+        let args = kernels::ClampArgs {
+            source: to_gpu_va(records),
+            destination: to_gpu_va(records),
+            count: 0,
+            stats: 0,
+            stride,
+            max,
+            most,
+            pad: 0,
+        };
+        let _ = self.run_records(Kernel::ClampRecords, bytes_of(&args), max);
     }
 
     pub(super) fn mesh_records(&mut self, va: u64, stride: u32, max: u32, count_va: u64) -> Option<u64> {

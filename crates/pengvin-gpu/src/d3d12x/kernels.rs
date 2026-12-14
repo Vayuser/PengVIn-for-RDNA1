@@ -23,6 +23,11 @@ pub(crate) const DISPATCH_SIDE: u32 = 65535;
 /// on (RADV's is 2^32 - 1).
 pub(crate) const DISPATCH_X: u32 = 0x7fff_ffff;
 pub(crate) const DRAW_RECORD: u64 = 20;
+/// Per-record word0 garbage cutoffs for [`Kernel::ClampRecords`] (lead wiring chooses): a
+/// draw vertex/index count past this, or a dispatch group count past that, is clamped down
+/// to it instead of being issued into an indirect draw/dispatch.
+pub(crate) const CLAMP_MOST_DRAW: u32 = 1 << 23;
+pub(crate) const CLAMP_MOST_GROUPS: u32 = 1 << 20;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Kernel {
@@ -35,10 +40,11 @@ pub(crate) enum Kernel {
     Unpack4,
     PackRgb9e5,
     UnpackRgb9e5,
+    ClampRecords,
 }
 
 pub(crate) fn bound(kernel: Kernel) -> Option<&'static Arc<Bound>> {
-    static BOUND: [OnceLock<Option<Arc<Bound>>>; 9] = [const { OnceLock::new() }; 9];
+    static BOUND: [OnceLock<Option<Arc<Bound>>>; 10] = [const { OnceLock::new() }; 10];
     BOUND[kernel as usize].get_or_init(|| make(kernel, false)).as_ref()
 }
 
@@ -67,6 +73,7 @@ fn make(kernel: Kernel, tabled: bool) -> Option<Arc<Bound>> {
         Kernel::Unpack4 => (unpack4(), "texels unpacked from 4 bits"),
         Kernel::PackRgb9e5 => (pack_rgb9e5(), "texels packed to rgb9e5"),
         Kernel::UnpackRgb9e5 => (unpack_rgb9e5(), "texels unpacked from rgb9e5"),
+        Kernel::ClampRecords => (clamp_records(), "indirect records clamped"),
     };
     let bound = objects::internal_compute(vk, &code)
         .inspect_err(|why| tracing::error!(%why, "internal compute stage object creation failed"))
@@ -82,6 +89,7 @@ fn make(kernel: Kernel, tabled: bool) -> Option<Arc<Bound>> {
 const RECORD_FIELDS: [bool; 7] = [true, true, true, true, false, false, false];
 pub(crate) const RECORD_ROW: u64 = size_of::<RecordArgs>() as u64;
 const _: () = assert!(size_of::<RecordArgs>() == size_of::<MeshArgs>());
+const _: () = assert!(size_of::<ClampArgs>() == size_of::<RecordArgs>());
 
 pub(crate) mod stat {
     pub(crate) const WIDE: usize = 2;
@@ -113,6 +121,21 @@ pub(crate) struct Packed4Args {
 
 #[repr(C)]
 pub(crate) struct MeshArgs {
+    pub source: u64,
+    pub destination: u64,
+    pub count: u64,
+    pub stats: u64,
+    pub stride: u32,
+    pub max: u32,
+    pub most: u32,
+    pub pad: u32,
+}
+
+/// [`Kernel::ClampRecords`] push constants: same 40-byte layout as [`RecordArgs`]/[`MeshArgs`],
+/// with `most` (field 6, where `RecordArgs` has `words`) as the per-record word0 cap. `stats`
+/// keeps the slot for layout compatibility; this kernel does not read it.
+#[repr(C)]
+pub(crate) struct ClampArgs {
     pub source: u64,
     pub destination: u64,
     pub count: u64,
@@ -589,6 +612,98 @@ fn mesh_records(tabled: bool) -> Vec<u32> {
     k.end()
 }
 
+/// One thread per record: copy `stride / 4` words from `source` to `destination` (both at
+/// `idx * stride`, so in-place `destination == source` is safe: each word is loaded before
+/// its own store), clamping only word 0 to `min(word0, most)`; every other word is copied
+/// unchanged. Records at or past the live count (`count` at `ClampArgs.count` when non-zero,
+/// capped at `max`; `max` itself when `count == 0`) are zeroed in the destination, mirroring
+/// the records kernels above. `stride` is the caller's real record stride (a multiple of 4:
+/// 12 for dispatch/mesh, 20 for indexed draws); a zero stride copies nothing (the divisor is
+/// guarded, UDIV by zero being undefined). A dead record's word is loaded from the destination
+/// instead of the source and discarded, so no source word past the live count is ever read.
+fn clamp_records() -> Vec<u32> {
+    let mut k = K::new(&RECORD_FIELDS, 64);
+    let body = k.id();
+    let read = k.id();
+    let counted = k.id();
+    let process = k.id();
+    let header = k.id();
+    let check = k.id();
+    let step = k.id();
+    let next = k.id();
+    let exit = k.id();
+    let done = k.id();
+    k.begin();
+    let p_fn_u32 = k.p_fn_u32;
+    let j_var = k.op(OP_VARIABLE, p_fn_u32, &[SC_FUNCTION]);
+    let source = k.arg(0);
+    let destination = k.arg(1);
+    let count_at = k.arg(2);
+    let stride = k.arg(4);
+    let max = k.arg(5);
+    let most = k.arg(6);
+    let zero = k.u32c(0);
+    let one = k.u32c(1);
+    let i = k.invocation();
+    let in_range = k.op(OP_ULESS_THAN, k.t_bool, &[i, max]);
+    k.select_if(in_range, body, done);
+    k.label(body);
+    let nowhere = k.u64c(0);
+    let has_count = k.op(OP_INOT_EQUAL, k.t_bool, &[count_at, nowhere]);
+    k.select_if(has_count, read, counted);
+    k.label(read);
+    let count = k.load32(count_at);
+    let fewer = k.op(OP_ULESS_THAN, k.t_bool, &[count, max]);
+    let given = k.op(OP_SELECT, k.t_u32, &[fewer, count, max]);
+    k.branch(counted);
+    k.label(counted);
+    let n = k.op(OP_PHI, k.t_u32, &[given, read, max, body]);
+    let live = k.op(OP_ULESS_THAN, k.t_bool, &[i, n]);
+    k.branch(process);
+    k.label(process);
+    let wide_i = k.widen(i);
+    let wide_stride = k.widen(stride);
+    let bytes = k.op(OP_IMUL, k.t_u64, &[wide_i, wide_stride]);
+    let record = k.add64(source, bytes);
+    let out = k.add64(destination, bytes);
+    let four = k.u32c(4);
+    let stride_zero = k.op(OP_IEQUAL_K, k.t_bool, &[stride, zero]);
+    let safe_stride = k.op(OP_SELECT, k.t_u32, &[stride_zero, four, stride]);
+    let words = k.op(OP_UDIV, k.t_u32, &[safe_stride, four]);
+    k.b.inst(OP_STORE, &[j_var, zero]);
+    k.branch(header);
+    k.label(header);
+    k.b.inst(OP_LOOP_MERGE, &[exit, next, 0]);
+    k.branch(check);
+    k.label(check);
+    let j = k.op(OP_LOAD, k.t_u32, &[j_var]);
+    let more = k.op(OP_ULESS_THAN, k.t_bool, &[j, words]);
+    k.b.inst(OP_BRANCH_CONDITIONAL, &[more, step, exit]);
+    k.label(step);
+    let wide_j = k.widen(j);
+    let four64 = k.u64c(4);
+    let delta = k.op(OP_IMUL, k.t_u64, &[wide_j, four64]);
+    let from_base = k.op(OP_SELECT, k.t_u64, &[live, record, out]);
+    let from = k.add64(from_base, delta);
+    let word = k.load32(from);
+    let over = k.op(OP_UGREATER_THAN, k.t_bool, &[word, most]);
+    let word0_clamped = k.op(OP_SELECT, k.t_u32, &[over, most, word]);
+    let is_first = k.op(OP_IEQUAL_K, k.t_bool, &[j, zero]);
+    let clamped = k.op(OP_SELECT, k.t_u32, &[is_first, word0_clamped, word]);
+    let value = k.op(OP_SELECT, k.t_u32, &[live, clamped, zero]);
+    let to = k.add64(out, delta);
+    k.store32(to, value);
+    k.branch(next);
+    k.label(next);
+    let j_next = k.op(OP_IADD, k.t_u32, &[j, one]);
+    k.b.inst(OP_STORE, &[j_var, j_next]);
+    k.branch(header);
+    k.label(exit);
+    k.branch(done);
+    k.label(done);
+    k.end()
+}
+
 fn gather_queries() -> Vec<u32> {
     let mut k = K::new(&[true, true, false, false], 64);
     let body = k.id();
@@ -982,7 +1097,7 @@ mod tests {
     #[test]
     fn kernels_are_valid_spirv() {
         type Kernel = (&'static str, fn() -> Vec<u32>);
-        let kernels: [Kernel; 12] = [
+        let kernels: [Kernel; 13] = [
             ("dispatch_records", || super::dispatch_records(false)),
             ("dispatch_records tabled", || super::dispatch_records(true)),
             ("gather_queries", super::gather_queries),
@@ -995,6 +1110,7 @@ mod tests {
             ("unpack4", super::unpack4),
             ("pack_rgb9e5", super::pack_rgb9e5),
             ("unpack_rgb9e5", super::unpack_rgb9e5),
+            ("clamp_records", super::clamp_records),
         ];
         let validators = kernels.map(|(name, make)| {
             let words = make();
