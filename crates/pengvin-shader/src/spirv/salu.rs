@@ -33,25 +33,13 @@ impl<'a> LoweringCtx<'a> {
                 {
                     return;
                 }
-                // Run39 Sketch A (H2 test): env-gated bypass of the ballot
-                // extraction for exec-dst writes (store computed value direct).
-                if std::env::var_os("PENGVIN_EXEC_BYPASS_BALLOT").is_some_and(|v| !v.is_empty() && v != "0") {
-                    ctx.write_sgpr(dst_code, res);
-                    let nz = ctx.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[res, zero32]);
-                    ctx.write_scc(nz);
-                    return;
-                }
-                let lane = ctx.subgroup_local_id();
-                let c31 = ctx.b.const_u32(31);
-                let sh = ctx.b.emit_res(OP_BITWISE_AND, u32_ty, &[lane, c31]);
-                let bit = ctx.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[res, sh]);
-                let one = ctx.b.const_u32(1);
-                let b = ctx.b.emit_res(OP_BITWISE_AND, u32_ty, &[bit, one]);
-                let pred = ctx.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[b, zero32]);
-                let (lo, hi) = ctx.ballot_lane_bool(pred, false);
-                let stored = if dst_code == 127 { hi } else { lo };
-                ctx.write_sgpr(dst_code, stored);
-                let nz = ctx.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[stored, zero32]);
+                // S8: exec-dst stores the computed value direct. Ballot
+                // reconstruction dropped result bits outside the active set
+                // (exec-dst write loss at 0904); the direct store is the
+                // upstream-equivalent semantics (formerly the env-gated
+                // PENGVIN_EXEC_BYPASS_BALLOT Sketch A path, now unconditional).
+                ctx.write_sgpr(dst_code, res);
+                let nz = ctx.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[res, zero32]);
                 ctx.write_scc(nz);
                 return;
             }

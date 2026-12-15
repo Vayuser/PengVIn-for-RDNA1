@@ -403,3 +403,41 @@ fn every_row_validates_and_stores_the_same_words_with_nvidia_shapes_on_and_off()
     }
     assert!(shapes_reach_a_module, "NVIDIA's shapes reach a module");
 }
+
+/// S8:  ops with exec as dst store the computed value direct. Ballot
+/// reconstruction intersected the result with the active lane set, so a merge
+/// ( exec, exec, saved) under a partial exec collapsed the restored
+/// mask to the active bits. Sequence: save full exec, shrink exec_lo to lane 0
+/// via an exec-dst , full-mask restore via paired , shrink
+/// again, merge back via exec-dst , snapshot s126 into v5, and run an
+/// execz-guarded arm on v4. Lane 0s snapshot must read the full lo mask (s126
+/// preserved) and its arm result must be stored (active lane non-zero).
+#[test]
+fn exec_dst_b32_direct_store_preserves_sgpr126() {
+    let mut opts = compute(true);
+    opts.workgroup_size = [64, 1, 1];
+    let code = storing(
+        &[
+            a("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(128 + 7)]),
+            a("s_mov_b64", Some(Arg::S(12)), &[Arg::S(126)]),
+            a("s_mov_b32", Some(Arg::S(10)), &[Arg::Code(128 + 1)]),
+            a("s_and_b32", Some(Arg::S(126)), &[Arg::S(126), Arg::S(10)]),
+            a("s_mov_b64", Some(Arg::S(126)), &[Arg::S(12)]),
+            a("s_mov_b32", Some(Arg::S(11)), &[Arg::Lit(0xFFFF_FFFF)]),
+            a("s_and_b32", Some(Arg::S(126)), &[Arg::S(126), Arg::S(11)]),
+            a("s_and_b32", Some(Arg::S(126)), &[Arg::S(126), Arg::S(10)]),
+            a("s_or_b32", Some(Arg::S(126)), &[Arg::S(126), Arg::S(12)]),
+            a("v_mov_b32", Some(Arg::V(5)), &[Arg::S(126)]),
+            vec![0xBF88_0001], // s_cbranch_execz over the arm
+            a("v_add_nc_u32", Some(Arg::V(4)), &[Arg::V(0), Arg::V(4)]),
+        ],
+        &[4, 5],
+    );
+    let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
+    assert_spirv_valid(&compiled.as_bytes());
+    let mut memory: HashMap<u64, u32> = HashMap::new();
+    simt::run_workgroup(&compiled.words, 64, &mut memory);
+    let at = |lane: u64, slot: u64| memory.get(&(OUT + lane * 4 + slot * 0x100)).copied().unwrap_or(0);
+    assert_eq!(at(0, 1), 0xFFFF_FFFF, "sgpr126 exec_lo preserved by direct exec-dst store");
+    assert_eq!(at(0, 0), 7, "lane 0 arm result stored under merged exec");
+}
