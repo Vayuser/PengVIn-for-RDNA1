@@ -239,14 +239,23 @@ static DEPTH_VIEW: RwLock<Option<DepthView>> = RwLock::new(None);
 
 /// Whether a real depth view was resolved: the depth passes (normal, crease shade, depth-first
 /// weights) run only then; otherwise they emit exactly as they always have.
+/// Whether the depth passes may read depth: on unless
+/// PENGVIN_AMBIENT_DEPTH=0 (default on, S4). Off keeps the stencil
+/// fallback exactly as before.
+pub(crate) fn ambient_depth_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PENGVIN_AMBIENT_DEPTH").map_or(true, |v| v.trim() != "0"))
+}
+
 pub(crate) fn depth_on() -> bool {
-    read(&DEPTH_VIEW).as_ref().is_some_and(|view| matches!(view, DepthView::Real(_)))
+    ambient_depth_enabled()
+        && read(&DEPTH_VIEW).as_ref().is_some_and(|view| matches!(view, DepthView::Real(_)))
 }
 
 /// Whether this record names a depth plane of the image's size (see [`depth_view_ok`]).
 pub(crate) fn depth_fits(words: &[u32; 8], image_w: u32, image_h: u32) -> Option<View> {
     parse_record_raw(words)
-        .filter(|(view, _)| depth_view_ok(view.dxgi, view.width, view.height, image_w, image_h))
+        .filter(|(view, code)| *code != 13 && depth_view_ok(view.dxgi, view.width, view.height, image_w, image_h))
         .map(|(view, _)| view)
 }
 
@@ -268,9 +277,27 @@ pub(crate) fn companion_depth(
         _ => return None,
     };
     candidates.into_iter().find_map(|words| {
-        let (view, _) = parse_record_raw(&words)?;
-        (view.va == stencil.va
-            && view.va != 0
+        let (view, code) = parse_record_raw(&words)?;
+        // AMD code 13 records are not depth samples, whatever format the
+        // inverse mapping aliases them to.
+        if code == 13 {
+            return None;
+        }
+        // Same allocation, not same base address: console depth/stencil SRV
+        // records point at planes inside one allocation, so compare the
+        // tracked allocation bases. Exact VA equality is the fallback when
+        // the address is the allocation base itself (and in unit tests,
+        // where no allocation is tracked).
+        let same_allocation = view.va != 0
+            && (view.va == stencil.va
+                || matches!(
+                    (
+                        crate::d3d12x::textures::tracked_spanning(view.va),
+                        crate::d3d12x::textures::tracked_spanning(stencil.va),
+                    ),
+                    (Some((a, _)), Some((b, _))) if a == b
+                ));
+        (same_allocation
             && view.dxgi == expected
             && depth_view_ok(view.dxgi, view.width, view.height, image_w, image_h))
             .then_some((words, view))
@@ -508,7 +535,9 @@ pub(crate) fn kept_now() {
 
 /// Whether the diffuse light is raised: asked for, and the light around measured once.
 pub(crate) fn raising() -> bool {
-    light().0 > 0.0 && KEPT.load(Ordering::Relaxed)
+    // S4: a resolved depth view also lifts the light=0 seat disable, so the
+    // depth binding and the raise run under the harness seat settings too.
+    (light().0 > 0.0 || depth_on()) && KEPT.load(Ordering::Relaxed)
 }
 
 /// Whether the buffers are copied out as the title left them.
@@ -898,7 +927,14 @@ fn of_record(words: &[u32; 8]) -> Option<(u64, u32, u32, u32, u32)> {
 
 /// The format (DXGI) the runtime's record names by `code`.
 fn dxgi_of(code: u32) -> u32 {
-    (1..=130u32).find(|&dxgi| crate::d3d12x::backend::dxgi_to_vk_format(dxgi) & 0x1FF == code).unwrap_or(0)
+    // AMD console codes first: 5 is the stencil plane marker (DXGI 118,
+    // rejected as depth by depth_view_ok) and 22 is its depth companion
+    // (DXGI 47); both alias ambiguously through the Vk-format inverse.
+    match code {
+        5 => 118,
+        22 => 47,
+        _ => (1..=130u32).find(|&dxgi| crate::d3d12x::backend::dxgi_to_vk_format(dxgi) & 0x1FF == code).unwrap_or(0),
+    }
 }
 
 /// The buffer of a role behind a console descriptor of the title's (a T#, as it lies in the heap):
@@ -1427,6 +1463,36 @@ mod tests {
         assert!(companion_depth(&stencil, [wrong_va], 1920, 1080).is_none());
         let wrong_size = rec(va, depth_dxgi, 1280, 720);
         assert!(companion_depth(&stencil, [wrong_size], 1920, 1080).is_none());
+    }
+
+    #[test]
+    fn amd_depth_codes_map_and_companion_matches_allocation() {
+        assert_eq!(dxgi_of(5), 118);
+        assert_eq!(dxgi_of(22), 47);
+        assert!(!depth_view_ok(118, 1920, 1080, 1920, 1080));
+        let rec = |va: u64, code: u32, w: u32, h: u32| {
+            let mut words = [0u32; 8];
+            words[0] = (va >> 8) as u32;
+            words[1] = (code << 20) | (((w - 1) & 0x3) << 30);
+            words[2] = (((w - 1) >> 2) & 0xFFF) | (((h - 1) & 0x3FFF) << 14);
+            words
+        };
+        let va = 0x3456_0000u64;
+        // AMD 5 stencil beside AMD 22 depth at the same address: companion found.
+        let stencil = rec(va, 5, 1920, 1080);
+        let companion = rec(va, 22, 1920, 1080);
+        let found = companion_depth(&stencil, [companion], 1920, 1080);
+        assert!(found.is_some_and(|(w, v)| w == companion && v.va == va && v.dxgi == 47), "{found:?}");
+        // Same-allocation gate: a different address with no tracked allocation misses.
+        let elsewhere = rec(va + 0x1000, 22, 1920, 1080);
+        assert!(companion_depth(&stencil, [elsewhere], 1920, 1080).is_none());
+        // AMD code 13 is never a depth sample, directly or as companion.
+        let thirteen = rec(va, 13, 1920, 1080);
+        assert!(depth_fits(&thirteen, 1920, 1080).is_none());
+        assert!(companion_depth(&stencil, [thirteen], 1920, 1080).is_none());
+        // AMD 22 fits as a direct depth record; AMD 5 (stencil) does not.
+        assert!(depth_fits(&companion, 1920, 1080).is_some());
+        assert!(depth_fits(&stencil, 1920, 1080).is_none());
     }
 
     /// Every pass's SPIR-V is written where `PENGVIN_AMBIENT_SPV` names, to be checked by `spirv-val`.

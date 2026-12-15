@@ -1008,8 +1008,11 @@ pub(super) fn raise(bound_only: bool, hold: f32, floor: f32, no_ray: bool, with_
         let share = k.f_bin(OP_F_ADD, k.t_f32, share, tiny);
         // With depth: those at its own depth first — the share over the relative depth's
         // distance (the reference's weight); off, over the constant hundredth, as always.
-        let weight = if with_depth {
-            let cz = centre_z.unwrap();
+        // S4 Leonida weight: share over relative depth distance. Without a
+        // depth view every z is the far plane and the centre z falls back to
+        // it, so the weight is share/0.02 exactly as before.
+        let weight = {
+            let cz = centre_z.unwrap_or_else(|| k.f(1000.0));
             let pt = seen(&mut k, qx, qy, width, height, PX, PY, with_depth);
             let zq = k.part(k.t_f32, pt, 2);
             let dz = k.f_bin(OP_F_SUB, k.t_f32, zq, cz);
@@ -1020,8 +1023,6 @@ pub(super) fn raise(bound_only: bool, hold: f32, floor: f32, no_ray: bool, with_
             let rel = k.f_bin(OP_F_DIV, k.t_f32, adz, cz_safe);
             let denom_w = k.f_bin(OP_F_ADD, k.t_f32, hundredth, rel);
             k.f_bin(OP_F_DIV, k.t_f32, share, denom_w)
-        } else {
-            k.f_bin(OP_F_DIV, k.t_f32, share, hundredth)
         };
         let by = k.splat4(weight);
         let at = k.offset(points, first, 16);
@@ -1096,6 +1097,8 @@ pub(super) fn raise(bound_only: bool, hold: f32, floor: f32, no_ray: bool, with_
     } else {
         room
     };
+    // S4: no 0.2 blend toward the room mean (sky-mean bleed); the no-ray
+    // hold toward the capped room light above stays as the reference has it.
     let found = if no_ray {
         let zero3 = k.splat(none);
         let found_pos = k.glsl(k.t_v3f, GLSL_FMAX, &[found, zero3]);
@@ -1103,7 +1106,7 @@ pub(super) fn raise(bound_only: bool, hold: f32, floor: f32, no_ray: bool, with_
         let hold_f = k.f(hold);
         k.mix(found, room_light, hold_f)
     } else {
-        k.mix(found, room, fifth)
+        found
     };
     let level = k.arg_f32(15);
     let found = k.scaled(found, level);
