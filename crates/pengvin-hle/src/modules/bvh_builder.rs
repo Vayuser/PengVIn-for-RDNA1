@@ -72,6 +72,19 @@ fn read_host_rehydrate(descs: *const u8, count: u32) -> Vec<OwnedBuild> {
 
 /// `XboxBvhBuilder::XboxBvhBuilder(ID3D12Device11*, bool)`.
 /// Object size in `XboxBvhBuilder.dll` is 24 bytes (`[usize; 3]`); MSVC x64 ctors return `this`.
+
+/// Boot-trace gate (RT-init investigation): `PENGVIN_RT_TRACE` set and not
+/// "0" enables one info line per traced call. Default off: no behavior change.
+fn rt_trace() -> bool {
+    match std::env::var("PENGVIN_RT_TRACE") {
+        Ok(v) => {
+            let v = v.trim();
+            !v.is_empty() && v != "0"
+        }
+        Err(_) => false,
+    }
+}
+
 extern "win64" fn hle_ctor(
     this: *mut [usize; 3],
     _device: *mut c_void,
@@ -110,6 +123,14 @@ extern "win64" fn hle_prebuild_info(
     let info = host_rt::prebuild_info_runtime(inputs).unwrap_or_default();
     // SAFETY: checked non-null; title provides a `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO`.
     unsafe { out.write_unaligned(info) };
+    if rt_trace() {
+        tracing::info!(
+            result_data_max_size = info.result_data_max_size,
+            scratch_data_size = info.scratch_data_size,
+            update_scratch_data_size = info.update_scratch_data_size,
+            "RT_TRACE XboxBvhBuilder GetPrebuildInfo"
+        );
+    }
 }
 
 /// `XboxBvhBuilder::BuildRaytracingAccelerationStructure(...)`.
@@ -120,6 +141,9 @@ extern "win64" fn hle_build_single(
     num_postbuild: u32,
     postbuild: *const XboxPostbuildDesc,
 ) {
+    if rt_trace() {
+        tracing::info!(num_postbuild, "RT_TRACE XboxBvhBuilder Build(single) entry");
+    }
     if let Some(build) = host_rt::read_build_desc(desc, num_postbuild, postbuild, false) {
         host_rt::record_builds_runtime(list, &[build]);
     }
@@ -146,6 +170,9 @@ extern "win64" fn hle_build_batched2(
 
 /// `XboxBvhBuilder::CopyRaytracingAccelerationStructure(...)`.
 extern "win64" fn hle_copy(_this: *mut c_void, list: *mut c_void, dest: u64, src: u64, mode: u32) {
+    if rt_trace() {
+        tracing::info!(dest, src, mode, "RT_TRACE XboxBvhBuilder Copy");
+    }
     host_rt::record_copy_runtime(list, dest, src, mode);
 }
 

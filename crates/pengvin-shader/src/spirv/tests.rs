@@ -839,7 +839,9 @@ fn no_lds_multiwave_buffer_exchange_gets_buffer_barrier_semantics() {
         (vec![&store[..], &barrier, &load], true, 128, base | MEM_SEM_UNIFORM_MEMORY),
         (vec![&store[..], &barrier, &load], false, 64, base | MEM_SEM_UNIFORM_MEMORY),
         (vec![&store[..], &barrier, &load], true, 64, base),
-        (vec![&store[..], &lds, &barrier, &load], true, 128, base),
+        // wave-fminmax default ON: LDS no longer drops barrier memory semantics
+        // (`PENGVIN_WAVE_FMINMAX=0` restores the legacy drop).
+        (vec![&store[..], &lds, &barrier, &load], true, 128, base | MEM_SEM_UNIFORM_MEMORY),
         (vec![&store[..], &barrier], true, 128, base),
         (vec![&barrier[..], &load], true, 128, base),
     ] {
@@ -952,14 +954,12 @@ fn native_buffer_scalar_and_image_coherence_flags() {
     assert_eq!(calls.len(), 5);
     assert!(calls.iter().all(is_coherent), "expected all native buffer ops coherent: {calls:x?}");
 
-    // 2. Single-wave or LDS compute without glc: none of the plain buffer ops get COHERENT.
-    for (parts, size) in [
-        (vec![&buf_store(false)[..], &fmt_store(false), &barrier, &buf_load(false), &fmt_load(false), &sbuf_load(false)], 32),
-        (vec![&buf_store(false)[..], &lds, &barrier, &buf_load(false), &sbuf_load(false)], 128),
-    ] {
-        let calls = compile(&parts, size);
-        assert!(calls.iter().all(|c| !is_coherent(c)), "unexpected COHERENT: {calls:x?}");
-    }
+    // 2. Single-wave compute without glc: none of the plain buffer ops get COHERENT.
+    let calls = compile(&[&buf_store(false)[..], &fmt_store(false), &barrier, &buf_load(false), &fmt_load(false), &sbuf_load(false)], 32);
+    assert!(calls.iter().all(|c| !is_coherent(c)), "unexpected COHERENT: {calls:x?}");
+    // 2b. LDS multi-wave (wave-fminmax default on): barrier semantics retained, buffer ops coherent.
+    let calls = compile(&[&buf_store(false)[..], &lds, &barrier, &buf_load(false), &sbuf_load(false)], 128);
+    assert!(calls.iter().all(is_coherent), "expected all coherent with LDS+wave_fminmax: {calls:x?}");
 
     // 3. Explicit glc on single-wave shader propagates COHERENT to raw, formatted, scalar, and image ops
     //    (including image_load_mip switching to UAV_LOAD), but NOT image_atomic return-previous glc.

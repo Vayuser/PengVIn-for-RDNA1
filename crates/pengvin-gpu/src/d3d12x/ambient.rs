@@ -29,6 +29,22 @@
 //! the fifth, the most the title's own diffuse light may keep of the estimate's light (the
 //! reference's launcher: `0.5,1.5,4,0.8,2`; with the title's rays finding something: `0.5,1.5,4,-1,2`). Unset, `off` or all `0`: nothing
 //! runs.
+//!
+//! `PENGVIN_AMBIENT_V2` (unset or any value but `0`: the v2 stand-in ported from the reference;
+//! `0`: the paths above, byte for byte): a field the csv omits takes the reference's no-ray
+//! defaults, the air `1.0` and the alpha `0.5` (with the host's structures standing in: `0` and
+//! `1`; a field given, `0` included, is the user's, and one that does not parse is `0`).
+//! `PENGVIN_AMBIENT_SPECULAR=<share>[,<sky>]`: a reflection brighter than its cap (the sky a miss
+//! leaves indoors) takes `share` of the room's estimate in its place, `sky` of the title's texel
+//! kept under it; unset without host structures standing in: `0.75,0`, the sky kept not at all.
+//! Without host structures standing in the diffuse raise also holds the room's slow mean for
+//! `0.45` of its light (the mean falling at a quarter of its rising rate), floors dark scenes at
+//! `min(0.15, max(0.01, room * 0.25))` tinted by the room's chroma — the global mean's, shaded by
+//! the depth shade `open` where a depth view is resolved ([`resolve_depth_view`]; with the
+//! stencil plane, as the passes still read it, `open` is `1`) — and caps what the title's probes
+//! left, colour for colour, at `min(most, 1.5)` of the estimate. A `CS_RayMiss` program of its own is not followed here: the
+//! dispatch that would run a pass for it is outside this module, so the miss replacement is made
+//! in the reflections' pass instead, on the texels its cap already rejects.
 //! `PENGVIN_AMBIENT_DUMP=<folder>`: a role's buffer is copied out at most every eight seconds, as
 //! the title left it and as the passes left it, in files `ambient-<n>-<role>[-After]-<width>x<height>x
 //! <depth>.f32` (three floats a texel) or `.u32` (a packed word a texel).
@@ -90,6 +106,16 @@ pub(crate) enum Role {
 /// How many roles there are.
 pub(crate) const COUNT: usize = 5;
 
+/// Where the resolve reads the scene's depth ([`Role::Resolve`]'s other table): root parameter
+/// and place in it, in dwords, as Leonida measured it (`DEPTH`).
+pub(crate) const DEPTH: (u8, u32) = (0, 464);
+
+/// Where the fork read the depth of the resolve its prison scene runs
+/// (`CS_ScreenProbes_TemporalResolve_ReflectiveCaustics`): that program reads the second channel
+/// of the view at [`DEPTH`], the stencil plane, and tests the view here against 0 for the sky.
+/// Leonida's `TRUE_DEPTH`.
+pub(crate) const TRUE_DEPTH: (u8, u32) = (0, 688);
+
 impl Role {
     /// The root parameter of the program's descriptor table, and the buffer's place in it, in dwords,
     /// where the reference measured them.
@@ -145,6 +171,147 @@ const FACE_SOURCES: [&str; 25] = [
 fn face_lds() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("PENGVIN_FACE_LDS").is_some())
+}
+
+/// Whether the v2 stand-in runs (`PENGVIN_AMBIENT_V2`): unset, or any value but `0` once trimmed,
+/// is on; `0` is off, and every v2 path below then emits and parses exactly as the legacy one did.
+fn v2() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PENGVIN_AMBIENT_V2").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether the host's structures stand in for the title's rays, as the reference's `rt::on()`:
+/// `crate::host_rt::active()`, which answers without asking the host (false until it was probed,
+/// the reading the barriers take). `probe()` is not called here: it would settle the builder
+/// decision, and open the device, from ambient init.
+fn host_rt_on() -> bool {
+    crate::host_rt::active()
+}
+
+/// Whether the resolve's depth is looked for at [`TRUE_DEPTH`] first
+/// (`PENGVIN_AMBIENT_TRUE_DEPTH=1`; off by default: [`DEPTH`] alone, as Leonida's
+/// `LEONIDA_AMBIENT_TRUE_DEPTH` is). With it, a resolve whose view there is a depth plane of the
+/// image's size gives the passes that one; any other keeps [`DEPTH`].
+pub(crate) fn true_depth() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PENGVIN_AMBIENT_TRUE_DEPTH").is_some_and(|v| v == "1"))
+}
+
+/// Strength and radius (in metres) of the creases' shade (`PENGVIN_AMBIENT_SHADE=<strength>,
+/// <radius>`; Leonida's `shade()`, default `1.0, 0.6`). Non-finite fields keep the default.
+fn shade() -> [f32; 2] {
+    static SET: OnceLock<[f32; 2]> = OnceLock::new();
+    *SET.get_or_init(|| parse_shade(&std::env::var("PENGVIN_AMBIENT_SHADE").unwrap_or_default()))
+}
+
+/// [`shade`] from its setting: each field the default unless it parses finite.
+fn parse_shade(raw: &str) -> [f32; 2] {
+    let mut shade = [1.0, 0.6];
+    for (to, v) in shade.iter_mut().zip(raw.split(',')) {
+        if let Some(v) = v.trim().parse::<f32>().ok().filter(|v| v.is_finite()) {
+            *to = v;
+        }
+    }
+    shade
+}
+
+/// Whether a view record is a depth plane the passes may read depth from, in Leonida's rule as
+/// far as Pengvin's records carry it: a depth format (`dxgi_is_depth`) of the image's size, and
+/// not one of the stencil-typeless formats (`DXGI_FORMAT_X32_TYPELESS_G8X24_UINT` /
+/// `X24_TYPELESS_G8_UINT`, 118/119) whose plane 0 is the stencil — Leonida's `is_depth_srv`
+/// exclusions. Leonida also requires a Texture2D SRV with `PlaneSlice` (word 6) 0; Pengvin's
+/// record words carry no plane or dimension, so size and format are what is tested here.
+pub(crate) fn depth_view_ok(dxgi: u32, width: u32, height: u32, image_w: u32, image_h: u32) -> bool {
+    (width, height) == (image_w, image_h)
+        && backend::dxgi_is_depth(dxgi)
+        && !matches!(dxgi, 118 | 119)
+}
+
+/// The depth view resolved for the passes: a real depth plane, or the stencil plane (no depth
+/// read, every point far away). Recorded by [`resolve_depth_view`] for [`depth_on`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DepthView {
+    Stencil,
+    Real(View),
+}
+
+static DEPTH_VIEW: RwLock<Option<DepthView>> = RwLock::new(None);
+
+/// Whether a real depth view was resolved: the depth passes (normal, crease shade, depth-first
+/// weights) run only then; otherwise they emit exactly as they always have.
+pub(crate) fn depth_on() -> bool {
+    read(&DEPTH_VIEW).as_ref().is_some_and(|view| matches!(view, DepthView::Real(_)))
+}
+
+/// Whether this record names a depth plane of the image's size (see [`depth_view_ok`]).
+pub(crate) fn depth_fits(words: &[u32; 8], image_w: u32, image_h: u32) -> Option<View> {
+    parse_record_raw(words)
+        .filter(|(view, _)| depth_view_ok(view.dxgi, view.width, view.height, image_w, image_h))
+        .map(|(view, _)| view)
+}
+
+/// The depth plane beside a stencil plane (Leonida's companion search, adapted to
+/// console records): a candidate record of the SAME texture (same base address)
+/// whose format is the depth pairing of the stencil record's typeless format
+/// (118 -> 47, 119 -> 46) and that fits the image. Returns the candidate's
+/// record words and its view.
+pub(crate) fn companion_depth(
+    stencil_words: &[u32; 8],
+    candidates: impl IntoIterator<Item = [u32; 8]>,
+    image_w: u32,
+    image_h: u32,
+) -> Option<([u32; 8], View)> {
+    let (stencil, _) = parse_record_raw(stencil_words)?;
+    let expected = match stencil.dxgi {
+        118 => 47,
+        119 => 46,
+        _ => return None,
+    };
+    candidates.into_iter().find_map(|words| {
+        let (view, _) = parse_record_raw(&words)?;
+        (view.va == stencil.va
+            && view.va != 0
+            && view.dxgi == expected
+            && depth_view_ok(view.dxgi, view.width, view.height, image_w, image_h))
+            .then_some((words, view))
+    })
+}
+
+/// Resolve the depth view for the passes from the records at [`DEPTH`] (and, with
+/// [`true_depth`], at [`TRUE_DEPTH`] first), as Leonida's caller does: a depth plane of the
+/// image's size ([`depth_view_ok`]) is `Real`; the stencil plane — or anything else — is
+/// `Stencil`, said once, and no depth is read. The companion depth plane of the same texture
+/// (Leonida's search over the program's other SRVs) is not made here: it needs the program's
+/// bindings, which only the list side holds. Recorded for [`depth_on`]; the list side calls
+/// this with the words it reads at those places, and binds the view it returns.
+#[allow(dead_code)] // called by the list-side depth binding (see the module doc); not yet wired
+pub(crate) fn resolve_depth_view(
+    depth_words: &[u32; 8],
+    true_words: Option<&[u32; 8]>,
+    image_w: u32,
+    image_h: u32,
+) -> DepthView {
+    let fits = |words: &[u32; 8]| depth_fits(words, image_w, image_h);
+    let from_true = true_depth().then(|| true_words.and_then(fits)).flatten();
+    let resolved = if let Some(view) = from_true {
+        static SAID: OnceLock<()> = OnceLock::new();
+        SAID.get_or_init(|| {
+            tracing::info!("AMBIENT: the stand-in reads depth at table offset 688 (PENGVIN_AMBIENT_TRUE_DEPTH=1)");
+        });
+        DepthView::Real(view)
+    } else if let Some(view) = fits(depth_words) {
+        DepthView::Real(view)
+    } else {
+        static SAID: OnceLock<()> = OnceLock::new();
+        SAID.get_or_init(|| {
+            tracing::warn!(
+                "AMBIENT: the resolve's view at the depth's place is the stencil plane (or no depth plane of the image's size): no depth is read, every point stays far away"
+            );
+        });
+        DepthView::Stencil
+    };
+    *lock(&DEPTH_VIEW) = Some(resolved);
+    resolved
 }
 
 thread_local! {
@@ -211,6 +378,12 @@ struct Set {
     light: f32,
     /// The most the title's own diffuse light may keep of the estimate's light (`LEONIDA_AMBIENT_MOST`).
     most: f32,
+    /// The specular stand-in (`PENGVIN_AMBIENT_SPECULAR=<share>[,<sky>]`, the reference's
+    /// specular setting: `share` of the room estimate in place of an over-cap reflection texel,
+    /// `sky` of the title's texel kept under it): `share` 0 is off. Only ever set with the v2
+    /// stand-in on; with it off both are 0 and the reflections' pass is the legacy one.
+    spec_share: f32,
+    spec_sky: f32,
     dump: Option<PathBuf>,
 }
 
@@ -225,6 +398,38 @@ impl Set {
     }
 }
 
+/// One field of the csv: parses finite, else `None` (the field is there, or not).
+fn csv_part(parts: &[&str], i: usize) -> Option<f32> {
+    parts.get(i).and_then(|part| part.parse::<f32>().ok()).filter(|v| v.is_finite())
+}
+
+/// [`parse_specular`] of `PENGVIN_AMBIENT_SPECULAR` when only the v2 stand-in asks: the value
+/// given, else the reference's automatic `0.75,0` without host structures standing in (the
+/// stable, depth-free fill; `=0` or an unparsable share turns it off), else off.
+fn specular_setting() -> (f32, f32) {
+    match std::env::var("PENGVIN_AMBIENT_SPECULAR") {
+        Ok(val) => parse_specular(&val),
+        Err(_) if !host_rt_on() => {
+            tracing::info!(
+                "AMBIENT: specular fallback enabled automatically at 0.75,0.0 (set PENGVIN_AMBIENT_SPECULAR=0 to disable)"
+            );
+            (0.75, 0.0)
+        }
+        Err(_) => (0.0, 0.0),
+    }
+}
+
+/// `<share>[,<sky>]`: a finite share over 0, and `sky` clamped to `0..=1` (0 when missing or
+/// unparsable); anything else is off, as the reference's `parse_specular` is.
+fn parse_specular(set: &str) -> (f32, f32) {
+    let mut parts = set.split(',').map(|t| t.trim().parse::<f32>().ok().filter(|v| v.is_finite()));
+    let Some(share) = parts.next().flatten().filter(|v| *v > 0.0) else {
+        return (0.0, 0.0);
+    };
+    let sky = parts.next().flatten().map_or(0.0, |v| v.clamp(0.0, 1.0));
+    (share, sky)
+}
+
 fn set() -> Option<Arc<Set>> {
     static SET: OnceLock<Option<Arc<Set>>> = OnceLock::new();
     SET.get_or_init(|| {
@@ -233,16 +438,41 @@ fn set() -> Option<Arc<Set>> {
         if raw.is_empty() || raw.eq_ignore_ascii_case("off") {
             return None;
         }
-        let mut parts = raw.split([',', ' ']).map(str::trim).filter(|part| !part.is_empty());
-        let mut value = |fallback: f32| {
-            parts.next().and_then(|part| part.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(fallback)
+        let parts: Vec<&str> = raw.split([',', ' ']).map(str::trim).filter(|part| !part.is_empty()).collect();
+        let at = |i: usize, fallback: f32| csv_part(&parts, i).unwrap_or(fallback);
+        let v2_on = v2();
+        // The reference's `air()`/`alpha()` defaults, for a field the csv omits: without host
+        // structures standing in the air is bounded at `1.0` of the light around and the alpha
+        // volume at `0.5` (with them: the air left alone, the alpha at `1`). A field given is
+        // the user's (`0` included); one that does not parse is `0`, never the default. With
+        // the v2 stand-in off, an omitted or unparsable field is the legacy fallback.
+        let air = if v2_on {
+            match csv_part(&parts, 1) {
+                Some(v) => v,
+                None if parts.get(1).is_some() => 0.0,
+                None => if host_rt_on() { 0.0 } else { 1.0 },
+            }
+        } else {
+            at(1, 1.5)
         };
+        let alpha = if v2_on {
+            match csv_part(&parts, 2) {
+                Some(v) => v,
+                None if parts.get(2).is_some() => 0.0,
+                None => if host_rt_on() { 1.0 } else { 0.5 },
+            }
+        } else {
+            at(2, 4.0)
+        };
+        let (spec_share, spec_sky) = if v2_on { specular_setting() } else { (0.0, 0.0) };
         let set = Set {
-            reflect: value(0.5),
-            air: value(1.5),
-            alpha: value(4.0),
-            light: value(0.8),
-            most: value(2.0),
+            reflect: at(0, 0.5),
+            air,
+            alpha,
+            light: at(3, 0.8),
+            most: at(4, 2.0),
+            spec_share,
+            spec_sky,
             dump: std::env::var_os("PENGVIN_AMBIENT_DUMP").map(Into::into),
         };
         (set.reflect > 0.0 || set.air > 0.0 || set.alpha > 0.0 || set.light != 0.0).then(|| Arc::new(set))
@@ -467,6 +697,9 @@ pub(crate) fn start() {
             alpha = set.alpha,
             light = set.light,
             most = set.most,
+            spec_share = set.spec_share,
+            spec_sky = set.spec_sky,
+            v2 = v2(),
             "AMBIENT: the light buffers are bounded after the title's programs"
         );
         if std::thread::Builder::new().name("ambient-scan".into()).spawn(scan).is_err() {
@@ -737,6 +970,9 @@ pub(crate) struct Args {
     pub most: f32,
     /// The points of the estimate.
     pub points: u64,
+    /// The resolved depth view's address (0 = stencil fallback / unresolved):
+    /// the passes read depth texels from it when `with_depth` was baked in.
+    pub depth_at: u64,
 }
 
 /// The passes. Each is built once for every role it runs for.
@@ -787,17 +1023,39 @@ pub(crate) fn bound(pass: Pass, role: Role) -> Option<Arc<Bound>> {
     Some(made)
 }
 
+/// The v2 no-ray switches of the diffuse passes: on with the v2 stand-in, while no host
+/// structures stand in. Baked into a pass when it is built ([`bound`] caches by pass and role),
+/// so the answer at the first build stands for the process; `host_rt::active()` is settled by
+/// the pipelines before a frame's dispatches in practice, and off is the legacy pass verbatim.
+fn v2_no_ray() -> bool {
+    v2() && !host_rt_on()
+}
+
+/// The specular miss replacement as the reflections' pass takes it: the setting's
+/// `(share, sky)`, or none when off (the legacy pass).
+fn specular_miss() -> Option<(f32, f32)> {
+    set().and_then(|set| (set.spec_share > 0.0).then_some((set.spec_share, set.spec_sky)))
+}
+
 /// The pass's SPIR-V as it runs for the role.
 fn words(pass: Pass, role: Role) -> Vec<u32> {
+    // The room's slow mean held for `0.45` of the diffuse light, and the dark-scene floor's
+    // cap `0.15` (the reference's no-ray `HOLD`/`FLOOR` defaults); off, the legacy `0.2`/none.
+    let no_ray = v2_no_ray();
+    let (hold, floor) = if no_ray { (0.45, 0.15) } else { (0.2, 0.0) };
+    // The depth passes run only with the v2 stand-in and a resolved real depth view; off (the
+    // stencil plane, today always), the raise emits exactly as it always has.
+    let with_depth = v2() && depth_on();
+    let [strength, radius] = shade();
     match pass {
         Pass::Keep => keep(),
-        Pass::Mean => mean(),
-        Pass::Guard => guard(),
+        Pass::Mean => mean(no_ray),
+        Pass::Guard => guard(specular_miss()),
         Pass::Volume => volume(),
-        Pass::Place => place(),
-        Pass::Gather => gather(),
-        Pass::Raise => raise(false),
-        Pass::Bound => raise(true),
+        Pass::Place => place(with_depth),
+        Pass::Gather => gather(with_depth),
+        Pass::Raise => raise(false, hold, floor, no_ray, with_depth, strength, radius),
+        Pass::Bound => raise(true, hold, floor, no_ray, with_depth, strength, radius),
         Pass::Green => green(),
         Pass::Grab => grab(role.volume(), role.packed()),
     }
@@ -1085,6 +1343,91 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `PENGVIN_AMBIENT_SHADE`: the default `1.0, 0.6`, each field overwritten only by a
+    /// finite parse.
+    #[test]
+    fn shade_parses() {
+        assert_eq!(parse_shade(""), [1.0, 0.6]);
+        assert_eq!(parse_shade("0.5,2"), [0.5, 2.0]);
+        assert_eq!(parse_shade("0"), [0.0, 0.6]);
+        assert_eq!(parse_shade(" 1.5 , 0.25 "), [1.5, 0.25]);
+        assert_eq!(parse_shade("x,inf"), [1.0, 0.6]);
+        assert_eq!(parse_shade("NaN,3"), [1.0, 3.0]);
+    }
+
+    /// The depth view rule: a depth format of the image's size, never a stencil-typeless one.
+    #[test]
+    fn depth_view_rule() {
+        // 40: DXGI_FORMAT_D32_FLOAT; 28: DXGI_FORMAT_R8G8B8A8_UNORM; 118/119: the stencil typeless pair.
+        assert!(depth_view_ok(40, 1920, 1080, 1920, 1080));
+        assert!(!depth_view_ok(40, 1280, 720, 1920, 1080));
+        assert!(!depth_view_ok(28, 1920, 1080, 1920, 1080));
+        assert!(!depth_view_ok(118, 1920, 1080, 1920, 1080));
+        assert!(!depth_view_ok(119, 1920, 1080, 1920, 1080));
+    }
+
+    #[test]
+    fn resolve_depth_view_real_then_stencil() {
+        // A depth record at image size: pick a dxgi whose vk code round-trips
+        // through dxgi_of and that depth_view_ok accepts (aliasing-safe).
+        let code = (1..=130u32)
+            .find(|&d| {
+                let c = crate::d3d12x::backend::dxgi_to_vk_format(d) & 0x1FF;
+                dxgi_of(c) == d && depth_view_ok(d, 1920, 1080, 1920, 1080)
+            })
+            .map(|d| crate::d3d12x::backend::dxgi_to_vk_format(d) & 0x1FF)
+            .expect("a round-tripping depth dxgi exists");
+        let va = 0x1234_0000u64;
+        let mut words = [0u32; 8];
+        words[0] = (va >> 8) as u32;
+        words[1] = (code << 20) | ((1080u32 - 1) & 0x3) << 30;
+        // width 1920: low 2 bits of (1920-1) ride in words[1] top, rest in words[2] low 12.
+        words[1] = (code << 20) | (((1920u32 - 1) & 0x3) << 30);
+        words[2] = (((1920u32 - 1) >> 2) & 0xFFF) | (((1080u32 - 1) & 0x3FFF) << 14);
+        let got = resolve_depth_view(&words, None, 1920, 1080);
+        assert!(matches!(got, DepthView::Real(v) if v.va == va), "{got:?}");
+        assert!(depth_on());
+        // Wrong size -> stencil fallback, depth off again.
+        let mut small = words;
+        small[1] = (code << 20) | (((1280u32 - 1) & 0x3) << 30);
+        small[2] = (((1280u32 - 1) >> 2) & 0xFFF) | (((720u32 - 1) & 0x3FFF) << 14);
+        let got2 = resolve_depth_view(&small, None, 1920, 1080);
+        assert!(matches!(got2, DepthView::Stencil), "{got2:?}");
+        assert!(!depth_on());
+    }
+
+    #[test]
+    fn companion_depth_finds_the_plane_beside_the_stencil() {
+        // Self-calibrating (dxgi_of first-match aliasing): pick a stencil dxgi
+        // that round-trips and its depth pairing that also fits the image size.
+        let pair = [(118u32, 47u32), (119, 46)].into_iter().find(|&(s, d)| {
+            dxgi_of(crate::d3d12x::backend::dxgi_to_vk_format(s) & 0x1FF) == s
+                && dxgi_of(crate::d3d12x::backend::dxgi_to_vk_format(d) & 0x1FF) == d
+                && depth_view_ok(d, 1920, 1080, 1920, 1080)
+        });
+        let Some((stencil_dxgi, depth_dxgi)) = pair else {
+            // No round-tripping pair in this build's format table: nothing to search.
+            return;
+        };
+        let va = 0x2345_0000u64;
+        let rec = |va: u64, dxgi: u32, w: u32, h: u32| {
+            let code = crate::d3d12x::backend::dxgi_to_vk_format(dxgi) & 0x1FF;
+            let mut words = [0u32; 8];
+            words[0] = (va >> 8) as u32;
+            words[1] = (code << 20) | (((w - 1) & 0x3) << 30);
+            words[2] = (((w - 1) >> 2) & 0xFFF) | (((h - 1) & 0x3FFF) << 14);
+            words
+        };
+        let stencil = rec(va, stencil_dxgi, 1920, 1080);
+        let companion = rec(va, depth_dxgi, 1920, 1080);
+        let wrong_va = rec(va + 0x1000, depth_dxgi, 1920, 1080);
+        let found = companion_depth(&stencil, [wrong_va, companion], 1920, 1080);
+        assert!(found.is_some_and(|(w, v)| w == companion && v.va == va), "{found:?}");
+        assert!(companion_depth(&stencil, [wrong_va], 1920, 1080).is_none());
+        let wrong_size = rec(va, depth_dxgi, 1280, 720);
+        assert!(companion_depth(&stencil, [wrong_size], 1920, 1080).is_none());
+    }
 
     /// Every pass's SPIR-V is written where `PENGVIN_AMBIENT_SPV` names, to be checked by `spirv-val`.
     #[test]

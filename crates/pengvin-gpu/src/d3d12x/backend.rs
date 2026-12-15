@@ -4011,6 +4011,7 @@ pub(crate) fn present_planes(
         let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
         last.map_or(0, |at| now.duration_since(at).as_micros() as u64)
     };
+    crate::d3d12x::pipeline::presented(std::time::Duration::from_micros(interval));
     static WORST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let worst = WORST.fetch_max(interval, Ordering::Relaxed).max(interval);
     if let Some(sweep) = texture_sweep_policy() {

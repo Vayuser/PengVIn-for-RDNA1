@@ -16,14 +16,36 @@ pub(crate) enum Combine {
     UMax,
     SMin,
     SMax,
+    FMin,
+    FMax,
     Or,
     And,
     Xor,
     Add,
 }
 
+/// `OpGroupNonUniformFMin` / `OpGroupNonUniformFMax` (SPIR-V numbering: `FMin` between
+/// `U_Min` 354 and `S_Max` 356, `FMax` between `U_Max` 357 and `Bitwise_And` 359);
+/// `ops.rs` carries no names for them.
+const OP_GROUP_NON_UNIFORM_F_MIN: u32 = 355;
+const OP_GROUP_NON_UNIFORM_F_MAX: u32 = 358;
+
+/// `PENGVIN_WAVE_FMINMAX`: unset, or any value other than `"0"`, enables the float
+/// wave-reduction combines here and the LDS barrier-memory fix in `lower.rs`;
+/// `"0"` restores the legacy behaviour on both paths.
+pub(crate) fn wave_fminmax_enabled() -> bool {
+    match std::env::var("PENGVIN_WAVE_FMINMAX") {
+        Ok(v) => v != "0",
+        Err(_) => true,
+    }
+}
+
 impl Combine {
     fn of(name: &str) -> Option<Self> {
+        Self::of_gated(name, wave_fminmax_enabled())
+    }
+
+    fn of_gated(name: &str, enabled: bool) -> Option<Self> {
         Some(match name {
             "v_min_u32" => Self::UMin,
             "v_max_u32" => Self::UMax,
@@ -33,6 +55,8 @@ impl Combine {
             "v_and_b32" => Self::And,
             "v_xor_b32" => Self::Xor,
             "v_add_nc_u32" | "v_add_u32" => Self::Add,
+            "v_min_f32" if enabled => Self::FMin,
+            "v_max_f32" if enabled => Self::FMax,
             _ => return None,
         })
     }
@@ -43,7 +67,14 @@ impl Combine {
             Self::UMax | Self::Or | Self::Xor | Self::Add => 0,
             Self::SMin => i32::MAX as u32,
             Self::SMax => i32::MIN as u32,
+            // Float identities, as the VGPR bit patterns the integer path carries: +inf / -inf.
+            Self::FMin => 0x7f80_0000,
+            Self::FMax => 0xff80_0000,
         }
+    }
+
+    fn is_float(self) -> bool {
+        matches!(self, Self::FMin | Self::FMax)
     }
 }
 
@@ -483,6 +514,26 @@ impl LoweringCtx<'_> {
             Combine::And => self.b.emit_res(OP_BITWISE_AND, u32_ty, &[a, b]),
             Combine::Xor => self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[a, b]),
             Combine::Add => self.b.emit_res(OP_I_ADD, u32_ty, &[a, b]),
+            // The scalar pair combine of `v_min_f32` / `v_max_f32` in `valu.rs`: `NMin`/`NMax`
+            // on the flushed, bitcast operands, with the result returned to the u32 VGPR domain.
+            Combine::FMin => {
+                let f32_ty = self.b.ty_f32();
+                let a = self.flush_f32_input(a);
+                let b = self.flush_f32_input(b);
+                let a = self.b.bitcast(f32_ty, a);
+                let b = self.b.bitcast(f32_ty, b);
+                let r = self.b.glsl(f32_ty, GLSL_N_MIN, &[a, b]);
+                self.b.bitcast(u32_ty, r)
+            }
+            Combine::FMax => {
+                let f32_ty = self.b.ty_f32();
+                let a = self.flush_f32_input(a);
+                let b = self.flush_f32_input(b);
+                let a = self.b.bitcast(f32_ty, a);
+                let b = self.b.bitcast(f32_ty, b);
+                let r = self.b.glsl(f32_ty, GLSL_N_MAX, &[a, b]);
+                self.b.bitcast(u32_ty, r)
+            }
         }
     }
 
@@ -513,7 +564,20 @@ impl LoweringCtx<'_> {
             Combine::And => OP_GROUP_NON_UNIFORM_BITWISE_AND,
             Combine::Or => OP_GROUP_NON_UNIFORM_BITWISE_OR,
             Combine::Xor => OP_GROUP_NON_UNIFORM_BITWISE_XOR,
+            Combine::FMin => OP_GROUP_NON_UNIFORM_F_MIN,
+            Combine::FMax => OP_GROUP_NON_UNIFORM_F_MAX,
         };
+        if op.is_float() {
+            // The identity select above already ran in the u32 VGPR domain (+inf/-inf bits);
+            // reduce in f32 and return the result to that domain for the u32 row locals.
+            let f32_ty = self.b.ty_f32();
+            let value = self.flush_f32_input(value);
+            let value = self.b.bitcast(f32_ty, value);
+            let reduced = self
+                .b
+                .emit_res(opcode, f32_ty, &[scope, GROUP_OPERATION_REDUCE, value]);
+            return self.b.bitcast(u32_ty, reduced);
+        }
         self.b
             .emit_res(opcode, u32_ty, &[scope, GROUP_OPERATION_REDUCE, value])
     }
@@ -1081,5 +1145,197 @@ mod tests {
         };
         assert_eq!(min(0x005a06c1).len(), 3);
         assert!(min(0x005a0680).is_empty());
+    }
+
+    #[test]
+    fn float_combine_mapping_identity_and_gate() {
+        assert_eq!(Combine::of_gated("v_min_f32", true), Some(Combine::FMin));
+        assert_eq!(Combine::of_gated("v_max_f32", true), Some(Combine::FMax));
+        assert_eq!(Combine::of_gated("v_min_f32", false), None);
+        assert_eq!(Combine::of_gated("v_max_f32", false), None);
+        assert_eq!(Combine::FMin.identity(), 0x7f80_0000);
+        assert_eq!(Combine::FMax.identity(), 0xff80_0000);
+        assert!(Combine::FMin.is_float() && Combine::FMax.is_float());
+        assert!(!Combine::UMin.is_float());
+        // The integer mappings are untouched by the gate.
+        for enabled in [false, true] {
+            assert_eq!(Combine::of_gated("v_min_u32", enabled), Some(Combine::UMin));
+            assert_eq!(Combine::of_gated("v_max_u32", enabled), Some(Combine::UMax));
+            assert_eq!(Combine::of_gated("v_min_i32", enabled), Some(Combine::SMin));
+            assert_eq!(Combine::of_gated("v_max_i32", enabled), Some(Combine::SMax));
+        }
+        assert_eq!(OP_GROUP_NON_UNIFORM_F_MIN, 355);
+        assert_eq!(OP_GROUP_NON_UNIFORM_F_MAX, 358);
+    }
+
+    /// The integer blocks above with their `v_min_u32`/`v_max_u32` steps rewritten to
+    /// `v_min_f32`/`v_max_f32` (opcode field: VOP2 bits 30:25, VOP3 bits 25:16 over the
+    /// 0x100-based numbering) and each butterfly `v_cndmask_b32` fill (the integer identity
+    /// inline constant) replaced by the float identity as a literal operand, in the same
+    /// VOP3 form the fixtures encode the fill in: source 0 = 255 in word 1, literal dword
+    /// last (the decoder's VOP3 literal slot). Other `v_cndmask_b32`s in the captured
+    /// blocks are left untouched (see the cndmask arm below).
+    fn float_version(words: &[u32]) -> Vec<u32> {
+        use crate::gfx10::Encoding;
+        // `decode` walks reachable instructions and stops at `s_endpgm`; the bare
+        // W64 fixtures end at an `s_mov_b64`, so without a terminator the walk falls
+        // off the end ("instruction runs past the end of the code" at the fixture
+        // length). Decode a copy with a synthetic `s_endpgm` appended (as
+        // `plan_of_wave64` already does) and strip it back out of the result.
+        let mut decode_words = words.to_vec();
+        let appended_endpgm = decode_words.last() != Some(&0xbf810000);
+        if appended_endpgm {
+            decode_words.push(0xbf810000);
+        }
+        let bytes: Vec<u8> = decode_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let insts = crate::gfx10::decode(&bytes).expect("decodes");
+        let mut out = Vec::new();
+        for (i, inst) in insts.iter().enumerate() {
+            let mut ws = inst.words.clone();
+            match inst.name() {
+                Some("v_min_u32") | Some("v_max_u32") => {
+                    let fop: u32 = if inst.name() == Some("v_min_u32") { 0x0f } else { 0x10 };
+                    ws[0] = match inst.encoding {
+                        Encoding::Vop2 => (ws[0] & !(0x3f << 25)) | (fop << 25),
+                        Encoding::Vop3 => (ws[0] & !(0x3ff << 16)) | ((0x100 + fop) << 16),
+                        e => panic!("unexpected encoding {e:?} for a min/max step"),
+                    };
+                }
+                Some("v_cndmask_b32") => {
+                    // Only the butterfly's own fill is rewritten: the `v_cndmask_b32`
+                    // immediately before the first min/max step, in the VOP3 form every
+                    // fixture encodes it in. The captured blocks also contain unrelated
+                    // `v_cndmask_b32`s (e.g. the VOP2/SDWA one between the WAVE32
+                    // reductions): rewriting those as a literal src0 would collide with
+                    // their SDWA extension word -- the decoder lengths a VOP2 literal
+                    // at 2 words, so an appended fill dword is then decoded as an
+                    // instruction of its own ("unknown encoding" at the fill bits).
+                    let next = insts.get(i + 1).and_then(|n| n.name());
+                    let fill = match next {
+                        Some("v_min_u32") => Some(0x7f80_0000),
+                        Some("v_max_u32") => Some(0xff80_0000),
+                        _ => None,
+                    };
+                    if let Some(fill) = fill {
+                        // TRUE VOP3, non-SDWA: word0 >> 26 == 0x35 (the SDWA marker
+                        // is a VOP2 src0 field; VOP3 word0 carries dst/abs/clamp and
+                        // has no SDWA form), opcode bits 25:16 == 0x101.
+                        assert_eq!(inst.encoding, Encoding::Vop3);
+                        assert_eq!(ws[0] >> 26, 0x35);
+                        assert_eq!(ws[0] >> 16 & 0x3ff, 0x101);
+                        assert_eq!(ws.len(), 2);
+                        // The slot being rewritten is the integer identity inline
+                        // constant (193 = -1 for min, 128 = 0 for max).
+                        let inline_fill = if next == Some("v_min_u32") { 193 } else { 128 };
+                        assert_eq!(ws[1] & 0x1ff, inline_fill);
+                        ws[1] = (ws[1] & !0x1ff) | 255;
+                        ws.push(fill);
+                    }
+                }
+                _ => {}
+            }
+            out.extend(ws);
+        }
+        if appended_endpgm {
+            out.pop();
+        }
+        out
+    }
+
+    #[test]
+    fn float_wave32_min_max_reductions_recognised_like_integer_ones() {
+        let int_acts = plan_of(WAVE32_MIN_MAX);
+        let acts = plan_of(&float_version(WAVE32_MIN_MAX));
+        let mut int_keys: Vec<usize> = int_acts.keys().copied().collect();
+        let mut float_keys: Vec<usize> = acts.keys().copied().collect();
+        int_keys.sort_unstable();
+        float_keys.sort_unstable();
+        assert_eq!(float_keys, int_keys);
+        assert_eq!(
+            acts.get(&1),
+            Some(&Act::Capture {
+                slot: 0,
+                reg: 142,
+                op: Combine::FMin
+            })
+        );
+        assert_eq!(
+            acts.get(&7),
+            Some(&Act::Settle {
+                slot: 0,
+                reg: 142,
+                tmp: 143
+            })
+        );
+        assert_eq!(
+            acts.get(&12),
+            Some(&Act::Capture {
+                slot: 1,
+                reg: 142,
+                op: Combine::FMax
+            })
+        );
+        assert_eq!(
+            acts.get(&18),
+            Some(&Act::Settle {
+                slot: 1,
+                reg: 142,
+                tmp: 143
+            })
+        );
+        assert_eq!(acts.len(), 6);
+    }
+
+    #[test]
+    fn float_wave64_masked_min_max_reductions_fold_halves() {
+        for (words, op) in [(&W64_MASKED_MIN, Combine::FMin), (&W64_MASKED_MAX, Combine::FMax)] {
+            let acts = plan_of_wave64(&float_version(words));
+            assert_eq!(acts.get(&2), Some(&Act::Capture { slot: 0, reg: 5, op }));
+            assert_eq!(acts.get(&8), Some(&Act::Settle { slot: 0, reg: 5, tmp: 6 }));
+            assert_eq!(acts.get(&9), Some(&Act::Read { slot: 0, high: true }));
+            assert_eq!(acts.get(&10), Some(&Act::Fold { slot: 0, op, high: true }));
+            assert_eq!(acts.get(&11), Some(&Act::Read { slot: 0, high: false }));
+            assert_eq!(acts.len(), 5);
+        }
+    }
+
+    #[test]
+    fn float_wave_reductions_lower_to_group_non_uniform_f_min_max() {
+        use crate::spirv::{ShaderOptions, ShaderStage, translate_gfx10_to_spirv};
+        let count = |spirv: &[u32], kind: u32| {
+            let mut n = 0usize;
+            let mut at = 5;
+            while at < spirv.len() {
+                let op = spirv[at] & 0xffff;
+                n += usize::from(op == kind);
+                at += ((spirv[at] >> 16) as usize).max(1);
+            }
+            n
+        };
+        let options32 = ShaderOptions {
+            stage: ShaderStage::Pixel,
+            wave64: false,
+            ..ShaderOptions::default()
+        };
+        let floats32 = float_version(WAVE32_MIN_MAX);
+        let bytes: Vec<u8> = floats32.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let spirv = translate_gfx10_to_spirv(&bytes, &options32)
+            .expect("translates")
+            .words;
+        assert_eq!(count(&spirv, OP_GROUP_NON_UNIFORM_F_MIN), 2);
+        assert_eq!(count(&spirv, OP_GROUP_NON_UNIFORM_F_MAX), 2);
+        let options64 = ShaderOptions {
+            stage: ShaderStage::Pixel,
+            wave64: true,
+            ..ShaderOptions::default()
+        };
+        let mut words64 = float_version(&W64_MASKED_MIN);
+        words64.push(0xbf810000);
+        let bytes64: Vec<u8> = words64.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let spirv64 = translate_gfx10_to_spirv(&bytes64, &options64)
+            .expect("translates")
+            .words;
+        assert_eq!(count(&spirv64, OP_GROUP_NON_UNIFORM_F_MIN), 4);
+        assert_eq!(count(&spirv64, OP_GROUP_NON_UNIFORM_F_MAX), 0);
     }
 }

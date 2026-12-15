@@ -50,6 +50,16 @@ struct Tally {
     in_play_blob_us: AtomicU64,
     in_play_compiled_n: AtomicU64,
     in_play_compiled_us: AtomicU64,
+    // Cumulative hitch-attribution mirrors: `take()` swaps the window
+    // tally above to zero every 5 s, which would lose a present-gap
+    // delta across a window boundary. These are only ever added to.
+    h_pso_wait_us: AtomicU64,
+    h_pso_waits: AtomicU64,
+    h_pso_dropped: AtomicU64,
+    h_blob_n: AtomicU64,
+    h_blob_us: AtomicU64,
+    h_compiled_n: AtomicU64,
+    h_compiled_us: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -91,6 +101,13 @@ impl Tally {
             in_play_blob_us: AtomicU64::new(0),
             in_play_compiled_n: AtomicU64::new(0),
             in_play_compiled_us: AtomicU64::new(0),
+            h_pso_wait_us: AtomicU64::new(0),
+            h_pso_waits: AtomicU64::new(0),
+            h_pso_dropped: AtomicU64::new(0),
+            h_blob_n: AtomicU64::new(0),
+            h_blob_us: AtomicU64::new(0),
+            h_compiled_n: AtomicU64::new(0),
+            h_compiled_us: AtomicU64::new(0),
         }
     }
 
@@ -116,6 +133,11 @@ impl Tally {
         self.pso_waits.fetch_add(1, Ordering::Relaxed);
         self.pso_wait_us.fetch_add(took.as_micros() as u64, Ordering::Relaxed);
         self.pso_wait_longest_us.fetch_max(took.as_micros() as u64, Ordering::Relaxed);
+        self.h_pso_waits.fetch_add(1, Ordering::Relaxed);
+        self.h_pso_wait_us.fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+        if dropped {
+            self.h_pso_dropped.fetch_add(1, Ordering::Relaxed);
+        }
         if dropped {
             self.pso_dropped.fetch_add(1, Ordering::Relaxed);
         }
@@ -129,6 +151,13 @@ impl Tally {
         };
         n.fetch_add(1, Ordering::Relaxed);
         us.fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+        if from_blob {
+            self.h_blob_n.fetch_add(1, Ordering::Relaxed);
+            self.h_blob_us.fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+        } else {
+            self.h_compiled_n.fetch_add(1, Ordering::Relaxed);
+            self.h_compiled_us.fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+        }
     }
 
     fn take(&self) -> Counts {
@@ -278,6 +307,21 @@ pub(crate) fn pso_wait(took: Duration, dropped: bool) {
 
 pub(crate) fn in_play_split(from_blob: bool, took: Duration) {
     TALLY.in_play_split(from_blob, took);
+}
+
+/// Cumulative hitch-attribution counters (never window-swapped, unlike
+/// the 5 s tally in `Tally::take`): `[pso_wait_us, pso_waits,
+/// pso_dropped, blob_n, blob_us, compiled_n, compiled_us]`. Loads only.
+pub(crate) fn hitch_snapshot() -> [u64; 7] {
+    [
+        TALLY.h_pso_wait_us.load(Ordering::Relaxed),
+        TALLY.h_pso_waits.load(Ordering::Relaxed),
+        TALLY.h_pso_dropped.load(Ordering::Relaxed),
+        TALLY.h_blob_n.load(Ordering::Relaxed),
+        TALLY.h_blob_us.load(Ordering::Relaxed),
+        TALLY.h_compiled_n.load(Ordering::Relaxed),
+        TALLY.h_compiled_us.load(Ordering::Relaxed),
+    ]
 }
 
 pub(crate) fn on_worker() -> bool {

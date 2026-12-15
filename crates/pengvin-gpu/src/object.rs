@@ -292,7 +292,27 @@ const MAX_SLOTS: usize = 160;
 static REPORTED: [[AtomicBool; MAX_SLOTS]; KINDS.len()] =
     [const { [const { AtomicBool::new(false) }; MAX_SLOTS] }; KINDS.len()];
 
+
+/// Boot-trace gate (RT-init investigation): `PENGVIN_RT_TRACE` set and not
+/// "0" enables one info line per traced call. Default off: no behavior change.
+fn rt_trace() -> bool {
+    match std::env::var("PENGVIN_RT_TRACE") {
+        Ok(v) => {
+            let v = v.trim();
+            !v.is_empty() && v != "0"
+        }
+        Err(_) => false,
+    }
+}
+
 extern "win64" fn missing<const KIND: usize, const SLOT: usize>() -> HRESULT {
+    if rt_trace() {
+        tracing::info!(
+            object = KINDS[KIND],
+            slot = SLOT,
+            "RT_TRACE missing-method called (returns E_NOTIMPL)"
+        );
+    }
     if !REPORTED[KIND][SLOT].swap(true, Ordering::Relaxed) {
         tracing::warn!(
             object = KINDS[KIND],

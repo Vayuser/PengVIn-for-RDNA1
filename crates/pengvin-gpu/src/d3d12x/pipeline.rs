@@ -787,6 +787,82 @@ fn hitch_refund(frame: u64, claimed: Duration, used: Duration) {
     }
 }
 
+/// Hitch meanwhile-attribution (YOTIKZ Y8 port): title-thread time spent on
+/// pipelines a draw/dispatch asked for before they were made, snapshotted
+/// at each present by [`presented`] so a >=250 ms present gap can name what
+/// the title threads were doing meanwhile. Attribution only: nothing here
+/// waits, drops, or reorders any present/submit/compile work.
+///
+/// Gate: `PENGVIN_HITCH_TRACE` read once (`OnceLock`); unset, or any value
+/// but `"0"`, enables the gap lines; `"0"` disables them entirely (the
+/// atomic counters still accumulate, which is a couple of `Relaxed` adds
+/// on the not-made-yet path only).
+fn hitch_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var("PENGVIN_HITCH_TRACE") {
+        Ok(value) => value.trim() != "0",
+        Err(_) => true,
+    })
+}
+
+/// What title threads spent on pipelines a draw or dispatch asked for before
+/// they were made: the time, summed over the threads, in microseconds
+/// ([`HITCH_SPENT_US`]), and the asks ([`HITCH_SPENT_ASKS`]).
+static HITCH_SPENT_US: AtomicU64 = AtomicU64::new(0);
+static HITCH_SPENT_ASKS: AtomicU64 = AtomicU64::new(0);
+
+/// An ask for a pipeline not made yet (`peek` miss in `compute_bound` /
+/// `graphics_bound`), counted into [`HITCH_SPENT_US`] when dropped.
+struct HitchSpent(Instant);
+
+impl HitchSpent {
+    fn begin() -> HitchSpent {
+        HITCH_SPENT_ASKS.fetch_add(1, Ordering::Relaxed);
+        HitchSpent(Instant::now())
+    }
+}
+
+impl Drop for HitchSpent {
+    fn drop(&mut self) {
+        HITCH_SPENT_US.fetch_add(self.0.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
+/// A present this long or longer after the previous one is a hitch.
+const HITCH_GAP: Duration = Duration::from_millis(250);
+
+/// Called at each present (from `backend::present_planes`) with the time
+/// since the previous one. The counter snapshot refreshes on every call,
+/// so a logged gap names what happened since the previous present: the
+/// title threads' ask time/count ([`HitchSpent`]), the `pso_wait`s and
+/// drops meanwhile, and the stage objects made meanwhile from blobs vs
+/// compiled (`compiler::hitch_snapshot`, cumulative; the 5 s window tally
+/// swaps those to zero). The first 100 hitches are said, then one in ten.
+/// A hitch none of this accounts for was something else.
+pub(crate) fn presented(since: Duration) {
+    if !hitch_trace_enabled() {
+        return;
+    }
+    static AT: std::sync::Mutex<[u64; 9]> = std::sync::Mutex::new([0; 9]);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let h = crate::d3d12x::compiler::hitch_snapshot();
+    let now = [
+        HITCH_SPENT_US.load(Ordering::Relaxed),
+        HITCH_SPENT_ASKS.load(Ordering::Relaxed),
+        h[0], h[1], h[2], h[3], h[4], h[5], h[6],
+    ];
+    let before = std::mem::replace(&mut *AT.lock().unwrap_or_else(|e| e.into_inner()), now);
+    if since < HITCH_GAP {
+        return;
+    }
+    let n = SAID.fetch_add(1, Ordering::Relaxed);
+    if n >= 100 && n % 10 != 0 {
+        return;
+    }
+    let d = |i: usize| now[i].saturating_sub(before[i]);
+    tracing::info!("hitch: {:.0} ms between presents; meanwhile title threads: {:.0} ms (summed over threads) on {} pipeline asks not made yet ({} pso_waits, {} dropped, {:.0} ms waited); stage objects made meanwhile: {} from blobs ({:.0} ms), {} compiled ({:.0} ms)", since.as_secs_f64() * 1e3, d(0) as f64 / 1e3, d(1), d(3), d(4), d(2) as f64 / 1e3, d(5), d(6) as f64 / 1e3, d(7), d(8) as f64 / 1e3);
+}
+
 /// No drop recorded for this cell yet.
 const NO_DROPPED_FRAME: u64 = u64::MAX;
 
@@ -1039,6 +1115,7 @@ impl PipelineState {
         // Lasting: a dispatch's results are read by later passes, so compute
         // always makes (or waits) inline, unbounded. Telemetry only.
         let started = Instant::now();
+        let _spent = HitchSpent::begin();
         let result = cell.get_or_make(|| use_compute(&c.program, counted));
         self.note_pso_wait(started, "lasting-compute", false, result.is_some());
         result
@@ -1079,6 +1156,7 @@ impl PipelineState {
         }
         let droppable = hitch_cfg().auto && self.is_async_droppable(targets);
         let started = Instant::now();
+        let _spent = HitchSpent::begin();
         let (result, dropped) = if droppable {
             self.graphics_bound_droppable(t, &cell, targets)
         } else {
@@ -4375,6 +4453,19 @@ struct StateObjectDesc {
     subobjects: *const StateSubobject,
 }
 
+
+/// Boot-trace gate (RT-init investigation): `PENGVIN_RT_TRACE` set and not
+/// "0" enables one info line per traced call. Default off: no behavior change.
+fn rt_trace() -> bool {
+    match std::env::var("PENGVIN_RT_TRACE") {
+        Ok(v) => {
+            let v = v.trim();
+            !v.is_empty() && v != "0"
+        }
+        Err(_) => false,
+    }
+}
+
 pub(crate) extern "win64" fn create_state_object(
     _: This,
     desc: *const u8,
@@ -4384,6 +4475,12 @@ pub(crate) extern "win64" fn create_state_object(
     let Some(so) = (unsafe { desc.cast::<StateObjectDesc>().as_ref() }) else {
         return E_INVALIDARG;
     };
+    if rt_trace() {
+        tracing::info!(
+            num_subobjects = so.num_subobjects,
+            "RT_TRACE CreateStateObject entry"
+        );
+    }
     let mut stages = Vec::new();
     if !so.subobjects.is_null() && so.num_subobjects > 0 {
         let subs = unsafe { std::slice::from_raw_parts(so.subobjects, so.num_subobjects as usize) };

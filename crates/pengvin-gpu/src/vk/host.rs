@@ -1,4 +1,5 @@
 use pengvin_shader::HostGfx;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use super::context::{UmFeatures, VkContext};
@@ -132,6 +133,79 @@ pub fn reserve_for(budget: u64) -> u64 {
 /// Copy/slab placement cap: 80% of budget, minus frame-generation room when FG is asked for.
 pub fn copy_cap_for(budget: u64, fg: bool) -> u64 {
     (effective_budget(budget).saturating_mul(4) / 5).saturating_sub(if fg { FG_ROOM_BYTES } else { 0 })
+}
+
+/// Small-card streamed-texture tier (yotikz Y6, `play.rs` `stream_budget`): a card with
+/// less than [`SMALL_CARD_VRAM_BYTES`] of VRAM gets a fixed streamed-texture budget of
+/// [`SMALL_CARD_TEX_BUDGET_MB`] MB, or [`SMALL_CARD_FG_TEX_BUDGET_MB`] MB with frame
+/// generation on, instead of the title's own larger stream budget. The tier is a ceiling
+/// fed into the existing pool governor (`d3d12x::slot_map::DynamicCacheBudget`), never a
+/// parallel cap: that governor still steps onto it with its deadbands and pressure rules.
+/// `PENGVIN_TEX_BUDGET_MB` overrides it on any card (`<mb>`), and `=0` is the kill switch
+/// restoring the legacy governor unchanged; unset/empty is the tier logic, and a card
+/// whose size is unknown (0) gets no tier unless a value was forced.
+pub const SMALL_CARD_VRAM_BYTES: u64 = 10 * 1024 * MIB;
+pub const SMALL_CARD_TEX_BUDGET_MB: u64 = 3000;
+pub const SMALL_CARD_FG_TEX_BUDGET_MB: u64 = 2500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TexBudget {
+    Auto,
+    Legacy,
+    Force(u64),
+}
+
+pub fn tex_budget() -> TexBudget {
+    static CELL: OnceLock<TexBudget> = OnceLock::new();
+    *CELL.get_or_init(|| match std::env::var("PENGVIN_TEX_BUDGET_MB") {
+        Ok(v) => {
+            let v = v.trim().to_ascii_lowercase();
+            if v.is_empty() {
+                TexBudget::Auto
+            } else {
+                match v.parse::<u64>() {
+                    Ok(0) => TexBudget::Legacy,
+                    Ok(mb) => TexBudget::Force(mb.saturating_mul(MIB)),
+                    _ => {
+                        tracing::warn!(value = %v, "PENGVIN_TEX_BUDGET_MB: unrecognised value, using the small-card tier");
+                        TexBudget::Auto
+                    }
+                }
+            }
+        }
+        Err(_) => TexBudget::Auto,
+    })
+}
+
+/// The streamed-texture ceiling for a card of `heap_bytes` VRAM (the device-local heap
+/// size, or sysfs `vram_total` at the governor): the forced value on any card, else the
+/// small-card tier when `heap_bytes` is known and under 10 GiB (`fg` selects 2500 over
+/// 3000), else `None` for the legacy governor.
+pub fn tex_tier_for(heap_bytes: u64, fg: bool, mode: TexBudget) -> Option<u64> {
+    match mode {
+        TexBudget::Legacy => None,
+        TexBudget::Force(cap) => Some(cap),
+        TexBudget::Auto => (heap_bytes > 0 && heap_bytes < SMALL_CARD_VRAM_BYTES)
+            .then_some((if fg { SMALL_CARD_FG_TEX_BUDGET_MB } else { SMALL_CARD_TEX_BUDGET_MB }) * MIB),
+    }
+}
+
+pub fn tex_tier(heap_bytes: u64, fg: bool) -> Option<u64> {
+    tex_tier_for(heap_bytes, fg, tex_budget())
+}
+
+static TEX_TIER_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Logs the tier once, when it first applies (see [`tex_tier`]).
+pub fn log_tex_tier_once(heap_bytes: u64, fg: bool, tier_mb: u64) {
+    if !TEX_TIER_LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            gpu_vram_mb = heap_bytes >> 20,
+            tex_budget_mb = tier_mb,
+            frame_generation = fg,
+            "small-card texture budget tier applies"
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

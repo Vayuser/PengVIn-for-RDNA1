@@ -36,6 +36,191 @@ pub struct Copy {
     pub to: Piece,
 }
 
+/// Disjoint ranges `[from, to)` of one buffer by their start, those that touch
+/// joined. Ported from yotikz `host.rs` (`Spans`, pre-Y2) for the legacy
+/// copy-runs path below.
+#[derive(Default)]
+struct Spans(std::collections::BTreeMap<u64, u64>);
+
+impl Spans {
+    /// Whether one range holds all of `[from, to)`.
+    fn covers(&self, from: u64, to: u64) -> bool {
+        self.0.range(..=from).next_back().is_some_and(|(_, &end)| end >= to)
+    }
+
+    /// Whether a range shares a byte with `[from, to)`.
+    fn meets(&self, from: u64, to: u64) -> bool {
+        self.0.range(..to).next_back().is_some_and(|(_, &end)| end > from)
+    }
+
+    fn add(&mut self, mut from: u64, mut to: u64) {
+        if let Some((&a, &b)) = self.0.range(..=from).next_back()
+            && b >= from
+        {
+            from = a;
+            to = to.max(b);
+        }
+        let inside: Vec<u64> = self.0.range(from..=to).map(|(&a, _)| a).collect();
+        for a in inside {
+            if let Some(b) = self.0.remove(&a) {
+                to = to.max(b);
+            }
+        }
+        self.0.insert(from, to);
+    }
+}
+
+/// `PENGVIN_COPY_RUNS_SGS`: unset (or anything but `0`) runs the sort+sweep
+/// copy-runs path below; `0` is the pre-port in-order path, byte-identical.
+/// Read once.
+fn copy_runs_sgs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| copy_runs_sgs_value(std::env::var("PENGVIN_COPY_RUNS_SGS").ok().as_deref()))
+}
+
+/// The gate's value for an env string (`None`: unset): on unless `0`.
+fn copy_runs_sgs_value(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+/// The copies of `copies` that `run` names, as copy calls: in order of their
+/// destination, a copy that goes on where the one before it ends in both
+/// buffers (the next source bytes into the next destination bytes) is joined
+/// to it. The same bytes go to the same places, in one driver call where there
+/// were several. Each call: its first copy's index in `copies` and its length.
+/// Adapted from yotikz `joined()` (Y2, `10f0735`): there the copies name D3D12
+/// resources; here a [`Copy`]'s destination is its piece (chunk memory +
+/// offset) and its source is the card buffer at `at - origin`, so a
+/// continuation is the piece's memory and offset together with `at`.
+fn joined(copies: &[Copy], run: &[usize]) -> Vec<(usize, u64)> {
+    let mut order = run.to_vec();
+    order.sort_unstable_by_key(|&i| (copies[i].to.memory as usize, copies[i].to.offset, copies[i].at));
+    let mut calls: Vec<(usize, u64)> = Vec::with_capacity(order.len());
+    for i in order {
+        let c = &copies[i];
+        if let Some((first, len)) = calls.last_mut() {
+            let f = &copies[*first];
+            if f.to.memory == c.to.memory
+                && f.to.offset + *len == c.to.offset
+                && f.at + *len == c.at
+            {
+                *len += c.size;
+                continue;
+            }
+        }
+        calls.push((i, c.size));
+    }
+    calls
+}
+
+/// The copies `copies` ((destination key, destination offset, bytes) per
+/// copy), in the order they were taken, as copy runs: indices into `copies`,
+/// in order. The same bytes are the same offsets of the same destination. A
+/// copy all of whose bytes later copies write is left out (those hold later
+/// bytes); a copy that writes a byte an earlier copy of the run writes begins
+/// the next run, which is recorded after it.
+///
+/// Worked out from the copies sorted by place, once (yotikz Y2, `10f0735`): a
+/// copy is kept where it is the last to write some stretch of bytes, and a run
+/// ends before a kept copy that shares a byte with an earlier kept copy of the
+/// run. The same as [`copy_runs_by_spans`]; that one still does a send with an
+/// empty copy, or whose copies overlap so much that the pairs outnumber them
+/// several times.
+fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
+    let n = copies.len();
+    if copies.iter().any(|&(_, _, len)| len == 0) {
+        return copy_runs_by_spans(copies);
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_unstable_by_key(|&i| (copies[i].0, copies[i].1));
+    let groups: Vec<&[usize]> = order.chunk_by(|&a, &b| copies[a].0 == copies[b].0).collect();
+    // Kept: the last writer of a stretch between two of the group's ends.
+    let mut kept = vec![false; n];
+    let mut ends: Vec<u64> = Vec::new();
+    let mut open: std::collections::BinaryHeap<(usize, u64)> = std::collections::BinaryHeap::new();
+    for group in &groups {
+        ends.clear();
+        ends.extend(group.iter().flat_map(|&i| [copies[i].1, copies[i].1 + copies[i].2]));
+        ends.sort_unstable();
+        ends.dedup();
+        open.clear();
+        let mut next = 0;
+        for stretch in ends.windows(2) {
+            while let Some(&i) = group.get(next).filter(|&&i| copies[i].1 <= stretch[0]) {
+                open.push((i, copies[i].1 + copies[i].2));
+                next += 1;
+            }
+            while open.peek().is_some_and(|&(_, end)| end <= stretch[0]) {
+                open.pop();
+            }
+            if let Some(&(i, _)) = open.peek() {
+                kept[i] = true;
+            }
+        }
+    }
+    // For each kept copy, the latest earlier kept copy it shares a byte with.
+    let mut before: Vec<Option<usize>> = vec![None; n];
+    let mut pairs = 0usize;
+    let mut reaching: Vec<(u64, usize)> = Vec::new();
+    for group in &groups {
+        reaching.clear();
+        for &i in group.iter().filter(|&&i| kept[i]) {
+            let (_, at, len) = copies[i];
+            reaching.retain(|&(end, _)| end > at);
+            pairs += reaching.len();
+            for &(_, j) in &reaching {
+                let (first, last) = (i.min(j), i.max(j));
+                before[last] = before[last].max(Some(first));
+            }
+            reaching.push((at + len, i));
+        }
+        if pairs > 4 * n + 4096 {
+            return copy_runs_by_spans(copies);
+        }
+    }
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    let mut start = 0;
+    for i in (0..n).filter(|&i| kept[i]) {
+        if runs.is_empty() || before[i].is_some_and(|j| j >= start) {
+            runs.push(Vec::new());
+            start = i;
+        }
+        if let Some(last) = runs.last_mut() {
+            last.push(i);
+        }
+    }
+    runs
+}
+
+/// [`copy_runs`] with a tree of the bytes written per destination: walked for
+/// every copy, from the last back for what is kept, then from the first for
+/// the runs. The legacy path before Y2 (yotikz pre-`10f0735`).
+fn copy_runs_by_spans(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
+    let mut later: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
+    let mut kept = vec![false; copies.len()];
+    for (i, &(to, at, len)) in copies.iter().enumerate().rev() {
+        let later = later.entry(to).or_default();
+        if !later.covers(at, at + len) {
+            kept[i] = true;
+            later.add(at, at + len);
+        }
+    }
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    let mut run: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
+    for (i, &(to, at, len)) in copies.iter().enumerate().filter(|(i, _)| kept[*i]) {
+        if runs.is_empty() || run.get(&to).is_some_and(|s| s.meets(at, at + len)) {
+            runs.push(Vec::new());
+            run.clear();
+        }
+        run.entry(to).or_default().add(at, at + len);
+        if let Some(last) = runs.last_mut() {
+            last.push(i);
+        }
+    }
+    runs
+}
+
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PoolPage {
     pub pool: u64,
@@ -1231,16 +1416,42 @@ impl VkCard {
             return Err(begun);
         }
         crate::vk::probe::began(cmd, 0);
-        for copy in copies {
-            let Some(&dst) = self.chunks.get(&copy.to.memory) else {
-                return Err(VK_ERROR_MEMORY_MAP_FAILED);
-            };
-            let region = VkBufferCopy {
-                srcOffset: self.offset(copy.at)?,
-                dstOffset: copy.to.offset,
-                size: copy.size,
-            };
-            unsafe { (self.cmd_copy_buffer)(cmd, self.buffer, dst, 1, &region) };
+        if copy_runs_sgs_on() {
+            // Sort+sweep runs, then joined calls (Y2): within a run the
+            // destinations are disjoint, so recording in destination order
+            // writes the same bytes to the same places; runs keep their order
+            // in this one command buffer. A plan's copies name distinct
+            // pieces, so in practice this is one run whose continuations join.
+            let places: Vec<(usize, u64, u64)> = copies
+                .iter()
+                .map(|c| (c.to.memory as usize, c.to.offset, c.size))
+                .collect();
+            for run in copy_runs(&places) {
+                for (first, len) in joined(copies, &run) {
+                    let copy = &copies[first];
+                    let Some(&dst) = self.chunks.get(&copy.to.memory) else {
+                        return Err(VK_ERROR_MEMORY_MAP_FAILED);
+                    };
+                    let region = VkBufferCopy {
+                        srcOffset: self.offset(copy.at)?,
+                        dstOffset: copy.to.offset,
+                        size: len,
+                    };
+                    unsafe { (self.cmd_copy_buffer)(cmd, self.buffer, dst, 1, &region) };
+                }
+            }
+        } else {
+            for copy in copies {
+                let Some(&dst) = self.chunks.get(&copy.to.memory) else {
+                    return Err(VK_ERROR_MEMORY_MAP_FAILED);
+                };
+                let region = VkBufferCopy {
+                    srcOffset: self.offset(copy.at)?,
+                    dstOffset: copy.to.offset,
+                    size: copy.size,
+                };
+                unsafe { (self.cmd_copy_buffer)(cmd, self.buffer, dst, 1, &region) };
+            }
         }
         crate::vk::probe::ending(cmd);
         let ended = unsafe { (self.end_command_buffer)(cmd) };
@@ -3083,5 +3294,69 @@ pub(super) mod tests {
         assert_eq!(card.0.lock().unwrap().waited_for, vec![2]);
         assert_eq!(card.0.lock().unwrap().chunks, 1);
         assert_eq!(arena.counts(), ((CHUNK / PAGE) as usize, 0, 0));
+    }
+
+    /// Places as copy runs take them: a few destinations, mostly in order,
+    /// some touching, some overlapping, nested or repeated (yotikz Y2's fuzz
+    /// generator, for the sort+sweep port).
+    fn place_copies(seed: &mut u64, n: usize, span: u64) -> Vec<(usize, u64, u64)> {
+        let mut next = || {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed
+        };
+        let mut out = Vec::with_capacity(n);
+        let mut at = 0;
+        for _ in 0..n {
+            let to = (next() % 3) as usize * 0x1000;
+            at = match next() % 4 {
+                0 => next() % span,
+                1 => at,
+                _ => at + next() % 64,
+            } % span;
+            out.push((to, at, 1 + next() % 96));
+        }
+        out
+    }
+
+    #[test]
+    fn the_runs_are_those_of_the_tree_of_bytes() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15;
+        for round in 0..4000 {
+            let n = 1 + round % 300;
+            let span = [64, 512, 4096, 1 << 20][round % 4];
+            let c = place_copies(&mut seed, n, span);
+            assert_eq!(copy_runs(&c), copy_runs_by_spans(&c), "copies {c:?}");
+        }
+    }
+
+    #[test]
+    fn a_copy_all_later_ones_write_is_left_out_and_an_overlap_begins_a_run() {
+        let c = [(1, 0, 10), (1, 0, 4), (1, 4, 6), (1, 20, 5), (1, 22, 5), (2, 22, 5)];
+        assert_eq!(copy_runs(&c), vec![vec![1, 2, 3], vec![4, 5]]);
+        assert_eq!(copy_runs_by_spans(&c), vec![vec![1, 2, 3], vec![4, 5]]);
+    }
+
+    #[test]
+    fn joined_merges_only_continuations() {
+        let piece = |memory, offset| Piece { memory, offset };
+        let copies = [
+            Copy { at: 0x1000, size: 0x100, to: piece(7, 0x0) },
+            Copy { at: 0x1100, size: 0x100, to: piece(7, 0x100) },
+            Copy { at: 0x2000, size: 0x50, to: piece(7, 0x300) },
+            Copy { at: 0x1200, size: 0x100, to: piece(9, 0x0) },
+        ];
+        let calls = joined(&copies, &[2, 1, 0, 3]);
+        assert_eq!(calls, vec![(0, 0x200), (2, 0x50), (3, 0x100)]);
+    }
+
+    #[test]
+    fn copy_runs_sgs_gate_defaults_on() {
+        assert!(copy_runs_sgs_value(None));
+        assert!(copy_runs_sgs_value(Some("1")));
+        assert!(copy_runs_sgs_value(Some("off")));
+        assert!(!copy_runs_sgs_value(Some("0")));
+        assert!(!copy_runs_sgs_value(Some(" 0 ")));
     }
 }

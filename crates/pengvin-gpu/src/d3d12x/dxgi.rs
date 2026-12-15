@@ -83,8 +83,37 @@ pub(crate) fn device() -> This {
     &DEVICE
 }
 
+
+/// Boot-trace gate (RT-init investigation): `PENGVIN_RT_TRACE` set and not
+/// "0" enables one info line per traced call. Default off: no behavior change.
+fn rt_trace() -> bool {
+    match std::env::var("PENGVIN_RT_TRACE") {
+        Ok(v) => {
+            let v = v.trim();
+            !v.is_empty() && v != "0"
+        }
+        Err(_) => false,
+    }
+}
+
 fn query(kind: usize, iid: *const Iid, known: &[Iid], found: This, out: *mut This) -> HRESULT {
-    object::answer(kind, iid, object::is(iid, known).then_some(found), out)
+    let answered = object::is(iid, known);
+    let hr = object::answer(kind, iid, answered.then_some(found), out);
+    if rt_trace() {
+        let iid_text = if iid.is_null() {
+            "null".to_string()
+        } else {
+            object::guid_text(unsafe { &*iid })
+        };
+        tracing::info!(
+            kind,
+            iid = %iid_text,
+            outcome = if answered { "answered" } else { "none" },
+            hr = format_args!("{hr:#x}"),
+            "RT_TRACE dxgi QueryInterface"
+        );
+    }
+    hr
 }
 
 fn enumeration_not_found(out: *mut This) -> HRESULT {
@@ -114,6 +143,9 @@ extern "win64" fn adapter_parent(_: This, iid: *const Iid, out: *mut This) -> HR
     query(ADAPTER, iid, &FACTORY_IIDS, &FACTORY_OBJECT, out)
 }
 extern "win64" fn adapter_outputs(_: This, index: u32, out: *mut This) -> HRESULT {
+    if rt_trace() {
+        tracing::info!(index, "RT_TRACE adapter EnumOutputs");
+    }
     if index != 0 {
         return enumeration_not_found(out);
     }
@@ -156,6 +188,18 @@ extern "win64" fn adapter_description(_: This, out: *mut AdapterDescription) -> 
         shared_system_memory: standard,
         luid: [1, 0],
     };
+    if rt_trace() {
+        tracing::info!(
+            vendor = format_args!("{:#x}", description.vendor),
+            device = description.device,
+            subsystem = description.subsystem,
+            revision = description.revision,
+            dedicated_video_memory = description.dedicated_video_memory,
+            dedicated_system_memory = description.dedicated_system_memory,
+            shared_system_memory = description.shared_system_memory,
+            "RT_TRACE adapter_description"
+        );
+    }
     unsafe { out.write(description) };
     S_OK
 }
@@ -164,6 +208,9 @@ extern "win64" fn factory_query(this: This, iid: *const Iid, out: *mut This) -> 
     query(FACTORY, iid, &FACTORY_IIDS, this, out)
 }
 extern "win64" fn factory_adapters(_: This, index: u32, out: *mut This) -> HRESULT {
+    if rt_trace() {
+        tracing::info!(index, "RT_TRACE factory EnumAdapters");
+    }
     if index != 0 {
         return enumeration_not_found(out);
     }

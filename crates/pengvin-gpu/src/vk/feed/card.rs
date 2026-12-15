@@ -1,5 +1,7 @@
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use super::super::context::VkQueueHandle;
 use super::super::ffi::*;
@@ -76,7 +78,23 @@ pub struct On<'a> {
     pub origin: u64,
 }
 
+/// The feed's copies to the card. With `PENGVIN_COPY_THREAD=1` the batches go
+/// on the copy queue's own FIFO thread ([`copy_worker`], spawned on first use
+/// and joined by [`VkCopies::destroy`]); unset/`0` they are recorded and sent
+/// on the submitting thread, exactly as before the port.
 pub struct VkCopies {
+    inner: Arc<Mutex<VkCopiesInner>>,
+    worker: Option<CopyWorker>,
+    /// A batch the worker failed (or its channel went away): later sends are
+    /// refused with `VK_ERROR_DEVICE_LOST` rather than leaving a silent hole
+    /// in the byte order.
+    poisoned: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    /// Spawning the worker failed once: copies stay synchronous for the run.
+    sync_fallback: bool,
+}
+
+struct VkCopiesInner {
     device: VkDevice,
     queue: VkQueueHandle,
     arena: VkBuffer,
@@ -100,13 +118,174 @@ pub struct VkCopies {
     cmd_copy_buffer: PFN_vkCmdCopyBuffer,
     queue_submit2: PFN_vkQueueSubmit2,
     get_semaphore_counter_value: PFN_vkGetSemaphoreCounterValue,
+    wait_semaphores: PFN_vkWaitSemaphores,
 }
 
-// SAFETY: the mapped staging memory is written only under the feed's lock.
-unsafe impl Send for VkCopies {}
+// SAFETY: the mapped staging memory is written only under this mutex (the
+// feed's lock on the synchronous path, the copy worker's lock otherwise).
+unsafe impl Send for VkCopiesInner {}
+
+/// One batch of the feed's copies, handed to the copy queue's thread: the
+/// staged bytes (owned: the feed's batch is dropped once handed over), the
+/// regions into the card buffer, the waits the submission carries, and the
+/// timeline value its signal raises. Jobs are taken in the order given, so
+/// the copy queue's signals rise exactly as on the submitting thread; the
+/// values themselves are still assigned by the feed under its lock (its
+/// `*value + 1` per batch), and a submission told to wait for one may be sent
+/// before the worker signals it, which a timeline semaphore allows.
+struct CopyJob {
+    staged: Vec<u8>,
+    regions: Vec<Region>,
+    waits: Vec<(VkSemaphore, u64)>,
+    signal: u64,
+}
+
+/// The copy queue's thread: `jobs` goes to it once started; the handle is
+/// taken and joined by [`VkCopies::destroy`].
+struct CopyWorker {
+    jobs: std::sync::mpsc::SyncSender<CopyJob>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+/// How many batches may queue ahead of the worker before the submitting
+/// thread blocks on the channel (backpressure in place of the ring's `Wait`
+/// answer, which the feed then never sees): at the 16 MiB batch budget that
+/// bounds queued staged bytes to about 64 MiB.
+const COPY_QUEUE_DEPTH: usize = 4;
+
+/// `PENGVIN_COPY_THREAD`: unset, `0`, or anything but `1` keeps copies on the
+/// submitting thread; `1` sends them on the copy queue's own FIFO thread,
+/// each batch as soon as the feed has staged it, so the queue runs while the
+/// next batch is still being staged (the heapfeed streaming of yotikz Y3,
+/// `38b138d`, at PengVIn's batch granularity: `Batch::staged` is owned per
+/// batch here, where yotikz streamed per copy out of its upload ring).
+/// Read once.
+fn copy_thread_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| copy_thread_value(std::env::var("PENGVIN_COPY_THREAD").ok().as_deref()))
+}
+
+/// The thread gate's value for an env string (`None`: unset): on only for `1`.
+fn copy_thread_value(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
+fn lock_inner(inner: &Mutex<VkCopiesInner>) -> std::sync::MutexGuard<'_, VkCopiesInner> {
+    inner.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Block until `sem` reaches `val`, in bounded waits (no spin-wait hot loop):
+/// each wait blocks in the driver for up to a second, and shutdown is
+/// re-checked between waits so [`VkCopies::destroy`] can end the thread.
+/// False only when shut down before the value was reached.
+fn wait_value(
+    inner: &Mutex<VkCopiesInner>,
+    sem: VkSemaphore,
+    val: u64,
+    shutdown: &AtomicBool,
+) -> bool {
+    let (device, wait_semaphores, counter) = {
+        let inner = lock_inner(inner);
+        (
+            inner.device,
+            inner.wait_semaphores,
+            inner.get_semaphore_counter_value,
+        )
+    };
+    loop {
+        let info = VkSemaphoreWaitInfo {
+            sType: VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            semaphoreCount: 1,
+            pSemaphores: &sem,
+            pValues: &val,
+        };
+        // SAFETY: our device and timeline semaphore.
+        let waited = unsafe { wait_semaphores(device, &info, 1_000_000_000) };
+        if waited == VK_SUCCESS {
+            return true;
+        }
+        let mut reached = 0;
+        if unsafe { counter(device, sem, &mut reached) } == VK_SUCCESS && reached >= val {
+            return true;
+        }
+        if shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+    }
+}
+
+/// The copy queue's thread: batches one after another, in the order given,
+/// until the channel ends. It takes only the copies' own lock, never the
+/// feed's: a flush blocked on the bounded channel holds the feed's lock while
+/// this thread drains the channel independently. A failed batch poisons the
+/// queue and ends the thread; the submitting thread then refuses later
+/// copies instead of silently reordering around the hole.
+fn copy_worker(
+    jobs: std::sync::mpsc::Receiver<CopyJob>,
+    inner: Arc<Mutex<VkCopiesInner>>,
+    poisoned: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+) {
+    while let Ok(job) = jobs.recv() {
+        let result = loop {
+            let sent = lock_inner(&inner).send_now(&job.staged, &job.regions, &job.waits, job.signal);
+            match sent {
+                Ok(SendResult::Ok) => break Ok(()),
+                Ok(SendResult::Wait(sem, val)) => {
+                    if wait_value(&inner, sem, val, &shutdown) {
+                        continue;
+                    }
+                    break Err(VK_ERROR_DEVICE_LOST);
+                }
+                Err(result) => break Err(result),
+            }
+        };
+        if let Err(result) = result {
+            poisoned.store(true, Ordering::Release);
+            tracing::error!(result, signal = job.signal, "vk copies: the copy queue thread failed a batch; later copies are refused");
+            return;
+        }
+    }
+}
+
+/// `PENGVIN_COPY_RUNS_SGS` (see `vk::arena`): unset (or anything but `0`)
+/// joins continuing copies in [`buffer_copies`]; `0` keeps the regions in the
+/// order and count the feed staged them. Read once.
+fn copy_runs_sgs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| copy_runs_sgs_value(std::env::var("PENGVIN_COPY_RUNS_SGS").ok().as_deref()))
+}
+
+/// The gate's value for an env string (`None`: unset): on unless `0`.
+fn copy_runs_sgs_value(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+/// Joined continuations (yotikz Y2 `joined()`, adapted): copies sorted by
+/// destination, a copy that goes on where the previous ends in both buffers
+/// merged into it. A batch's destinations are disjoint (the feed's `stage`
+/// never stages two regions of one copy over the same card bytes), so sorting
+/// cannot change which bytes land where; merging only removes driver calls.
+fn joined_buffer_copies(copies: &mut Vec<VkBufferCopy>) {
+    copies.sort_unstable_by_key(|c| (c.dstOffset, c.srcOffset));
+    let mut merged: Vec<VkBufferCopy> = Vec::with_capacity(copies.len());
+    for c in copies.iter() {
+        if let Some(last) = merged.last_mut()
+            && last.srcOffset + last.size == c.srcOffset
+            && last.dstOffset + last.size == c.dstOffset
+        {
+            last.size += c.size;
+            continue;
+        }
+        merged.push(*c);
+    }
+    *copies = merged;
+}
 
 fn buffer_copies(origin: u64, at: u64, regions: &[Region]) -> Result<Vec<VkBufferCopy>, VkResult> {
-    regions
+    let mut copies: Vec<VkBufferCopy> = regions
         .iter()
         .map(|region| {
             Ok(VkBufferCopy {
@@ -118,7 +297,11 @@ fn buffer_copies(origin: u64, at: u64, regions: &[Region]) -> Result<Vec<VkBuffe
                 size: region.len,
             })
         })
-        .collect()
+        .collect::<Result<Vec<VkBufferCopy>, VkResult>>()?;
+    if copy_runs_sgs_on() {
+        joined_buffer_copies(&mut copies);
+    }
+    Ok(copies)
 }
 
 fn staging_type(memory: &VkPhysicalDeviceMemoryProperties, allowed: u32) -> Option<u32> {
@@ -160,7 +343,7 @@ impl VkCopies {
         if made != VK_SUCCESS {
             return Err(unmade("vkCreateSemaphore", made));
         }
-        let mut copies = Self {
+        let mut copies = VkCopiesInner {
             device,
             queue,
             arena,
@@ -184,8 +367,9 @@ impl VkCopies {
             cmd_copy_buffer: dev.cmd_copy_buffer,
             queue_submit2: dev.queue_submit2,
             get_semaphore_counter_value: dev.get_semaphore_counter_value,
+            wait_semaphores: dev.wait_semaphores,
         };
-        let give_up = |mut copies: Self, call, result| {
+        let give_up = |mut copies: VkCopiesInner, call, result| {
             unsafe { copies.destroy() };
             Err(unmade(call, result))
         };
@@ -246,9 +430,44 @@ impl VkCopies {
         if made != VK_SUCCESS {
             return give_up(copies, "vkCreateCommandPool", made);
         }
-        Ok((copies, clock))
+        Ok((
+            Self {
+                inner: Arc::new(Mutex::new(copies)),
+                worker: None,
+                poisoned: Arc::new(AtomicBool::new(false)),
+                shutdown: Arc::new(AtomicBool::new(false)),
+                sync_fallback: false,
+            },
+            clock,
+        ))
     }
 
+    /// Ends the copy queue's thread, if started, and joins it: the sender is
+    /// dropped so it drains what it was given, and the shutdown flag bounds
+    /// a ring wait it is stuck in.
+    fn stop_worker(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(mut worker) = self.worker.take() {
+            if let Some(handle) = worker.handle.take() {
+                drop(worker);
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// The device still exists, has finished every copy, and is sent no more.
+    /// The copy queue's thread, if started, is ended and joined first.
+    pub unsafe fn destroy(&mut self) {
+        self.stop_worker();
+        // SAFETY: as [`VkCopiesInner::destroy`]; the worker is joined above,
+        // so nothing else touches the inner state.
+        unsafe { lock_inner(&self.inner).destroy() };
+    }
+}
+
+impl VkCopiesInner {
     fn reached(&self) -> Result<u64, VkResult> {
         let mut value = 0;
         let read =
@@ -430,6 +649,72 @@ impl Copies for VkCopies {
         waits: &[(VkSemaphore, u64)],
         signal: u64,
     ) -> Result<SendResult, VkResult> {
+        // Unset/`0`: the synchronous path on this thread, as before the port.
+        if !copy_thread_on() || self.sync_fallback {
+            return lock_inner(&self.inner).send_now(staged, regions, waits, signal);
+        }
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(VK_ERROR_DEVICE_LOST);
+        }
+        if self.worker.is_none() {
+            match self.start_worker() {
+                Ok(()) => {}
+                Err(error) => {
+                    // No thread to be had: stay synchronous for the run,
+                    // said once here rather than per batch.
+                    tracing::warn!(error = %error, "vk copies: no copy queue thread; copies stay on the submitting thread");
+                    self.sync_fallback = true;
+                    return lock_inner(&self.inner).send_now(staged, regions, waits, signal);
+                }
+            }
+        }
+        let job = CopyJob {
+            staged: staged.to_vec(),
+            regions: regions.to_vec(),
+            waits: waits.to_vec(),
+            signal,
+        };
+        match self.worker.as_ref().expect("started above").jobs.send(job) {
+            // The ring's `Wait` answer is the worker's to block on now, not
+            // the feed's: this batch's signal value is handed over in order.
+            Ok(()) => Ok(SendResult::Ok),
+            Err(_) => {
+                self.poisoned.store(true, Ordering::Release);
+                Err(VK_ERROR_DEVICE_LOST)
+            }
+        }
+    }
+}
+
+impl VkCopies {
+    /// Spawns the copy queue's thread on first enabled use. On error
+    /// `worker` stays unset and the caller falls back to the synchronous
+    /// path.
+    fn start_worker(&mut self) -> std::io::Result<()> {
+        let (jobs, given) = std::sync::mpsc::sync_channel(COPY_QUEUE_DEPTH);
+        let inner = self.inner.clone();
+        let poisoned = self.poisoned.clone();
+        let shutdown = self.shutdown.clone();
+        let handle = std::thread::Builder::new()
+            .name("pengvin copy queue".into())
+            .spawn(move || copy_worker(given, inner, poisoned, shutdown))?;
+        tracing::info!("vk copies: batches go on the copy queue thread (PENGVIN_COPY_THREAD=1)");
+        self.worker = Some(CopyWorker {
+            jobs,
+            handle: Some(handle),
+        });
+        Ok(())
+    }
+}
+
+impl VkCopiesInner {
+    fn send_now(
+        &mut self,
+        staged: &[u8],
+        regions: &[Region],
+        waits: &[(VkSemaphore, u64)],
+        signal: u64,
+    ) -> Result<SendResult, VkResult> {
         if self.clock == VK_NULL_HANDLE {
             return Err(VK_ERROR_DEVICE_LOST);
         }
@@ -487,5 +772,53 @@ mod tests {
             buffer_copies(0x40_0000, 0, &[region(0, 0x3f_f000, 0x1000)]).err(),
             Some(VK_ERROR_INITIALIZATION_FAILED)
         );
+    }
+
+    #[test]
+    fn joined_buffer_copies_merge_only_continuations() {
+        let region = |src, dst, size| VkBufferCopy {
+            srcOffset: src,
+            dstOffset: dst,
+            size,
+        };
+        // In destination order: [0]+[1] join, [2] starts after a source gap,
+        // [3]+[4] join. Fed shuffled: sorting by destination restores it.
+        let mut copies = vec![
+            region(0x300, 0x1200, 0x100),
+            region(0x100, 0x1100, 0x100),
+            region(0x80, 0x2080, 0x80),
+            region(0x0, 0x1000, 0x100),
+            region(0x0, 0x2000, 0x80),
+        ];
+        joined_buffer_copies(&mut copies);
+        let got: Vec<(u64, u64, u64)> = copies
+            .iter()
+            .map(|c| (c.srcOffset, c.dstOffset, c.size))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (0x0, 0x1000, 0x200),
+                (0x300, 0x1200, 0x100),
+                (0x0, 0x2000, 0x100),
+            ]
+        );
+    }
+
+    #[test]
+    fn copy_thread_gate_is_opt_in() {
+        assert!(!copy_thread_value(None));
+        assert!(!copy_thread_value(Some("0")));
+        assert!(!copy_thread_value(Some("")));
+        assert!(copy_thread_value(Some("1")));
+        assert!(copy_thread_value(Some(" 1 ")));
+    }
+
+    #[test]
+    fn copy_runs_sgs_gate_defaults_on() {
+        assert!(copy_runs_sgs_value(None));
+        assert!(copy_runs_sgs_value(Some("1")));
+        assert!(!copy_runs_sgs_value(Some("0")));
+        assert!(!copy_runs_sgs_value(Some(" 0 ")));
     }
 }

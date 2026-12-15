@@ -52,7 +52,7 @@ const RAW_DESC_DIM_3D: u32 = 2;
 /// A load or store of device scope: a load misses nothing another dispatch stored.
 const RAW_DESC_FLAG_COHERENT: u32 = 1 << 18;
 
-const _: () = assert!(std::mem::size_of::<Args>() == 88);
+const _: () = assert!(std::mem::size_of::<Args>() == 96);
 
 /// One compute entry under construction.
 pub(super) struct K {
@@ -117,10 +117,10 @@ impl K {
         // level, the most, the points.
         let t_block = b.ty_struct(&[
             t_u32, t_u32, t_u32, t_u32, t_u32, t_u32, t_u32, t_u32, t_u32, t_u32, t_u32, t_u64, t_u64, t_f32, t_f32,
-            t_f32, t_f32, t_u64,
+            t_f32, t_f32, t_u64, t_u64,
         ]);
         b.decorate(t_block, DEC_BLOCK, &[]);
-        for (k, offset) in [0u32, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 68, 72, 76, 80].into_iter().enumerate() {
+        for (k, offset) in [0u32, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 68, 72, 76, 80, 88].into_iter().enumerate() {
             b.member_decorate(t_block, k as u32, DEC_OFFSET, &[offset]);
         }
         let p_block = b.ty_ptr(SC_PUSH_CONSTANT, t_block);
@@ -549,6 +549,12 @@ impl K {
         let at = self.address(at, self.p_mem_v4f);
         let t_v4f = self.t_v4f;
         self.b.op_res(OP_LOAD, t_v4f, &[at, MEM_ACCESS_ALIGNED, 4])
+    }
+
+    pub(super) fn load_f32(&mut self, at: u32) -> u32 {
+        let at = self.address(at, self.p_mem_f32);
+        let t_f32 = self.t_f32;
+        self.b.op_res(OP_LOAD, t_f32, &[at, MEM_ACCESS_ALIGNED, 4])
     }
 
     pub(super) fn store_v4f(&mut self, at: u32, value: u32) {

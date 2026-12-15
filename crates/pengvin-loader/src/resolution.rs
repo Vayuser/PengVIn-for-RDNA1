@@ -437,7 +437,15 @@ pub(crate) fn fsr4_mask_code() -> Vec<(&'static Site, Vec<u8>)> {
     FSR_MASKS.iter().map(|site| (site, [&site.bytes[..6], &[0x00]].concat())).collect()
 }
 
-/// The constructor's store at +0x144 sets +0x146 (auto exposure) to 1; writing 0 there makes FidelityFX take the title's own exposure texture (flags 0x09 instead of 0x29).
+/// Whether the title's FidelityFX auto exposure stays as the title set it (upstream behaviour): `PENGVIN_FSR_AUTO_EXPOSURE` unset or anything but `"0"`. `"0"` restores the legacy patch below, which writes 0 to the title's auto-exposure store so FidelityFX takes the title's own exposure texture instead.
+pub(crate) fn fsr_auto_exposure() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("PENGVIN_FSR_AUTO_EXPOSURE").map_or(true, |v| v.trim() != "0")
+    })
+}
+
+/// The constructor's store at +0x144 sets +0x146 (auto exposure) to 1; writing 0 there makes FidelityFX take the title's own exposure texture (flags 0x09 instead of 0x29). Applied only in the legacy mode above.
 pub(crate) const FSR_AUTO_EXPOSURE: Site = Site {
     at: 0x56d9cdc,
     what: "FidelityFX's auto exposure",
@@ -472,7 +480,9 @@ pub(crate) fn fsr4_code(preset: Fsr4Preset) -> Vec<(&'static Site, Vec<u8>)> {
 pub unsafe fn apply_fsr4(base: usize, size: usize, preset: Fsr4Preset) -> bool {
     let mut sites = fsr4_code(preset);
     sites.extend(fsr4_mask_code());
-    sites.push(fsr4_exposure_code());
+    if !fsr_auto_exposure() {
+        sites.push(fsr4_exposure_code());
+    }
     for (site, _) in &sites {
         // SAFETY: the caller's promise.
         let found = unsafe { matches(base, size, site) };
@@ -491,9 +501,14 @@ pub unsafe fn apply_fsr4(base: usize, size: usize, preset: Fsr4Preset) -> bool {
         }
     }
     println!(
-        "fsr4: the title's FidelityFX upscaler, {} ({:.3} of the output), with the title's exposure and its reactive and transparency masks",
+        "fsr4: the title's FidelityFX upscaler, {} ({:.3} of the output), {}its reactive and transparency masks",
         preset.name(),
         preset.scale(),
+        if fsr_auto_exposure() {
+            "with its auto exposure and "
+        } else {
+            "with the title's exposure and "
+        },
     );
     true
 }

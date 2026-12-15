@@ -261,8 +261,17 @@ impl DynamicCacheBudget {
         pools_resident: u64,
         sample: crate::d3d12x::accounts::BudgetSample,
     ) -> u64 {
+        // Y6 small-card tier (see `vk::host::tex_tier`): frame generation is known here by
+        // `vk::framegen::wanted()` (the title asked for it, or AMD's DLL serves it), the
+        // same signal `copy_cap_for` uses. The tier only lowers `max_cap` below; the
+        // governor's reserve, deficit, deadband and step rules still decide the cap.
+        let fg = crate::vk::framegen::wanted();
+        let tex_tier = crate::vk::host::tex_tier(sample.vram_total, fg);
+        if let Some(tier) = tex_tier {
+            crate::vk::host::log_tex_tier_once(sample.vram_total, fg, tier >> 20);
+        }
         if sample.vram_total == 0 {
-            self.cap = DEFAULT_CACHE_CAP;
+            self.cap = tex_tier.map_or(DEFAULT_CACHE_CAP, |tier| DEFAULT_CACHE_CAP.min(tier));
             return self.cap;
         }
         let pools_resident = pools_resident.max(pools_used);
@@ -276,6 +285,11 @@ impl DynamicCacheBudget {
         } else {
             (sample.vram_total / 2).max(DEFAULT_CACHE_CAP)
         };
+        // The tier is a ceiling, never a floor: a card already under it keeps its cap.
+        let max_cap = tex_tier.map_or(max_cap, |tier| max_cap.min(tier));
+        // A forced/FG tier can sit under the pressured floor; lower the floor with the
+        // ceiling so no clamp below sees `min > max`.
+        let min_cap_pressured = min_cap_pressured.min(max_cap);
         let min_cap_calm = (sample.vram_total / 2)
             .clamp(min_cap_pressured, DEFAULT_CACHE_CAP)
             .min(max_cap);
@@ -3441,18 +3455,70 @@ impl SlotMap {
                 let chunk_ok = crate::d3d12x::crumbs::peek(at, &mut chunk_buf[..chunk_len]);
 
                 if chunk_ok {
-                    resolve_cache.sync(crate::d3d12x::release_slots::view_gens());
+                    let slots_in_chunk = chunk_len / SLOT as usize;
+                    let parts = if par_look_enabled() {
+                        (slots_in_chunk / 512).clamp(1, 4)
+                    } else {
+                        1
+                    };
+                    let gens = crate::d3d12x::release_slots::view_gens();
+                    resolve_cache.sync(gens);
                     resolved.clear();
-                    for b in chunk_buf[..chunk_len].chunks_exact(SLOT as usize) {
-                        let words = words_of(b);
-                        let slot = if !could_name(&words) {
-                            None
-                        } else {
-                            resolve_cache
-                                .resolve(&words)
-                                .map(|(va, image, first)| Slot { va, image, first })
-                        };
-                        resolved.push(slot);
+                    if parts == 1 {
+                        for b in chunk_buf[..chunk_len].chunks_exact(SLOT as usize) {
+                            let words = words_of(b);
+                            let slot = if !could_name(&words) {
+                                None
+                            } else {
+                                resolve_cache
+                                    .resolve(&words)
+                                    .map(|(va, image, first)| Slot { va, image, first })
+                            };
+                            resolved.push(slot);
+                        }
+                    } else {
+                        // Y1 (yotikz `look_at_slots`, adapted): the generation
+                        // pair is read here, on this thread; each part then
+                        // resolves its slots with a cache of its own, synced to
+                        // those generations. Parts join in slot order, so
+                        // `resolved` is what the serial loop above produced.
+                        fn look_part(bytes: &[u8], gens: (u64, u64)) -> Vec<Option<Slot>> {
+                            let mut cache = ResolveCache::default();
+                            cache.sync(gens);
+                            let mut out = Vec::with_capacity(bytes.len() / SLOT as usize);
+                            for b in bytes.chunks_exact(SLOT as usize) {
+                                let words = words_of(b);
+                                out.push(if !could_name(&words) {
+                                    None
+                                } else {
+                                    cache
+                                        .resolve(&words)
+                                        .map(|(va, image, first)| Slot { va, image, first })
+                                });
+                            }
+                            out
+                        }
+                        let per_part = slots_in_chunk.div_ceil(parts);
+                        let bytes = &chunk_buf[..slots_in_chunk * SLOT as usize];
+                        std::thread::scope(|s| {
+                            let mut rest = Vec::new();
+                            let mut lo = per_part;
+                            while lo < slots_in_chunk {
+                                let hi = (lo + per_part).min(slots_in_chunk);
+                                let part = &bytes[lo * SLOT as usize..hi * SLOT as usize];
+                                rest.push(s.spawn(move || look_part(part, gens)));
+                                lo = hi;
+                            }
+                            resolved.extend(look_part(
+                                &bytes[..per_part.min(slots_in_chunk) * SLOT as usize],
+                                gens,
+                            ));
+                            for part in rest {
+                                resolved.extend(
+                                    part.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+                                );
+                            }
+                        });
                     }
                 }
 
@@ -3984,6 +4050,14 @@ fn looks() {
         }
         std::thread::park_timeout(wake.saturating_duration_since(Instant::now()));
     }
+}
+
+/// Whether a rescan's slot look spreads over threads (`PENGVIN_PAR_LOOK`, yotikz Y1
+/// `look_at_slots` adapted): unset, or any value but `0` once trimmed, is on; `0` is
+/// off, and the serial look then runs exactly as before.
+fn par_look_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PENGVIN_PAR_LOOK").map_or(true, |v| v.trim() != "0"))
 }
 
 fn rescan() -> bool {

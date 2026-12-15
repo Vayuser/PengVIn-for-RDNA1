@@ -32,6 +32,15 @@ const UPSCALE_VERSION: u64 = 0x1_000b;
 const UPSCALER_API_VERSION: u32 = 0x0100_1002;
 const VK_BACKEND_SDK: u64 = 0x0100_0003;
 const AUTO_EXPOSURE: u32 = 1 << 5;
+
+/// Whether the title's FidelityFX auto exposure is kept as the title set it (upstream `larp-gpu` FSR passes `title.flags` and `pre_exposure` through unchanged): `PENGVIN_FSR_AUTO_EXPOSURE` unset or anything but `"0"`. `"0"` restores the legacy PengVIn strip of `AUTO_EXPOSURE` at context creation and the `x9.6/1024` pre-exposure rescale in `effective_pre_exposure`.
+fn fsr_auto_exposure() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("PENGVIN_FSR_AUTO_EXPOSURE").map_or(true, |v| v.trim() != "0")
+    })
+}
+
 const COMMON: u32 = 1 << 0;
 const UNORDERED_ACCESS: u32 = 1 << 1;
 
@@ -406,8 +415,12 @@ extern "win64" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header,
     let mut upscale = Box::new(CreateUpscale {
         header: Header { kind: CREATE_UPSCALE, next: &raw mut backend.header },
         message: Some(message),
-        // The title passes pre-exposure and no exposure image: deriving exposure from our non-finite colour can black out FSR 4 (#766).
-        flags: if fsr4 { title.flags & !AUTO_EXPOSURE } else { title.flags },
+        // Legacy only (`PENGVIN_FSR_AUTO_EXPOSURE=0`): the title passes pre-exposure and no exposure image: deriving exposure from our non-finite colour can black out FSR 4 (#766). Otherwise the title's flags pass through (upstream).
+        flags: if fsr4 && !fsr_auto_exposure() {
+            title.flags & !AUTO_EXPOSURE
+        } else {
+            title.flags
+        },
         ..title
     });
     // SAFETY: a chain of our own, alive until the context is destroyed.
@@ -565,7 +578,8 @@ const FFX_EXPOSED_COLOUR_DIVISOR: f32 = 9.6;
 const TITLE_EXPOSURE_PRE_SCALE: f32 = FFX_EXPOSED_COLOUR_DIVISOR / TITLE_EXPOSURE_EV_OFFSET;
 
 fn effective_pre_exposure(title_pre_exposure: f32, has_exposure_texture: bool) -> f32 {
-    if !has_exposure_texture {
+    // Upstream passes `pre_exposure` through when auto exposure is kept; the legacy rescale below applies only with `PENGVIN_FSR_AUTO_EXPOSURE=0`.
+    if fsr_auto_exposure() || !has_exposure_texture {
         return title_pre_exposure;
     }
     let base = if title_pre_exposure.is_finite() && title_pre_exposure > 0.0 {

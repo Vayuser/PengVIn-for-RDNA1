@@ -215,6 +215,19 @@ pub(crate) fn newer() -> bool {
     NEWER.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+
+/// Boot-trace gate (RT-init investigation): `PENGVIN_RT_TRACE` set and not
+/// "0" enables one info line per traced call. Default off: no behavior change.
+fn rt_trace() -> bool {
+    match std::env::var("PENGVIN_RT_TRACE") {
+        Ok(v) => {
+            let v = v.trim();
+            !v.is_empty() && v != "0"
+        }
+        Err(_) => false,
+    }
+}
+
 extern "win64" fn query_interface(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = if is_device(iid) {
         Some(this)
@@ -223,7 +236,21 @@ extern "win64" fn query_interface(this: This, iid: *const Iid, out: *mut This) -
     } else {
         None
     };
-    object::answer(object::DEVICE, iid, found, out)
+    let hr = object::answer(object::DEVICE, iid, found, out);
+    if rt_trace() {
+        let iid_text = if iid.is_null() {
+            "null".to_string()
+        } else {
+            guid_text(unsafe { &*iid })
+        };
+        tracing::info!(
+            iid = %iid_text,
+            outcome = if found.is_some() { "answered" } else { "none" },
+            hr = format_args!("{hr:#x}"),
+            "RT_TRACE device QueryInterface"
+        );
+    }
+    hr
 }
 
 #[repr(C)]

@@ -257,9 +257,24 @@ pub(crate) struct LoweringCtx<'a> {
 
 /// A no-LDS group can span two CUs on RADV and a barrier wait leaves stale CU L0/K$ lines (GFX12 defaults to CU scope):
 /// classes that may carry data between waves take device cache scope (`RAW_DESC_FLAG_COHERENT` / `Volatile`).
+/// Using LDS no longer drops that semantics: skin/SSS-style compute touches global/UAV memory
+/// around `s_barrier` while also using LDS, and a workgroup-memory-only barrier there raced
+/// the stores of other waves (`PENGVIN_WAVE_FMINMAX=0` restores the legacy LDS drop).
 fn resource_barrier_memory(cfg: &Cfg, opts: &ShaderOptions, workgroup: [u32; 3]) -> u32 {
+    resource_barrier_memory_gated(cfg, opts, workgroup, super::reduce::wave_fminmax_enabled())
+}
+
+fn resource_barrier_memory_gated(
+    cfg: &Cfg,
+    opts: &ShaderOptions,
+    workgroup: [u32; 3],
+    wave_fminmax: bool,
+) -> u32 {
     let wave = if opts.wave64 { 64 } else { 32 };
-    if opts.stage != ShaderStage::Compute || cfg.uses_lds || workgroup.iter().product::<u32>() <= wave {
+    if opts.stage != ShaderStage::Compute
+        || (cfg.uses_lds && !wave_fminmax)
+        || workgroup.iter().product::<u32>() <= wave
+    {
         return 0;
     }
     let (mut reads, mut writes, mut barrier) = (0, 0, false);
@@ -5617,4 +5632,72 @@ fn split_places(link: Option<&super::psin::Linked>, param: u8) -> Vec<u32> {
 
 fn half_split_places(link: Option<&super::psin::Linked>, param: u8) -> Vec<[u32; 2]> {
     link.map(|l| l.half_splits.iter().filter(|((p, _), _)| *p == param).map(|(_, &locs)| locs).collect()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::spirv::cfg::{BasicBlock, Cfg, Terminator};
+    use crate::spirv::ops::MEM_SEM_UNIFORM_MEMORY;
+    use crate::spirv::{ShaderOptions, ShaderStage};
+
+    fn cfg_with(words: &[u32], uses_lds: bool) -> Cfg {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let insts = crate::gfx10::decode(&bytes).expect("decodes");
+        Cfg {
+            blocks: vec![BasicBlock {
+                id: 0,
+                offset: 0,
+                insts,
+                term: Terminator::End,
+            }],
+            offset_to_block: std::collections::HashMap::new(),
+            modifies_exec: false,
+            uses_dynamic_vgprs: false,
+            uses_lds,
+            uses_scratch: false,
+            max_vgpr: 0,
+            max_sgpr: 0,
+            read_sgprs: [false; 128],
+            read_vgprs: [false; 256],
+            live_in_sgprs: [false; 106],
+        }
+    }
+
+    #[test]
+    fn lds_compute_barrier_keeps_uav_memory_semantics_when_wave_fminmax_enabled() {
+        // buffer_store_dword, ds_write_b32 (LDS), s_barrier, buffer_load_dword: the buffer
+        // exchange across the barrier must keep its uniform-memory semantics with LDS in use.
+        let words: [u32; 8] = [
+            0xE070_2000, 0x8001_0201, 0xD834_0000, 0x0000_0203, 0xBF8A_0000, 0xE030_2000,
+            0x8001_0000, 0xBF81_0000,
+        ];
+        let opts = ShaderOptions {
+            stage: ShaderStage::Compute,
+            wave64: true,
+            ..ShaderOptions::default()
+        };
+        let lds = cfg_with(&words, true);
+        assert_eq!(
+            super::resource_barrier_memory_gated(&lds, &opts, [128, 1, 1], true),
+            MEM_SEM_UNIFORM_MEMORY
+        );
+        // Legacy (`PENGVIN_WAVE_FMINMAX=0`): the LDS drop returned no barrier memory at all.
+        assert_eq!(
+            super::resource_barrier_memory_gated(&lds, &opts, [128, 1, 1], false),
+            0
+        );
+        // A single wave64 still needs no cross-wave device scope.
+        assert_eq!(
+            super::resource_barrier_memory_gated(&lds, &opts, [64, 1, 1], true),
+            0
+        );
+        // The no-LDS path is unchanged in both modes.
+        let no_lds = cfg_with(&words, false);
+        for enabled in [false, true] {
+            assert_eq!(
+                super::resource_barrier_memory_gated(&no_lds, &opts, [128, 1, 1], enabled),
+                MEM_SEM_UNIFORM_MEMORY
+            );
+        }
+    }
 }

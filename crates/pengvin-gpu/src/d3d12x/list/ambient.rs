@@ -9,6 +9,18 @@ use crate::d3d12x::{RootLayout, RootLocation, crumbs};
 use crate::object::This;
 use pengvin_shader::native::{ResourceType, RootType};
 
+/// Boot-trace gate (RT-init investigation): `PENGVIN_RT_TRACE` set and not
+/// "0" enables trace lines. Default off: no behavior change.
+fn rt_trace() -> bool {
+    match std::env::var("PENGVIN_RT_TRACE") {
+        Ok(v) => {
+            let v = v.trim();
+            !v.is_empty() && v != "0"
+        }
+        Err(_) => false,
+    }
+}
+
 /// VA-consumer tracer state (env-gated PENGVIN_VA_TRACE): last
 /// TemporalResolve output VAs, per-cycle logged binding keys, and the
 /// first-consumer dump flag (reset on each Resolve dispatch).
@@ -102,6 +114,147 @@ impl CommandList {
             return;
         };
         let (level, most) = ambient::light();
+        // Depth view for the v2 passes: resolved from the Resolve program's own
+        // depth places before any pass is recorded, so `depth_on()` and the baked
+        // with_depth emission settle on the first frame. Off (v2 stand-in not
+        // raising/bounding): no call, depth_at stays 0 - byte-identical legacy.
+        let depth_at = if role == Some(Role::Resolve) && (ambient::raising() || ambient::bound_only()) {
+            let layout = self.compute_layout.as_deref();
+            let depth_words = layout
+                .and_then(|layout| self.ambient_param_table(layout, ambient::DEPTH.0 as usize))
+                .and_then(|table| self.ambient_words(table, ambient::DEPTH.1));
+            let true_words = if ambient::true_depth() {
+                layout
+                    .and_then(|layout| self.ambient_param_table(layout, ambient::TRUE_DEPTH.0 as usize))
+                    .and_then(|table| self.ambient_words(table, ambient::TRUE_DEPTH.1))
+            } else {
+                None
+            };
+            // Direct places first (TRUE_DEPTH precedence kept, as resolve_depth_view
+            // applies it); only when neither fits, search the program's SRV tables
+            // for the depth plane beside the stencil plane (Leonida's companion).
+            let direct = if ambient::true_depth() {
+                true_words
+                    .as_ref()
+                    .filter(|w| ambient::depth_fits(w, view.width, view.height).is_some())
+                    .map(|w| *w)
+                    .or_else(|| depth_words.filter(|w| ambient::depth_fits(w, view.width, view.height).is_some()))
+            } else {
+                depth_words.filter(|w| ambient::depth_fits(w, view.width, view.height).is_some())
+            };
+            let chosen = direct.or_else(|| {
+                let stencil_words = depth_words?;
+                let Some(crate::d3d12x::crumbs::Shaders::Compute(program)) = pso.shaders() else {
+                    return None;
+                };
+                let mut candidates: Vec<[u32; 8]> = Vec::new();
+                for res in program
+                    .used
+                    .iter()
+                    .filter(|r| r.kind == ResourceType::Srv && r.root == RootType::Table)
+                {
+                    let Some(table) = self.ambient_word_table(res.user_data as usize) else {
+                        continue;
+                    };
+                    let views = (u32::from(res.dwords) / 8).max(1);
+                    for i in 0..views {
+                        let offset = res.table_offset_dwords + i * 8;
+                        if offset == ambient::DEPTH.1 && res.slot == ambient::DEPTH.0 {
+                            continue;
+                        }
+                        if let Some(w) = self.ambient_words(table, offset) {
+                            candidates.push(w);
+                        }
+                    }
+                }
+                let found = ambient::companion_depth(&stencil_words, candidates.clone(), view.width, view.height);
+                if rt_trace() {
+                    static SAID_SEARCH: std::sync::Once = std::sync::Once::new();
+                    SAID_SEARCH.call_once(|| {
+                        let stencil_info = ambient::parse_record_raw(&stencil_words)
+                            .map(|(v, _)| format!("va={:#x} dxgi={} {}x{}", v.va, v.dxgi, v.width, v.height))
+                            .unwrap_or_else(|| "unparseable".to_string());
+                        let mut parts: Vec<String> = Vec::new();
+                        for (j, w) in candidates.iter().take(8).enumerate() {
+                            match ambient::parse_record_raw(w) {
+                                Some((v, _)) => parts.push(format!(
+                                    "[{j}] va={:#x} dxgi={} {}x{} ok={} size={}",
+                                    v.va,
+                                    v.dxgi,
+                                    v.width,
+                                    v.height,
+                                    ambient::depth_fits(w, view.width, view.height).is_some(),
+                                    (v.width, v.height) == (view.width, view.height)
+                                )),
+                                None => parts.push(format!("[{j}] unparseable")),
+                            }
+                        }
+                        tracing::info!(
+                            "RT_TRACE companion search: scanned={} stencil({}) chosen={} candidates: {}",
+                            candidates.len(),
+                            stencil_info,
+                            found.is_some(),
+                            parts.join(" | ")
+                        );
+                        // Record-word evidence: stencil + every size-matching candidate.
+                        let rec = |label: &str, w: &[u32; 8]| {
+                            match ambient::parse_record_raw(w) {
+                                Some((v, code)) => tracing::info!(
+                                    "RT_TRACE record {}: va={:#x} dxgi={} code={} {}x{} words01={:08x} {:08x} va_end4={:#x} va_end8={:#x}",
+                                    label,
+                                    v.va,
+                                    v.dxgi,
+                                    code,
+                                    v.width,
+                                    v.height,
+                                    w[0],
+                                    w[1],
+                                    v.va + u64::from(v.width) * u64::from(v.height) * 4,
+                                    v.va + u64::from(v.width) * u64::from(v.height) * 8
+                                ),
+                                None => tracing::info!(
+                                    "RT_TRACE record {}: unparseable words01={:08x} {:08x}",
+                                    label,
+                                    w[0],
+                                    w[1]
+                                ),
+                            }
+                        };
+                        rec("stencil", &stencil_words);
+                        for (j, w) in candidates.iter().enumerate() {
+                            if ambient::parse_record_raw(w)
+                                .is_some_and(|(v, _)| (v.width, v.height) == (view.width, view.height))
+                            {
+                                rec(&format!("cand{j}"), w);
+                            }
+                        }
+                    });
+                }
+                let (words, _view) = found?;
+                static SAID_COMPANION: std::sync::Once = std::sync::Once::new();
+                SAID_COMPANION.call_once(|| {
+                    tracing::info!("AMBIENT: the indirect light's stand-in reads the depth plane beside the stencil plane");
+                });
+                Some(words)
+            });
+            match chosen {
+                Some(words) => match ambient::resolve_depth_view(&words, None, view.width, view.height) {
+                    ambient::DepthView::Real(resolved) => resolved.va,
+                    ambient::DepthView::Stencil => 0,
+                },
+                None => match ambient::resolve_depth_view(
+                    &depth_words.unwrap_or([0; 8]),
+                    true_words.as_ref(),
+                    view.width,
+                    view.height,
+                ) {
+                    ambient::DepthView::Real(resolved) => resolved.va,
+                    ambient::DepthView::Stencil => 0,
+                },
+            }
+        } else {
+            0
+        };
         let args = Args {
             sharp: words,
             width: view.width,
@@ -114,6 +267,7 @@ impl CommandList {
             level,
             most,
             points: ambient::POINTS_AT as u64,
+            depth_at,
         };
         // What the title's program wrote is complete before the passes read it, and what they wrote
         // before anything of the title's reads it.
@@ -586,6 +740,7 @@ impl CommandList {
             level,
             most,
             points: ambient::POINTS_AT as u64,
+            depth_at: 0,
         };
         let seq = VA_GRAB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if seq > 1009 {
@@ -1153,6 +1308,7 @@ impl CommandList {
             level: 0.0,
             most: 0.0,
             points: ambient::POINTS_AT as u64,
+            depth_at: 0,
         };
         self.quiesce();
         barriers::emit(
