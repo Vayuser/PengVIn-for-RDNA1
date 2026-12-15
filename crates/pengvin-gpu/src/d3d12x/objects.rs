@@ -74,6 +74,12 @@ pub(crate) fn object_key(
     *hasher.finalize().as_bytes()
 }
 
+/// Translator epoch salted into the SPIR-V cache key: bump whenever
+/// translator semantics change in a way that must not reuse stored
+/// translations. Epoch 1 = post-b1278da exec-dst direct store; entries
+/// keyed before the bump miss because their keys lack this salt.
+pub(crate) const TRANSLATOR_EPOCH: u32 = 1;
+
 pub(crate) fn spirv_object_key(
     words: &[u32],
     stage: u32,
@@ -83,6 +89,7 @@ pub(crate) fn spirv_object_key(
 ) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"d33-spirv-object");
+    hasher.update(&TRANSLATOR_EPOCH.to_le_bytes());
     for &word in words {
         hasher.update(&word.to_le_bytes());
     }
@@ -715,5 +722,28 @@ mod tests {
         assert_eq!(got.iter().filter(|(_, how)| *how == Made::Registry).count(), 7);
         assert!(got.iter().all(|(object, _)| Arc::ptr_eq(object, &got[0].0)));
         assert_eq!(registry.len(), 1);
+    }
+
+    #[test]
+    fn spirv_object_key_salts_the_translator_epoch() {
+        // Same shader words + options: the key must not collide with either
+        // neighbouring epoch, so entries stored before an epoch bump miss.
+        let words: [u32; 4] = [0x0723_0203, 0x0001_0000, 0x0008_0000, 0x0000_0027];
+        let keyed = |epoch: u32| {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"d33-spirv-object");
+            hasher.update(&epoch.to_le_bytes());
+            for &word in &words {
+                hasher.update(&word.to_le_bytes());
+            }
+            for word in [VS, PS, 0, 0] {
+                hasher.update(&word.to_le_bytes());
+            }
+            *hasher.finalize().as_bytes()
+        };
+        let actual = spirv_object_key(&words, VS, PS, 0, None);
+        assert_eq!(actual, keyed(TRANSLATOR_EPOCH));
+        assert_ne!(actual, keyed(TRANSLATOR_EPOCH.wrapping_add(1)));
+        assert_ne!(actual, keyed(TRANSLATOR_EPOCH.wrapping_sub(1)));
     }
 }
