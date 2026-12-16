@@ -8,7 +8,7 @@ use super::spv::*;
 use super::{CELLS, CX, CY, PX, PY};
 use crate::vk::retile::spv::{
     DIM_2D, DIM_3D, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_IADD, OP_IMUL, OP_ISUB, OP_LOOP_MERGE, OP_PHI,
-    OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN,
+    OP_SHIFT_RIGHT_LOGICAL, OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN,
 };
 
 /// Where sample `s` of five along an axis falls in `size` texels, from the cell `cell` of `cells`:
@@ -189,6 +189,9 @@ pub(super) fn keep() -> Vec<u32> {
         let coord = k.construct(k.t_v2u, &[px, py]);
         let texel = k.read(image, coord);
         let light = k.xyz(texel);
+        // Leonida parity (S4): negative radiance counts as no light, clamped
+        // before the luma cap below (the wild/Inf handling after it is unchanged).
+        let light = k.glsl(k.t_v3f, GLSL_FMAX, &[light, nothing]);
         // A sample that is no number or an infinity is no light.
         let wild = k.wild(light);
         let light = k.select(k.t_v3f, wild, nothing, light);
@@ -792,7 +795,7 @@ pub(super) fn gather(with_depth: bool) -> Vec<u32> {
 /// real normal, and shaded in creases by `open` (strength `strength`, radius `radius` metres,
 /// `ambient::shade`): the raise and the floor alike are times `open`. All of it off, the face
 /// toward the eye and the constant denominator stand, as they always have.
-pub(super) fn raise(bound_only: bool, hold: f32, floor: f32, no_ray: bool, with_depth: bool, strength: f32, radius: f32) -> Vec<u32> {
+pub(super) fn raise(bound_only: bool, _hold: f32, floor: f32, no_ray: bool, with_depth: bool, strength: f32, radius: f32) -> Vec<u32> {
     let mut k = K::new([8, 8, 1], DIM_2D);
     let x = k.gid(0);
     let y = k.gid(1);
@@ -804,6 +807,65 @@ pub(super) fn raise(bound_only: bool, hold: f32, floor: f32, no_ray: bool, with_
     let merge = k.block(outside);
     k.leave();
     k.label(merge);
+    // S4 seen() probe (diagnostic, Raise only): sampled threads (rows at
+    // height>>3 and height>>1, cols at width>>3 steps, at most 16 slots)
+    // duplicate the seen() raw-descriptor depth load and store
+    // float4(raw, z_m, px, py) to the readback slots after the cells
+    // (ambient::PROBE_AT). Baked only with depth; seen() logic untouched.
+    if with_depth {
+        let tyu = k.t_u32;
+        let tyf = k.t_f32;
+        let c0 = k.c(0);
+        let c1 = k.c(1);
+        let c3 = k.c(3);
+        let c8 = k.c(8);
+        let h3 = k.i_bin(OP_SHIFT_RIGHT_LOGICAL, tyu, height, c3);
+        let h1 = k.i_bin(OP_SHIFT_RIGHT_LOGICAL, tyu, height, c1);
+        let step = k.i_bin(OP_SHIFT_RIGHT_LOGICAL, tyu, width, c3);
+        let on_lo = k.cmp(OP_I_EQUAL, k.t_bool, y, h3);
+        let on_hi = k.cmp(OP_I_EQUAL, k.t_bool, y, h1);
+        let on_row = k.either(on_lo, on_hi);
+        let row_idx = k.select(tyu, on_hi, c1, c0);
+        let mut col_idx = c8;
+        let step_zero = k.cmp(OP_I_EQUAL, k.t_bool, step, c0);
+        let mut col_hit = step_zero;
+        for ci in 1..=7u32 {
+            let cci = k.c(ci);
+            let cim1 = k.c(ci - 1);
+            let cx = k.i_bin(OP_IMUL, tyu, step, cci);
+            let hit = k.cmp(OP_I_EQUAL, k.t_bool, x, cx);
+            col_idx = k.select(tyu, hit, cim1, col_idx);
+            col_hit = k.either(col_hit, hit);
+        }
+        let sampled = k.select(k.t_bool, on_row, col_hit, step_zero);
+        let probe_merge = k.block(sampled);
+        let mut desc = [0u32; 8];
+        for (i, word) in desc.iter_mut().enumerate() {
+            *word = k.arg_u32(19 + i as u32);
+        }
+        let pimage = k.construct(k.t_v8u, &desc);
+        let coord = k.construct(k.t_v2u, &[x, y]);
+        let texel = k.read(pimage, coord);
+        let draw = k.part(tyf, texel, 0);
+        let eps = k.f(1e-6);
+        let dmax = k.max(tyf, draw, eps);
+        let near01 = k.f(0.1);
+        let far1000 = k.f(1000.0);
+        let zraw = k.f_bin(OP_F_DIV, tyf, near01, dmax);
+        let z_m = k.min(tyf, zraw, far1000);
+        let slot = k.i_bin(OP_IMUL, tyu, row_idx, c8);
+        let slot = k.i_bin(OP_IADD, tyu, slot, col_idx);
+        let after = k.c(CELLS + 1);
+        let index = k.i_bin(OP_IADD, tyu, after, slot);
+        let cells = k.arg_u64(11);
+        let at = k.offset(cells, index, 16);
+        let px_f = k.u_to_f(x);
+        let py_f = k.u_to_f(y);
+        let value = k.construct(k.t_v4f, &[draw, z_m, px_f, py_f]);
+        k.store_v4f(at, value);
+        k.leave();
+        k.label(probe_merge);
+    }
     let half = k.f(0.5);
     let one = k.f(1.0);
     let right = k.u_to_f(x);
@@ -1105,15 +1167,11 @@ pub(super) fn raise(bound_only: bool, hold: f32, floor: f32, no_ray: bool, with_
     };
     // S4: no 0.2 blend toward the room mean (sky-mean bleed); the no-ray
     // hold toward the capped room light above stays as the reference has it.
-    let found = if no_ray {
-        let zero3 = k.splat(none);
-        let found_pos = k.glsl(k.t_v3f, GLSL_FMAX, &[found, zero3]);
-        let room_light = k.min(k.t_v3f, room_clean, found_pos);
-        let hold_f = k.f(hold);
-        k.mix(found, room_light, hold_f)
-    } else {
-        found
-    };
+    // Leonida parity (S4): unconditional lerp toward the room mean (the
+    // reference raise), then level/open below as before. room_clean is the
+    // sanitised mean on the no-ray path and the raw kept mean else.
+    let fifth_mix = k.f(0.2);
+    let found = k.mix(found, room_clean, fifth_mix);
     let level = k.arg_f32(15);
     let found = k.scaled(found, level);
     // Shaded in its creases, where depth was had (the reference's `* level * open`).
@@ -1204,27 +1262,35 @@ pub(super) fn raise(bound_only: bool, hold: f32, floor: f32, no_ray: bool, with_
     // No more than `most` times the estimate's light. Without rays (v2): colour for colour, at
     // `min(most, 1.5)` of the estimate — the leftover sky and stale tiles are channel-bright
     // where the light cannot be; `found` is never under 0 here, as it was sanitised above.
-    let was = if no_ray {
+    // Leonida parity (S4): one luma-scalar cap on both paths (no per-channel
+    // cap, no gain overwrite): bound ramps 1 to most over fresh seconds of
+    // room age. PengVIn stores age as the 1.0 validity word (mean pass), not
+    // seconds since a jump, so fresh=1.0 in those units makes
+    // saturate(age/fresh)=1 when settled and bound resolves to most (the
+    // reference fresh default 0 also resolves to most). Polarity checked:
+    // age 1.0 in PengVIn means measured-and-settled, never freshly jumped.
+    let was = {
+        let tyf = k.t_f32;
         let most = k.arg_f32(16);
-        let tyf = k.t_f32;
-        let one5 = k.f(1.5);
-        let ceiling = k.min(tyf, most, one5);
-        let tyf = k.t_f32;
+        let age = k.part(tyf, kept, 3);
+        let fresh = k.f(1.0);
+        let ratio = k.f_bin(OP_F_DIV, tyf, age, fresh);
         let zero_f = k.f(0.0);
-        let ceiling = k.max(tyf, ceiling, zero_f);
-        let cap_vec = k.scaled(found, ceiling);
-        k.glsl(k.t_v3f, GLSL_FMIN, &[was, cap_vec])
-    } else {
-        let most = k.arg_f32(16);
+        let one_f = k.f(1.0);
+        let ratio = k.max(tyf, ratio, zero_f);
+        let ratio = k.min(tyf, ratio, one_f);
+        let most_minus_one = k.f_bin(OP_F_SUB, tyf, most, one_f);
+        let ramp = k.f_bin(OP_F_MUL, tyf, ratio, most_minus_one);
+        let bound = k.f_bin(OP_F_ADD, tyf, one_f, ramp);
         let top = k.luma(found);
-        let top = k.f_bin(OP_F_MUL, k.t_f32, top, most);
+        let top = k.f_bin(OP_F_MUL, tyf, top, bound);
         let tiny = k.f(1e-6);
-        let top = k.max(k.t_f32, top, tiny);
+        let top = k.max(tyf, top, tiny);
         let has = k.luma(was);
-        let under = k.max(k.t_f32, has, tiny);
-        let scale = k.f_bin(OP_F_DIV, k.t_f32, top, under);
+        let under = k.max(tyf, has, tiny);
+        let scale = k.f_bin(OP_F_DIV, tyf, top, under);
         let over_top = k.cmp(OP_F_ORD_GREATER_THAN, k.t_bool, one, scale);
-        let scale = k.select(k.t_f32, over_top, scale, one);
+        let scale = k.select(tyf, over_top, scale, one);
         k.scaled(was, scale)
     };
     // Near surfaces (every one here, as far as the pass can tell) take the larger of the two, or
@@ -1233,10 +1299,10 @@ pub(super) fn raise(bound_only: bool, hold: f32, floor: f32, no_ray: bool, with_
     // (`gain_combined`): its chroma kept, its light raised toward the estimate; black leftover
     // keeps the larger-of fallback above, here inside that call. Off, this is that larger-of
     // alone, instruction for instruction as it was.
+    // Store (Leonida parity): bound-only keeps the capped leftover; raise
+    // stores the larger of capped leftover and estimate on every path.
     let out = if bound_only {
         was
-    } else if super::v2() {
-        gain_combined(&mut k, was, found, room_clean, no_ray, ambient_gain())
     } else {
         k.glsl(k.t_v3f, GLSL_FMAX, &[was, found])
     };

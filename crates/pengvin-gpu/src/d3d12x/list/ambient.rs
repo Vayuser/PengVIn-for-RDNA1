@@ -272,7 +272,43 @@ impl CommandList {
                     depth_sharp[4], depth_sharp[5], depth_sharp[6], depth_sharp[7]
                 );
             } else if hits % 1000 == 0 {
-                tracing::info!("AMBIENT depth_sharp real hits: {hits}");
+                tracing::info!("AMBIENT depth_sharp real records (Resolve dispatches with real depth bound): {hits}");
+            }
+            if hits == 64 {
+                // S4 seen() probe readback (once): slots sampled by Raise threads.
+                let mut raw = [0u8; 256];
+                if crumbs::peek(ambient::PROBE_AT as u64, &mut raw) {
+                    let mut pass = 0u32;
+                    let mut zero = 0u32;
+                    let mut garbage = 0u32;
+                    let mut unwritten = 0u32;
+                    let mut samples = Vec::new();
+                    for slot in 0..16 {
+                        let words: [u32; 4] = std::array::from_fn(|i| u32::from_le_bytes(raw[slot * 16 + i * 4..slot * 16 + i * 4 + 4].try_into().unwrap()));
+                        if words.iter().all(|&x| x == 0x7fc0_0000) {
+                            unwritten += 1;
+                            continue;
+                        }
+                        let f: [f32; 4] = std::array::from_fn(|i| f32::from_bits(words[i]));
+                        let (raw_d, z_m, px, py) = (f[0], f[1], f[2], f[3]);
+                        let cls = if raw_d == 0.0 {
+                            zero += 1;
+                            "zero"
+                        } else if raw_d.is_nan() || raw_d.is_infinite() || !(0.0..=1.0).contains(&raw_d) || !z_m.is_finite() || !(0.5..=25.0).contains(&z_m) {
+                            garbage += 1;
+                            "garbage"
+                        } else {
+                            pass += 1;
+                            "pass"
+                        };
+                        if samples.len() < 4 {
+                            samples.push(format!("slot{slot}={cls} raw={raw_d} z={z_m} at=({px},{py})"));
+                        }
+                    }
+                    tracing::info!("AMBIENT depth probe readback (hit 64 snapshot): pass={pass} zero={zero} garbage={garbage} unwritten={unwritten} samples: {}", samples.join(" "));
+                } else {
+                    tracing::warn!("AMBIENT depth probe readback: peek failed");
+                }
             }
         }
         let args = Args {

@@ -77,6 +77,12 @@ pub(crate) const POINTS_AT: usize = CELLS_AT + (2 << 20);
 /// Where a buffer is copied out: 48 MiB, three floats a texel of 1920 x 1080 and more. The second
 /// half holds the copy made after the passes.
 pub(crate) const GRAB_AT: usize = CELLS_AT + CELL_BYTES;
+/// S4 depth probe readback: 16 float4 slots right after the cells entries
+/// (CELLS + 1 entries), inside the CELL_BYTES reservation and before
+/// POINTS_AT. Aborted at start() if it ever stops fitting there.
+pub(crate) const PROBE_AT: usize = CELLS_AT + (CELLS as usize + 1) * 16;
+pub(crate) const PROBE_BYTES: usize = 256;
+const _: () = assert!(CELLS_AT + (CELLS as usize + 1) * 16 + 256 <= POINTS_AT);
 /// Run18b probe ring (env-gated): after GRAB block (48MiB), 4MiB, no overlap.
 pub(crate) const R18B_RING_AT: usize = CELLS_AT + CELL_BYTES + (48 << 20);
 pub(crate) const R18B_RING_BYTES: usize = 4 << 20;
@@ -497,7 +503,7 @@ fn set() -> Option<Arc<Set>> {
             air,
             alpha,
             light: at(3, 0.8),
-            most: at(4, 2.0),
+            most: at(4, 4.0),
             spec_share,
             spec_sky,
             dump: std::env::var_os("PENGVIN_AMBIENT_DUMP").map(Into::into),
@@ -719,6 +725,15 @@ pub(crate) fn start() {
             return;
         }
         unsafe { std::ptr::write_bytes(CELLS_AT as *mut u8, 0, CELL_BYTES) };
+        // S4 depth probe slots: NaN sentinel so unwritten slots read back as
+        // such. Aborted here (warned) if the slots stop fitting before POINTS_AT.
+        if PROBE_AT + PROBE_BYTES <= POINTS_AT {
+            for i in 0..(PROBE_BYTES / 4) {
+                unsafe { (PROBE_AT as *mut u32).add(i).write(0x7fc0_0000); }
+            }
+        } else {
+            tracing::warn!("AMBIENT: depth probe readback does not fit before POINTS_AT; probe disabled");
+        }
         lock(&WAITING).get_or_insert_with(Default::default);
         tracing::info!(
             reflect = set.reflect,
