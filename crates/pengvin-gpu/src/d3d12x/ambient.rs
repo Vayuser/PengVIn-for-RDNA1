@@ -232,7 +232,7 @@ pub(crate) fn depth_view_ok(dxgi: u32, width: u32, height: u32, image_w: u32, im
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum DepthView {
     Stencil,
-    Real(View),
+    Real(View, [u32; 8]),
 }
 
 static DEPTH_VIEW: RwLock<Option<DepthView>> = RwLock::new(None);
@@ -249,7 +249,7 @@ pub(crate) fn ambient_depth_enabled() -> bool {
 
 pub(crate) fn depth_on() -> bool {
     ambient_depth_enabled()
-        && read(&DEPTH_VIEW).as_ref().is_some_and(|view| matches!(view, DepthView::Real(_)))
+        && read(&DEPTH_VIEW).as_ref().is_some_and(|view| matches!(view, DepthView::Real(_, _)))
 }
 
 /// Whether this record names a depth plane of the image's size (see [`depth_view_ok`]).
@@ -318,16 +318,16 @@ pub(crate) fn resolve_depth_view(
     image_w: u32,
     image_h: u32,
 ) -> DepthView {
-    let fits = |words: &[u32; 8]| depth_fits(words, image_w, image_h);
+    let fits = |words: &[u32; 8]| depth_fits(words, image_w, image_h).map(|view| (view, *words));
     let from_true = true_depth().then(|| true_words.and_then(fits)).flatten();
-    let resolved = if let Some(view) = from_true {
+    let resolved = if let Some((view, words)) = from_true {
         static SAID: OnceLock<()> = OnceLock::new();
         SAID.get_or_init(|| {
             tracing::info!("AMBIENT: the stand-in reads depth at table offset 688 (PENGVIN_AMBIENT_TRUE_DEPTH=1)");
         });
-        DepthView::Real(view)
-    } else if let Some(view) = fits(depth_words) {
-        DepthView::Real(view)
+        DepthView::Real(view, words)
+    } else if let Some((view, words)) = fits(depth_words) {
+        DepthView::Real(view, words)
     } else {
         static SAID: OnceLock<()> = OnceLock::new();
         SAID.get_or_init(|| {
@@ -1009,6 +1009,10 @@ pub(crate) struct Args {
     /// The resolved depth view's address (0 = stencil fallback / unresolved):
     /// the passes read depth texels from it when `with_depth` was baked in.
     pub depth_at: u64,
+    /// The resolved depth view record, raw words (w0..w7 as the title wrote
+    /// them): the passes read depth texels through a raw-descriptor load on
+    /// this record, never through a raw address.
+    pub depth_sharp: [u32; 8],
 }
 
 /// The passes. Each is built once for every role it runs for.
@@ -1422,7 +1426,7 @@ mod tests {
         words[1] = (code << 20) | (((1920u32 - 1) & 0x3) << 30);
         words[2] = (((1920u32 - 1) >> 2) & 0xFFF) | (((1080u32 - 1) & 0x3FFF) << 14);
         let got = resolve_depth_view(&words, None, 1920, 1080);
-        assert!(matches!(got, DepthView::Real(v) if v.va == va), "{got:?}");
+        assert!(matches!(got, DepthView::Real(v, _) if v.va == va), "{got:?}");
         assert!(depth_on());
         // Wrong size -> stencil fallback, depth off again.
         let mut small = words;
@@ -1493,6 +1497,89 @@ mod tests {
         // AMD 22 fits as a direct depth record; AMD 5 (stencil) does not.
         assert!(depth_fits(&companion, 1920, 1080).is_some());
         assert!(depth_fits(&stencil, 1920, 1080).is_none());
+    }
+
+    /// S4: Args layout (128B, depth_sharp at 96) and the depth passes validate
+    /// with OpIEqual typed bool (the seen() is_zero compare), both variants.
+    #[test]
+    fn args_layout_and_depth_pass_spirv_validate() {
+        assert_eq!(std::mem::size_of::<Args>(), 128);
+        assert_eq!(std::mem::offset_of!(Args, depth_at), 88);
+        assert_eq!(std::mem::offset_of!(Args, depth_sharp), 96);
+        fn spirv_val(words: &[u32]) {
+            use std::io::Write;
+            use std::process::{Command, Stdio};
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let mut child = match Command::new("spirv-val")
+                .args(["--target-env", "vulkan1.3", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(&bytes).unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            // Stock spirv-val rejects the non-standard RADV.raw_desc import
+            // every ambient pass carries; that one error is expected here
+            // (the patched driver accepts it), anything else is a failure.
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let errs: Vec<&str> = stderr.lines().filter(|l| l.contains("error:")).collect();
+            assert!(
+                out.status.success() || (!errs.is_empty() && errs.iter().all(|l| l.contains("RADV.raw_desc"))),
+                "spirv-val failed:
+{stderr}"
+            );
+        }
+        fn assert_iequal_bool(words: &[u32]) {
+            let mut bool_ids = Vec::new();
+            let mut i = 5;
+            while i < words.len() {
+                let word = words[i];
+                let (op, wc) = (word & 0xFFFF, (word >> 16) as usize);
+                assert!(wc > 0 && i + wc <= words.len(), "walk desync at {i}");
+                if op == 20 {
+                    bool_ids.push(words[i + 1]);
+                }
+                i += wc;
+            }
+            assert!(!bool_ids.is_empty(), "no OpTypeBool in module");
+            // Vector compares legitimately return vec-of-bool.
+            let mut i = 5;
+            while i < words.len() {
+                let word = words[i];
+                let (op, wc) = (word & 0xFFFF, (word >> 16) as usize);
+                if op == 23 && bool_ids.contains(&words[i + 2]) {
+                    bool_ids.push(words[i + 1]);
+                }
+                i += wc;
+            }
+            let mut i = 5;
+            let mut seen_iequal = false;
+            while i < words.len() {
+                let word = words[i];
+                let (op, wc) = (word & 0xFFFF, (word >> 16) as usize);
+                if op == u32::from(super::spv::OP_I_EQUAL) {
+                    seen_iequal = true;
+                    assert!(bool_ids.contains(&words[i + 1]), "OpIEqual result type is not bool");
+                }
+                i += wc;
+            }
+            assert!(seen_iequal, "no OpIEqual in module");
+        }
+        for with_depth in [true, false] {
+            let raised = super::passes::raise(false, 0.45, 0.15, true, with_depth, 1.0, 0.6);
+            spirv_val(&raised);
+            assert_iequal_bool(&raised);
+        }
+        for with_depth in [true, false] {
+            spirv_val(&super::passes::place(with_depth));
+            spirv_val(&super::passes::gather(with_depth));
+        }
     }
 
     /// Every pass's SPIR-V is written where `PENGVIN_AMBIENT_SPV` names, to be checked by `spirv-val`.

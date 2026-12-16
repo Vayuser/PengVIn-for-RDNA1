@@ -52,7 +52,7 @@ const RAW_DESC_DIM_3D: u32 = 2;
 /// A load or store of device scope: a load misses nothing another dispatch stored.
 const RAW_DESC_FLAG_COHERENT: u32 = 1 << 18;
 
-const _: () = assert!(std::mem::size_of::<Args>() == 96);
+const _: () = assert!(std::mem::size_of::<Args>() == 128);
 
 /// One compute entry under construction.
 pub(super) struct K {
@@ -73,7 +73,7 @@ pub(super) struct K {
     pub(super) p_pc_f32: u32,
     t_void: u32,
     t_v4i: u32,
-    t_v8u: u32,
+    pub(super) t_v8u: u32,
     p_mem_u32: u32,
     p_mem_f32: u32,
     p_mem_v4f: u32,
@@ -117,10 +117,10 @@ impl K {
         // level, the most, the points.
         let t_block = b.ty_struct(&[
             t_u32, t_u32, t_u32, t_u32, t_u32, t_u32, t_u32, t_u32, t_u32, t_u32, t_u32, t_u64, t_u64, t_f32, t_f32,
-            t_f32, t_f32, t_u64, t_u64,
+            t_f32, t_f32, t_u64, t_u64, t_u32, t_u32, t_u32, t_u32, t_u32, t_u32, t_u32, t_u32,
         ]);
         b.decorate(t_block, DEC_BLOCK, &[]);
-        for (k, offset) in [0u32, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 68, 72, 76, 80, 88].into_iter().enumerate() {
+        for (k, offset) in [0u32, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 68, 72, 76, 80, 88, 96, 100, 104, 108, 112, 116, 120, 124].into_iter().enumerate() {
             b.member_decorate(t_block, k as u32, DEC_OFFSET, &[offset]);
         }
         let p_block = b.ty_ptr(SC_PUSH_CONSTANT, t_block);

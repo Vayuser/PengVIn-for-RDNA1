@@ -595,17 +595,23 @@ fn seen(k: &mut K, x: u32, y: u32, width: u32, height: u32, across: u32, down: u
     // plane); a zero address (stencil fallback) keeps every point at the far plane.
     let z = if with_depth {
         let tyf = k.t_f32;
-        let tyu = k.t_u32;
         let tyu64 = k.t_u64;
         let va = k.arg_u64(18);
-        let cells = k.arg_u64(11);
         let zero64 = k.u64c(0);
-        let is_zero = k.cmp(OP_I_EQUAL, tyu64, va, zero64);
-        let va_safe = k.select(tyu64, is_zero, cells, va);
-        let idx0 = k.i_bin(OP_IMUL, tyu, y, width);
-        let idx = k.i_bin(OP_IADD, tyu, idx0, x);
-        let at = k.offset(va_safe, idx, 4);
-        let d = k.load_f32(at);
+        let is_zero = k.cmp(OP_I_EQUAL, k.t_bool, va, zero64);
+        // Depth texel through a raw-descriptor load (RADV.raw_desc UAV_LOAD)
+        // on the raw depth record (depth_sharp members 19..26), at the
+        // image-scaled texel (px, py) this grid point stands for; .x holds
+        // the depth copy. A zero depth_at (stencil fallback) selects far
+        // below, whatever the load answers for the zero record.
+        let mut desc = [0u32; 8];
+        for (i, word) in desc.iter_mut().enumerate() {
+            *word = k.arg_u32(19 + i as u32);
+        }
+        let image = k.construct(k.t_v8u, &desc);
+        let coord = k.construct(k.t_v2u, &[px, py]);
+        let texel = k.read(image, coord);
+        let d = k.part(tyf, texel, 0);
         let near = k.f(0.1);
         let eps = k.f(1e-7);
         let dmax = k.max(tyf, d, eps);

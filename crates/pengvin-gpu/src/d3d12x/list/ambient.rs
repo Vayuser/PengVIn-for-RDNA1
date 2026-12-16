@@ -118,6 +118,7 @@ impl CommandList {
         // depth places before any pass is recorded, so `depth_on()` and the baked
         // with_depth emission settle on the first frame. Off (v2 stand-in not
         // raising/bounding): no call, depth_at stays 0 - byte-identical legacy.
+        let mut depth_sharp = [0u32; 8];
         let depth_at = if role == Some(Role::Resolve) && (ambient::raising() || ambient::bound_only()) {
             let layout = self.compute_layout.as_deref();
             let depth_words = layout
@@ -239,7 +240,10 @@ impl CommandList {
             });
             match chosen {
                 Some(words) => match ambient::resolve_depth_view(&words, None, view.width, view.height) {
-                    ambient::DepthView::Real(resolved) => resolved.va,
+                    ambient::DepthView::Real(resolved, sharp) => {
+                        depth_sharp = sharp;
+                        resolved.va
+                    }
                     ambient::DepthView::Stencil => 0,
                 },
                 None => match ambient::resolve_depth_view(
@@ -248,13 +252,29 @@ impl CommandList {
                     view.width,
                     view.height,
                 ) {
-                    ambient::DepthView::Real(resolved) => resolved.va,
+                    ambient::DepthView::Real(resolved, sharp) => {
+                        depth_sharp = sharp;
+                        resolved.va
+                    }
                     ambient::DepthView::Stencil => 0,
                 },
             }
         } else {
             0
         };
+        if depth_at != 0 {
+            static DEPTH_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let hits = DEPTH_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if hits == 1 {
+                tracing::info!(
+                    "AMBIENT depth_sharp first real hit w0..w7: {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} (depth_at={depth_at:#x})",
+                    depth_sharp[0], depth_sharp[1], depth_sharp[2], depth_sharp[3],
+                    depth_sharp[4], depth_sharp[5], depth_sharp[6], depth_sharp[7]
+                );
+            } else if hits % 1000 == 0 {
+                tracing::info!("AMBIENT depth_sharp real hits: {hits}");
+            }
+        }
         let args = Args {
             sharp: words,
             width: view.width,
@@ -268,6 +288,7 @@ impl CommandList {
             most,
             points: ambient::POINTS_AT as u64,
             depth_at,
+            depth_sharp,
         };
         // What the title's program wrote is complete before the passes read it, and what they wrote
         // before anything of the title's reads it.
@@ -741,6 +762,7 @@ impl CommandList {
             most,
             points: ambient::POINTS_AT as u64,
             depth_at: 0,
+            depth_sharp: [0; 8],
         };
         let seq = VA_GRAB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if seq > 1009 {
@@ -1309,6 +1331,7 @@ impl CommandList {
             most: 0.0,
             points: ambient::POINTS_AT as u64,
             depth_at: 0,
+            depth_sharp: [0; 8],
         };
         self.quiesce();
         barriers::emit(
