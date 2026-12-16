@@ -144,10 +144,19 @@ pub(super) fn build_image_view_key(
     let fixed = |lod: f32| (lod * 256.0) as u64;
     let clamp = view.filter(|_| !uav).map_or(0.0, srv_min_lod);
     let last = base_mip.saturating_add(mip_count.max(1) - 1);
-    if fixed(clamp) > fixed(last as f32) {
-        return None;
+    // A MinLOD clamp past the last mip (common on single-mip streaming SRVs)
+    // must not null the view: clamp to the last level instead. Returning
+    // None here silently published a null descriptor, dropping whole
+    // inputs (e.g. deferred GI into the tonemap) with no log line.
+    let clamped = clamp.min(last as f32);
+    if clamped < clamp {
+        static CLAMPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let times = CLAMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if times.is_power_of_two() {
+            tracing::warn!(clamp, last, times, "srv minLOD clamped to last mip instead of null view");
+        }
     }
-    let min_lod = if fixed(clamp) > fixed(base_mip as f32) { (fixed(clamp) as f32 / 256.0).to_bits() } else { 0 };
+    let min_lod = if fixed(clamped) > fixed(base_mip as f32) { (fixed(clamped) as f32 / 256.0).to_bits() } else { 0 };
     Some(ImageViewKey {
         dxgi_format: if dxgi_fmt == 0 { res.format } else { dxgi_fmt },
         view_type,
@@ -836,6 +845,27 @@ mod plane_slice_tests {
         assert!(sk_0.is_stencil());
         assert_eq!(sk_arr.plane_slice, 1);
         assert!(sk_arr.is_stencil());
+    }
+
+
+    #[test]
+    fn srv_minlod_clamp_past_last_mip_clamps_instead_of_nulling_the_view() {
+        // Single-mip resource, Texture2D SRV (view type 4) whose MinLOD word
+        // (v[7] for type 4) is 2.0: previously build_image_view_key returned
+        // None and publish_image silently published a null descriptor.
+        let res = depth_stencil_res(50);
+        let mut srv = [50u32, 4, DEFAULT_MAPPING, 0, 0, 1, 0, 0, 0, 0];
+        srv[7] = 2.0f32.to_bits();
+        let key = build_image_view_key(&res, Some(&srv), false).expect("clamp past last mip must clamp, not null");
+        assert_eq!(key.min_lod, 0);
+        // Multi-mip: clamp 10.0 lands on the last level (3.0).
+        let mut res4 = depth_stencil_res(50);
+        res4.mip_levels = 4;
+        let mut srv4 = srv;
+        srv4[7] = 10.0f32.to_bits();
+        srv4[5] = u32::MAX;
+        let key4 = build_image_view_key(&res4, Some(&srv4), false).expect("clamp past last mip must clamp, not null");
+        assert_eq!(key4.min_lod, 3.0f32.to_bits());
     }
 
     #[test]

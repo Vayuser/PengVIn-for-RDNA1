@@ -208,10 +208,15 @@ mod tests {
             v.key.min_lod, 0,
             "a clamp below the first level shown clamps nothing"
         );
+        // A clamp past the last level shown clamps to it (it does not
+        // refuse the view): the key below is the clamped minLOD (S4 fix -
+        // returning None here silently nulled whole inputs downstream).
+        let v = handle_view(decode(&tex, &view_2d(2, 3, 6.0, h), false));
+        assert_eq!(v.shows(), (2, 5));
         assert_eq!(
-            decode(&tex, &view_2d(2, 3, 6.0, h), false).refused(),
-            Some(Refused::Levels),
-            "a clamp past the last level shown"
+            f32::from_bits(v.key.min_lod),
+            4.0,
+            "a clamp past the last level shown clamps to the last level"
         );
     }
 
