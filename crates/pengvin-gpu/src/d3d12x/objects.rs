@@ -1,7 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use pengvin_probe::{Condvar, Mutex};
 
@@ -75,11 +73,19 @@ pub(crate) fn object_key(
     *hasher.finalize().as_bytes()
 }
 
-/// Translator epoch salted into the SPIR-V cache key: bump whenever
-/// translator semantics change in a way that must not reuse stored
-/// translations. Epoch 1 = post-b1278da exec-dst direct store; entries
-/// keyed before the bump miss because their keys lack this salt.
-pub(crate) const TRANSLATOR_EPOCH: u32 = 1;
+fn hash_spirv(hasher: &mut blake3::Hasher, words: &[u32]) {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: u32 has no padding. The byte slice covers exactly the borrowed words
+        // and is only read during this update.
+        let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), size_of_val(words)) };
+        hasher.update(bytes);
+    }
+    #[cfg(target_endian = "big")]
+    for word in words {
+        hasher.update(&word.to_le_bytes());
+    }
+}
 
 pub(crate) fn spirv_object_key(
     words: &[u32],
@@ -90,10 +96,7 @@ pub(crate) fn spirv_object_key(
 ) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"d33-spirv-object");
-    hasher.update(&TRANSLATOR_EPOCH.to_le_bytes());
-    for &word in words {
-        hasher.update(&word.to_le_bytes());
-    }
+    hash_spirv(&mut hasher, words);
     for word in [stage, next_stage, flags, required_subgroup_size.unwrap_or(0)] {
         hasher.update(&word.to_le_bytes());
     }
@@ -199,15 +202,6 @@ pub(crate) enum Made {
     Compiled,
 }
 
-/// A bounded wait (`get_or_make_until`) gave up before the object was made: the caller
-/// (the title-thread hitch policy in `pipeline.rs`) drops this draw and retries next
-/// frame. Distinct from a creation failure, which is final for the run.
-pub(crate) const NOT_READY: &str = "not ready: frame wait budget exhausted";
-
-pub(crate) fn is_not_ready(err: &str) -> bool {
-    err == NOT_READY
-}
-
 enum Slot<T> {
     Making,
     Made(Weak<T>),
@@ -239,22 +233,13 @@ impl<T> Drop for Claim<'_, T> {
     }
 }
 
-impl Slots<StageObject> {
+impl<T> Slots<T> {
     fn new() -> Self {
         Self { slots: Mutex::new(HashMap::new()), changed: Condvar::new() }
     }
 
     fn len(&self) -> usize {
         self.slots.lock().unwrap_or_else(|e| e.into_inner()).len()
-    }
-
-    /// The made object for `key`, if it is already made: never waits, never makes.
-    pub(crate) fn peek(&self, key: &[u8; 32]) -> Option<Arc<StageObject>> {
-        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        match slots.get(key) {
-            Some(Slot::Made(object)) => object.upgrade(),
-            _ => None,
-        }
     }
 
     fn forget(&self, key: &[u8; 32]) {
@@ -267,22 +252,9 @@ impl Slots<StageObject> {
     fn get_or_make(
         &self,
         key: [u8; 32],
-        stage: u32,
-        make: impl FnOnce() -> Result<(VkShaderEXT, Made, Option<[u8; 32]>), String>,
-    ) -> Result<(Arc<StageObject>, Made), String> {
-        self.get_or_make_until(key, stage, make, None)
-    }
-
-    /// `get_or_make` with an optional deadline on waiting for another maker: on
-    /// expiry the waiter returns `NOT_READY` (the maker is unaffected and still
-    /// publishes its object). The maker itself always runs to completion.
-    fn get_or_make_until(
-        &self,
-        key: [u8; 32],
-        stage: u32,
-        make: impl FnOnce() -> Result<(VkShaderEXT, Made, Option<[u8; 32]>), String>,
-        deadline: Option<Instant>,
-    ) -> Result<(Arc<StageObject>, Made), String> {
+        #[cfg_attr(not(test), allow(unused_variables))] registry: &Registry,
+        make: impl FnOnce() -> Result<(Arc<T>, Made), String>,
+    ) -> Result<(Arc<T>, Made), String> {
         {
             let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             loop {
@@ -295,27 +267,8 @@ impl Slots<StageObject> {
                     }
                     Some(Slot::Making) => {
                         #[cfg(test)]
-                        {
-                            self.waiting.fetch_add(1, Ordering::SeqCst);
-                            self.parked.notify_all();
-                        }
-                        let expired = matches!(deadline, Some(d) if Instant::now() >= d);
-                        if expired {
-                            #[cfg(test)]
-                            self.waiting.fetch_sub(1, Ordering::SeqCst);
-                            return Err(NOT_READY.into());
-                        }
-                        slots = match deadline {
-                            Some(d) => {
-                                let remaining = d.saturating_duration_since(Instant::now());
-                                let (waiting, _timed_out) = self
-                                    .changed
-                                    .wait_timeout(slots, remaining)
-                                    .unwrap_or_else(|e| e.into_inner());
-                                waiting
-                            }
-                            None => self.changed.wait(slots).unwrap_or_else(|e| e.into_inner()),
-                        };
+                        registry.waits(1);
+                        slots = self.changed.wait(slots).unwrap_or_else(|e| e.into_inner());
                         #[cfg(test)]
                         registry.waits(-1);
                     }
@@ -457,19 +410,6 @@ pub(crate) fn stage(
     stage_in(Registry::global(), vk, input, stored, stored_spirv, translate)
 }
 
-/// `stage` with a deadline on waiting for another maker (`NOT_READY` on expiry):
-/// only the title-thread hitch path passes one.
-pub(crate) fn stage_bounded(
-    vk: &backend::VkBackend,
-    input: &StageInput,
-    stored: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
-    stored_spirv: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
-    translate: &dyn Fn() -> Arc<Result<Vec<u32>, String>>,
-    deadline: Option<Instant>,
-) -> Result<(Arc<StageObject>, Made), String> {
-    stage_in_until(Registry::global(), vk, input, stored, stored_spirv, translate, deadline)
-}
-
 fn first_refusal(key: &[u8; 32]) -> bool {
     static SAID: std::sync::LazyLock<pengvin_probe::Mutex<std::collections::HashSet<[u8; 32]>>> =
         std::sync::LazyLock::new(Default::default);
@@ -484,21 +424,9 @@ fn stage_in(
     stored_spirv: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
     translate: &dyn Fn() -> Arc<Result<Vec<u32>, String>>,
 ) -> Result<(Arc<StageObject>, Made), String> {
-    stage_in_until(registry, maker, input, stored, stored_spirv, translate, None)
-}
-
-fn stage_in_until(
-    registry: &Arc<Registry>,
-    maker: &dyn Maker,
-    input: &StageInput,
-    stored: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
-    stored_spirv: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
-    translate: &dyn Fn() -> Arc<Result<Vec<u32>, String>>,
-    unstored: &mut bool,
-    deadline: Option<Instant>,
-) -> Result<(Arc<StageObject>, Made), String> {
     let key = input.key();
-    registry.get_or_make_until(key, input.stage, || {
+    registry.get_or_make(key, input.stage, |unstored| {
+        *unstored = true;
         if let Some(binary) = stored(&key) {
             match maker.create(&input.desc(ShaderCode::Binary(&binary))) {
                 Ok(shader) => {
@@ -526,11 +454,12 @@ fn stage_in_until(
                     }
                 }
             }
+            maker
+                .create(&input.desc(ShaderCode::Spirv(words)))
+                .map(|shader| (registry.compiled(shader, Some(spirv_key)), Made::Compiled))
         });
-        maker
-            .create(&input.desc(ShaderCode::Spirv(words)))
-            .map(|shader| (shader, Made::Compiled, Some(spirv_key)))
-    }, deadline)
+        made.map(|(compiled, how)| (compiled, if how == Made::Registry { Made::Shared } else { how }))
+    })
 }
 
 pub(crate) fn internal_compute(vk: &backend::VkBackend, words: &[u32]) -> Result<Arc<Bound>, String> {
@@ -543,8 +472,7 @@ pub(crate) fn internal_compute(vk: &backend::VkBackend, words: &[u32]) -> Result
         link: Link::default(),
         subgroups: vk.shader_object_subgroups(VK_SHADER_STAGE_COMPUTE_BIT, false),
     };
-    let mut unstored = true;
-    let (object, _) = stage(vk, &input, &|_| None, &|_| None, &|| Arc::new(Ok(words.to_vec())), &mut unstored)?;
+    let (object, _) = stage(vk, &input, &|_| None, &|_| None, &|| Arc::new(Ok(words.to_vec())))?;
     Bound::compute(object).map(Arc::new)
 }
 
@@ -601,11 +529,6 @@ impl BoundId {
     }
 }
 
-pub(crate) struct MeshFallbackBound {
-    pub compute: Arc<StageObject>,
-    pub layout: pengvin_shader::spirv::mesh_fallback::MeshFallbackLayout,
-}
-
 pub(crate) struct Bound {
     bits: [u32; GRAPHICS_STAGES.len()],
     shaders: [VkShaderEXT; GRAPHICS_STAGES.len()],
@@ -614,7 +537,6 @@ pub(crate) struct Bound {
     variant: Option<u32>,
     programs: [u32; 4],
     _objects: Box<[Arc<StageObject>]>,
-    mesh_fallback: Option<MeshFallbackBound>,
 }
 
 impl Bound {
@@ -650,7 +572,15 @@ impl Bound {
             }
             (shaders[slot], serials[slot]) = (object.compiled.shader, object.compiled.serial);
         }
-        Ok(Self { bits, shaders, len: set.len(), id: BoundId(serials), variant: None, programs: [0; 4], _objects: objects.into(), mesh_fallback: None })
+        Ok(Self { bits, shaders, len: set.len(), id: BoundId(serials), variant: None, programs: [0; 4], _objects: objects.into() })
+    }
+
+    pub(crate) fn of_programs(self, programs: [u32; 4]) -> Self {
+        Self { programs, ..self }
+    }
+
+    pub(crate) fn programs(&self) -> [u32; 4] {
+        self.programs
     }
 
     pub(crate) fn stages(&self) -> &[u32] {
@@ -665,15 +595,6 @@ impl Bound {
         self.id
     }
 
-    pub(crate) fn with_mesh_fallback(mut self, mf: MeshFallbackBound) -> Self {
-        self.mesh_fallback = Some(mf);
-        self
-    }
-
-    pub(crate) fn mesh_fallback(&self) -> Option<&MeshFallbackBound> {
-        self.mesh_fallback.as_ref()
-    }
-
     #[inline]
     pub(crate) fn bind(&self, vk: &backend::VkBackend, cmd: VkCommandBuffer) {
         self.bind_from(vk, cmd, 0);
@@ -682,14 +603,6 @@ impl Bound {
     #[inline]
     pub(crate) fn bind_from(&self, vk: &backend::VkBackend, cmd: VkCommandBuffer, first: usize) {
         vk.cmd_bind_shaders(cmd, &self.stages()[first..], &self.shaders()[first..]);
-    }
-
-pub(crate) fn of_programs(self, programs: [u32; 4]) -> Self {
-        Self { programs, ..self }
-    }
-
-pub(crate) fn programs(&self) -> [u32; 4] {
-        self.programs
     }
 }
 
@@ -842,25 +755,123 @@ mod tests {
     }
 
     #[test]
-    fn spirv_object_key_salts_the_translator_epoch() {
-        // Same shader words + options: the key must not collide with either
-        // neighbouring epoch, so entries stored before an epoch bump miss.
-        let words: [u32; 4] = [0x0723_0203, 0x0001_0000, 0x0008_0000, 0x0000_0027];
-        let keyed = |epoch: u32| {
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(b"d33-spirv-object");
-            hasher.update(&epoch.to_le_bytes());
-            for &word in &words {
-                hasher.update(&word.to_le_bytes());
-            }
-            for word in [VS, PS, 0, 0] {
-                hasher.update(&word.to_le_bytes());
-            }
-            *hasher.finalize().as_bytes()
-        };
-        let actual = spirv_object_key(&words, VS, PS, 0, None);
-        assert_eq!(actual, keyed(TRANSLATOR_EPOCH));
-        assert_ne!(actual, keyed(TRANSLATOR_EPOCH.wrapping_add(1)));
-        assert_ne!(actual, keyed(TRANSLATOR_EPOCH.wrapping_sub(1)));
+    fn translation_keys_with_one_spirv_output_share_one_driver_object_until_the_last_is_dropped() {
+        let retired = Arc::new(Mutex::new(Vec::new()));
+        let registry = Registry::new(Box::new({
+            let retired = retired.clone();
+            move |shader| retired.lock().unwrap().push(shader)
+        }));
+        let fake = Fake::default();
+        let none = |_: &[u8; 32]| None;
+        let make = |input: StageInput| stage_in(&registry, &fake, &input, &none, &none, &spirv).unwrap();
+
+        let (a, made_a) = make(input(1, PS, 0));
+        let (b, made_b) = make(input(2, PS, 0));
+        assert_eq!((made_a, made_b), (Made::Compiled, Made::Shared));
+        assert_eq!(fake.from_spirv.load(Ordering::SeqCst), 1);
+        assert_eq!(a.shader(), b.shader());
+        assert_ne!(a.key(), b.key());
+        assert_eq!(a.spirv_key(), b.spirv_key());
+        assert_eq!(registry.len(), 2);
+
+        // The same words compiled for another stage link are another driver object.
+        let (other, made) = make(input(3, VS, PS));
+        assert_eq!(made, Made::Compiled);
+        assert_ne!(other.shader(), a.shader());
+
+        let shared = a.shader();
+        drop(a);
+        assert!(retired.lock().unwrap().is_empty(), "the object retired while a stage still used it");
+        drop(b);
+        assert_eq!(*retired.lock().unwrap(), [shared]);
+        let (_again, made) = make(input(1, PS, 0));
+        assert_eq!(made, Made::Compiled);
+        assert_eq!(fake.from_spirv.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn threads_asking_for_distinct_keys_of_one_spirv_output_at_once_get_one_driver_create() {
+        let registry = registry();
+        let fake = Fake { compile_after_waiters: Some((registry.clone(), 7)), ..Default::default() };
+        let got: Vec<(Arc<StageObject>, Made)> = std::thread::scope(|s| {
+            let threads: Vec<_> = (1..=8u8)
+                .map(|translation| {
+                    let (registry, fake) = (&registry, &fake);
+                    s.spawn(move || {
+                        let none = |_: &[u8; 32]| None;
+                        stage_in(registry, fake, &input(translation, PS, 0), &none, &none, &spirv).unwrap()
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(fake.from_spirv.load(Ordering::SeqCst), 1);
+        assert_eq!(got.iter().filter(|(_, how)| *how == Made::Compiled).count(), 1);
+        assert_eq!(got.iter().filter(|(_, how)| *how == Made::Shared).count(), 7);
+        assert!(got.iter().all(|(object, _)| object.shader() == got[0].0.shader()));
+        assert_eq!(registry.len(), 8);
+    }
+
+    #[test]
+    fn a_failed_driver_create_leaves_nothing_behind_and_its_waiters_make_the_object_themselves() {
+        let registry = registry();
+        let fake = Fake { compile_after_waiters: Some((registry.clone(), 2)), fail_first_spirv: true, ..Default::default() };
+        let none = |_: &[u8; 32]| None;
+        // Two ask for one translation key and one for another of the same SPIR-V: whichever
+        // creates first, one waits on its stage slot and one on its SPIR-V slot.
+        let got: Vec<Result<(Arc<StageObject>, Made), String>> = std::thread::scope(|s| {
+            let threads: Vec<_> = [1u8, 1, 2]
+                .into_iter()
+                .map(|translation| {
+                    let (registry, fake) = (&registry, &fake);
+                    s.spawn(move || stage_in(registry, fake, &input(translation, PS, 0), &none, &none, &spirv))
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(got.iter().filter(|made| made.is_err()).count(), 1);
+        let made: Vec<_> = got.into_iter().flatten().collect();
+        assert_eq!(made.iter().filter(|(_, how)| *how == Made::Compiled).count(), 1);
+        assert!(made.iter().all(|(object, _)| object.shader() == made[0].0.shader()));
+        assert_eq!((fake.spirv_asked.load(Ordering::SeqCst), fake.from_spirv.load(Ordering::SeqCst)), (2, 1));
+
+        // The failed key's slots were cleared, not left making: asking again shares what was made.
+        for translation in [1, 2] {
+            let (object, _) = stage_in(&registry, &fake, &input(translation, PS, 0), &none, &none, &spirv).unwrap();
+            assert_eq!(object.shader(), made[0].0.shader());
+        }
+        assert_eq!(fake.spirv_asked.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_stage_the_store_gave_no_usable_binary_for_says_so_until_it_is_stored() {
+        let registry = registry();
+        let fake = Fake { refuse_binaries: true, ..Default::default() };
+        let none = |_: &[u8; 32]| None;
+        let stale = |_: &[u8; 32]| Some(vec![0xde, 0xad]);
+        let (first, made) = stage_in(&registry, &fake, &input(1, PS, 0), &none, &none, &spirv).unwrap();
+        assert_eq!(made, Made::Compiled);
+        assert!(first.unstored());
+
+        let (refused, made) = stage_in(&registry, &fake, &input(2, PS, 0), &stale, &none, &spirv).unwrap();
+        assert_eq!(made, Made::Shared);
+        assert_eq!(refused.shader(), first.shader());
+        assert!(refused.unstored(), "the refused entry under this key would never be replaced");
+        assert_eq!(fake.from_spirv.load(Ordering::SeqCst), 1);
+
+        let (unreadable, made) = stage_in(&registry, &fake, &input(3, PS, 0), &none, &none, &spirv).unwrap();
+        assert_eq!(made, Made::Shared);
+        assert!(unreadable.unstored(), "an unreadable entry under this key would never be replaced");
+
+        refused.mark_stored();
+        let (again, made) = stage_in(&registry, &fake, &input(2, PS, 0), &stale, &none, &spirv).unwrap();
+        assert_eq!(made, Made::Registry);
+        assert!(!again.unstored(), "a repaired entry would be rewritten at every later hit");
+
+        let loaded = Fake::default();
+        let good = |_: &[u8; 32]| Some(vec![1]);
+        let (from_binary, made) = stage_in(&self::registry(), &loaded, &input(4, PS, 0), &good, &none, &spirv).unwrap();
+        assert_eq!(made, Made::Binary);
+        assert!(!from_binary.unstored());
     }
 }

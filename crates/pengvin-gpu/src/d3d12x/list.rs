@@ -1165,6 +1165,7 @@ pub(crate) struct CommandList {
     work_recorded: bool,
     bounds: crate::d3d12x::slot_map::FastMap<BoundId, Arc<Bound>>,
     graphics_pipe_cache: [(usize, pipeline::Targets, Option<Arc<Bound>>); PIPE_CACHE_SLOTS],
+    compute_pipe_cache: [(usize, bool, Option<Arc<Bound>>); PIPE_CACHE_SLOTS],
 }
 
 const _: () = assert!(offset_of!(CommandList, put) == 0x18);
@@ -3747,6 +3748,7 @@ impl CommandList {
             binds: super::last_binds::Binds::kept(),
                 bounds: Default::default(),
         mesh_batch: Vec::new(),
+        compute_pipe_cache: std::array::from_fn(|_| (0, false, None)),
 })
     }
 }

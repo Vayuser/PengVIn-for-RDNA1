@@ -1333,7 +1333,7 @@ pub(crate) fn table_offsets(&self, user: u8) -> Option<&super::crumbs::Offsets> 
         }
     }
 
-fn draw_state(&self, targets: &Targets) -> Option<super::draw_state::DrawState> {
+pub(crate) fn draw_state(&self, targets: &Targets) -> Option<super::draw_state::DrawState> {
         let t = self.graphics_template()?;
         let desc = t.state.to_vk_desc(Vec::new(), targets, written_slots(&t.programs));
         Some(super::draw_state::DrawState::of(&desc))
