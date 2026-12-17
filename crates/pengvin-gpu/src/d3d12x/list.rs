@@ -916,6 +916,27 @@ fn push_diff_range(cmd_pushed: &[u32; 64], valid_bytes: u32, next: &[u32; 64], b
 }
 
 const MESH_BATCH_SLOTS: usize = 16;
+const MESH_INDIRECT_SLICE: u64 = 16 * 1024 * 1024;
+
+/// Bytes reserved in the mesh-fallback output buffer for one queued draw.
+///
+/// Direct draws reserve exactly what their group count and actual per-group layout need
+/// (plus the trailing sink group).  Indirect draws reserve a fixed, generous slice because
+/// their group count is not known until the compute shader reads the title's arguments.
+fn mesh_fallback_slice_bytes(group_bytes: u32, direct_groups: Option<[u32; 3]>, out_bytes: u64) -> Option<u64> {
+    match direct_groups {
+        Some([x, y, z]) => {
+            let req = x.saturating_mul(y).saturating_mul(z);
+            if req == 0 {
+                return None;
+            }
+            let stride = u64::from(group_bytes.max(16));
+            let need = (u64::from(req) + 1).saturating_mul(stride).next_multiple_of(256);
+            Some(need.min(out_bytes))
+        }
+        None => Some(MESH_INDIRECT_SLICE.min(out_bytes)),
+    }
+}
 
 struct PendingMeshDraw {
     bound: Arc<Bound>,
@@ -1033,6 +1054,8 @@ pub(crate) struct CommandList {
     barriers: u64,
     dirty_stages: barriers::DirtyStages,
     mesh_batch: Vec<PendingMeshDraw>,
+    /// Bytes claimed in the current disjoint mesh-fallback output slices.
+    mesh_batch_cursor: u64,
     used_pages: [u64; USED_PAGE_SLOTS],
     compute_pipe_cache: [(usize, bool, Option<Arc<Bound>>); PIPE_CACHE_SLOTS],
     graphics_pipe_cache: [(usize, pipeline::Targets, Option<Arc<Bound>>); PIPE_CACHE_SLOTS],
@@ -1224,6 +1247,7 @@ impl CommandList {
         self.gates.clear();
         self.readback.clear();
         self.batch = None;
+        self.mesh_batch_cursor = 0;
         self.spare_records.clear();
         self.allocator = alloc;
         self.upload_cur = (0, 0);
@@ -2333,11 +2357,6 @@ impl CommandList {
         res: &backend::MeshFallbackResources,
         call: deferred::DrawCall,
     ) {
-        let slot_bytes = res.out_bytes / (MESH_BATCH_SLOTS as u64);
-        let groups_cap = mf.layout.groups_cap(slot_bytes);
-        if groups_cap == 0 {
-            return;
-        }
         let vertex_count = mf.layout.max_p * mf.layout.verts_per_prim;
         let vk_topo: u32 = match mf.layout.topology {
             pengvin_shader::spirv::MeshTopology::Points => 0,
@@ -2362,11 +2381,21 @@ impl CommandList {
         let compute_shader = mf.compute.shader();
 
         let enqueue = |this: &mut Self, indirect_src: Option<u64>, direct_groups: Option<[u32; 3]>| {
-            if this.mesh_batch.len() >= MESH_BATCH_SLOTS {
+            let Some(slice_bytes) = mesh_fallback_slice_bytes(mf.layout.group_bytes, direct_groups, res.out_bytes) else {
+                return;
+            };
+            let groups_cap = mf.layout.groups_cap(slice_bytes);
+            if groups_cap == 0 {
+                return;
+            }
+            if this.mesh_batch.len() >= MESH_BATCH_SLOTS
+                || this.mesh_batch_cursor.saturating_add(slice_bytes) > res.out_bytes
+            {
                 this.flush_mesh_batch();
             }
             let slot = this.mesh_batch.len() as u64;
-            let out_va = res.out_va + slot * slot_bytes;
+            let out_va = res.out_va + this.mesh_batch_cursor;
+            this.mesh_batch_cursor += slice_bytes;
             let indirect_dst = res.indirect_va + slot * 16;
             let va_lo = out_va as u32;
             let va_hi = (out_va >> 32) as u32;
@@ -2421,6 +2450,7 @@ impl CommandList {
         }
         self.work_recorded = true;
         let mut batch = std::mem::take(&mut self.mesh_batch);
+        self.mesh_batch_cursor = 0;
         let Some(vk) = backend::get() else {
             batch.clear();
             self.mesh_batch = batch;
@@ -2452,7 +2482,7 @@ impl CommandList {
         }
         vk.descriptors.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
 
-        // 2. Dispatch all compute mesh shaders back-to-back into disjoint 8 MB slots.
+        // 2. Dispatch all compute mesh shaders back-to-back into disjoint output slices.
         let mut last_cs: crate::vk::ffi::VkShaderEXT = 0;
         let mut any_indirect = false;
         for item in &batch {
@@ -3345,6 +3375,7 @@ pub(crate) extern "win64" fn create_list(
         barriers: 0,
         dirty_stages: barriers::DirtyStages::ALL,
         mesh_batch: Vec::new(),
+        mesh_batch_cursor: 0,
         used_pages: [0; USED_PAGE_SLOTS],
         compute_pipe_cache: std::array::from_fn(|_| (0, false, None)),
         graphics_pipe_cache: std::array::from_fn(|_| (0, pipeline::Targets::default(), None)),
@@ -5048,6 +5079,30 @@ fn can_direct_indirect(kind: u32, va: u64, stride: u64, count_va: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn direct_mesh_slices_fit_the_required_groups_and_never_overlap() {
+        let out = 128 * 1024u64 * 1024;
+        let layout = pengvin_shader::spirv::mesh_fallback::MeshFallbackLayout::new(
+            192, 192, pengvin_shader::spirv::MeshTopology::Triangles, 0, 0, 9,
+        );
+        let stride = layout.group_bytes;
+        assert_eq!(super::mesh_fallback_slice_bytes(stride, Some([0, 1, 1]), out), None);
+        let req = 274u32;
+        assert!(layout.groups_cap(out / 16) < req, "the old fixed 8 MiB slice clamped this draw");
+        let slice = super::mesh_fallback_slice_bytes(stride, Some([req, 1, 1]), out).unwrap();
+        assert_eq!(slice, (u64::from(req) + 1) * u64::from(stride));
+        assert_eq!(layout.groups_cap(slice), req, "the bytes it asked for fit every requested group");
+        let mut cursor = 0u64;
+        let mut slices = 0;
+        while cursor + slice <= out {
+            cursor += slice;
+            slices += 1;
+        }
+        assert!(slices >= 15 && cursor <= out);
+        let capped = super::mesh_fallback_slice_bytes(stride, Some([10_000, 1, 1]), out).unwrap();
+        assert_eq!(capped, out);
+        assert_eq!(super::mesh_fallback_slice_bytes(stride, None, out), Some(16 * 1024 * 1024));
+    }
 
     #[test]
     fn direct_indirect_accepts_aligned_native_layouts_and_rejects_unaligned_or_counted_dispatch() {
