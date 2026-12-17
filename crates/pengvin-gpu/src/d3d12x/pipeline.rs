@@ -1324,13 +1324,19 @@ impl PipelineState {
         ids
     }
 
-fn table_offsets(&self, user: u8) -> Option<&super::crumbs::Offsets> {
+pub(crate) fn table_offsets(&self, user: u8) -> Option<&super::crumbs::Offsets> {
         use super::crumbs::Shaders;
         match &self.kind {
             PipelineKind::Compute(c) => c.tables.get(user, || Shaders::Compute(Arc::clone(&c.program))),
             PipelineKind::Graphics(g) => g.tables.get(user, || Shaders::Graphics(Arc::clone(&g.programs))),
             PipelineKind::StateObject => None,
         }
+    }
+
+fn draw_state(&self, targets: &Targets) -> Option<super::draw_state::DrawState> {
+        let t = self.graphics_template()?;
+        let desc = t.state.to_vk_desc(Vec::new(), targets, written_slots(&t.programs));
+        Some(super::draw_state::DrawState::of(&desc))
     }
 }
 

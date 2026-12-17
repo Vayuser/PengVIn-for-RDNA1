@@ -965,7 +965,7 @@ fn const_span(old: &[u32], new: &[u32]) -> Option<(usize, usize)> {
     Some((first, last))
 }
 
-fn push_diff_range(cmd_pushed: &[u32; 64], valid_bytes: u32, next: &[u32; 64], bytes: u32) -> Option<(u32, u32)> {
+fn push_diff_range<const N: usize>(cmd_pushed: &[u32; 64], valid_bytes: u32, next: &[u32; N], bytes: u32) -> Option<(u32, u32)> {
     let n = ((bytes / 4) as usize).min(64);
     if n == 0 {
         return None;
@@ -2212,7 +2212,8 @@ impl CommandList {
             }
         }
         pc[pengvin_shader::spirv::QUAD_HIDDEN as usize] = u32::from(self.quad_hidden);
-    }
+    
+        0}
 
     fn push(
         &mut self,
@@ -2544,7 +2545,7 @@ impl CommandList {
                     from_cache = true;
                     Some(Arc::clone(bound))
                 }
-                _ => pso.graphics_bound(&key),
+                _ => pso.graphics_bound(&key).map(|(bound, _)| bound),
             };
             let Some(bound) = found else {
                 return;
@@ -2692,7 +2693,7 @@ impl CommandList {
         let draw_state = if self.graphics.draw_for == (pso_addr, resolved_key) {
             self.graphics.draw
         } else {
-            Some(pso.draw)
+            pso.draw_state(&resolved_key)
         };
         let cull = self.graphics.cull;
         let depth_bounds = self.graphics.depth_bounds;
@@ -2899,7 +2900,7 @@ impl CommandList {
             }
             if self.dynamic_dirty != 0 {
                 if let Some(pso) = pipeline::inspect(item.pso_addr as This) {
-                    self.sync_dynamic_state(vk, pso);
+                    self.sync_dynamic_state(vk, pso.mesh_rows());
                 }
             }
             if item.vk_topo != last_topo {
