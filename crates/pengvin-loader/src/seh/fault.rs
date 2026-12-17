@@ -44,6 +44,9 @@ pub(crate) struct Fault {
 }
 
 pub fn install_signal_handlers() -> Result<()> {
+    if std::env::var_os("PENGVIN_NO_FAULT_HANDLER").is_some_and(|v| !v.is_empty() && v != "0") {
+        return Ok(());
+    }
     frames::register();
     stacks::register();
     crate::console_insn::install()?;

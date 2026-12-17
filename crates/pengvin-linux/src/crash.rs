@@ -29,6 +29,9 @@ static REPORTING: AtomicBool = AtomicBool::new(false);
 static MAPS_FD: AtomicI32 = AtomicI32::new(-1);
 
 pub fn install(log_path: Option<&Path>) -> Result<(), String> {
+    if std::env::var_os("PENGVIN_NO_FAULT_HANDLER").is_some_and(|v| !v.is_empty() && v != "0") {
+        return Ok(());
+    }
     let _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(path) = log_path {
         store_log_path(path.as_os_str())?;
