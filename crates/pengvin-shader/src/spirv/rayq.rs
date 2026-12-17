@@ -39,7 +39,8 @@ pub fn tlas_for(b: &mut SpirvBuilder, table: u64, console_va: u32) -> (u32, u32)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spirv::tests::{assert_spirv_valid, words_to_bytes};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
 
     #[test]
     fn a_ray_query_on_the_host_structure_validates() {
@@ -73,6 +74,19 @@ mod tests {
         b.branch(done);
         b.label(done);
         b.ret();
-        assert_spirv_valid(&words_to_bytes(&b.finish(entry)));
+        let words = b.finish(entry);
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let Ok(mut child) = Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.3", "-"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+        else {
+            return;
+        };
+        child.stdin.take().unwrap().write_all(&bytes).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "spirv-val: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     }
 }

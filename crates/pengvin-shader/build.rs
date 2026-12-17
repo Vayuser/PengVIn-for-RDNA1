@@ -141,8 +141,7 @@ fn code(text: &[u8]) -> Vec<u8> {
 }
 
 fn main() {
-    let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let src = root.join("src");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=Cargo.toml");
     let mut list = Vec::new();
@@ -153,7 +152,8 @@ fn main() {
     });
     list.sort();
     let mut state = [0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64];
-    let manifest = std::fs::read(root.join("Cargo.toml")).unwrap();
+    let manifest = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
+        .unwrap_or_default();
     fnv(&mut state, &manifest);
     for p in &list {
         let rel = p

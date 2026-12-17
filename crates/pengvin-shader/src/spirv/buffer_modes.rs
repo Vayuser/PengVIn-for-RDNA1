@@ -3,7 +3,6 @@ use std::collections::HashMap;
 use crate::gfx10::{Fields, Instruction, Operand};
 
 use super::cfg::{Cfg, Terminator, collect_sgpr_rw};
-use super::execflow::VgprSet;
 use super::lower::inline_const;
 
 const SGPRS: usize = 106;
@@ -35,12 +34,8 @@ impl Bits {
 pub(crate) struct KnownModes {
     pub oob_select: Option<u32>,
     pub stride: Option<u32>,
-    pub format: Option<u8>,
-    pub aligned_base: bool,
-    pub aligned_stride: bool,
     pub add_tid: Option<bool>,
     pub swizzle_zero: bool,
-    pub compact_vertex: bool,
 }
 
 impl KnownModes {
@@ -51,8 +46,6 @@ impl KnownModes {
     fn is_any_known(self) -> bool {
         self.oob_select.is_some()
             || self.stride.is_some()
-            || self.format.is_some()
-            || self.aligned_base
             || self.add_tid.is_some()
             || self.swizzle_zero
     }
@@ -69,17 +62,11 @@ fn read(st: &State, op: &Operand) -> Bits {
     }
 }
 
-fn step(st: &mut State, inst: &Instruction, wave64: bool, offsets: Option<&mut VgprSet>) {
+fn step(st: &mut State, inst: &Instruction, wave64: bool) {
     let Some(name) = inst.name() else {
-        if let Some(set) = offsets {
-            *set = VgprSet::default();
-        }
         return;
     };
     if name.starts_with("s_movreld_") {
-        if let Some(set) = offsets {
-            *set = VgprSet::default();
-        }
         st.fill(Bits::UNKNOWN);
         return;
     }
@@ -158,13 +145,6 @@ fn step(st: &mut State, inst: &Instruction, wave64: bool, offsets: Option<&mut V
     };
     let (mut r, mut w) = ([false; 128], [false; 128]);
     collect_sgpr_rw(&fields, name, &mut r, &mut w);
-    if let Some(set) = offsets {
-        if w[126] || w[127] || name.starts_with("v_cmpx_") || name.contains("saveexec") || name.contains("wrexec") {
-            *set = VgprSet::default();
-        } else {
-            update_offsets(set, st, name, &fields);
-        }
-    }
     for (reg, written) in w.iter().enumerate().take(SGPRS) {
         if *written {
             st[reg] = Bits::UNKNOWN;
@@ -179,39 +159,6 @@ fn step(st: &mut State, inst: &Instruction, wave64: bool, offsets: Option<&mut V
     }
 }
 
-fn update_offsets(set: &mut VgprSet, st: &State, name: &str, fields: &Fields) {
-    let dst = match fields {
-        Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. } => return,
-        Fields::Valu(v) if !name.starts_with("v_movrel") && !name.starts_with("v_swap")
-            && !matches!(v.carry, Some(Operand::Vector { .. })) => v.dst,
-        Fields::Buffer { data, .. } => *data,
-        _ => {
-            *set = VgprSet::default();
-            return;
-        }
-    };
-    let Some(Operand::Vector { reg, dwords }) = dst else {
-        return;
-    };
-    for k in 0..dwords.max(1) {
-        let r = reg.saturating_add(k);
-        set.0[usize::from(r >> 6)] &= !(1u64 << (r & 63));
-    }
-    if name == "v_mad_u32_u24"
-        && let Fields::Valu(v) = fields
-        && let [a, _, c] = v.src.as_slice()
-        && dwords == 1
-        && super::exact::plain(v)
-    {
-        let stride = !read(st, a).zero & 0x00ff_ffff;
-        let start = !read(st, c).zero;
-        let end = u64::from(stride) * 0x00ff_ffff + u64::from(start) + 0xfff + 15 + 16;
-        if (stride | start) & 3 == 0 && end <= 0x7fff_fff0 {
-            set.insert(reg);
-        }
-    }
-}
-
 fn is_buffer_access(name: &str) -> bool {
     !name.ends_with("_inv")
         && (name.starts_with("buffer_load_")
@@ -222,21 +169,6 @@ fn is_buffer_access(name: &str) -> bool {
 }
 
 pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> HashMap<usize, KnownModes> {
-    analyze_buffers(cfg, wave64, false)
-}
-
-pub(super) fn analyze_mesh(cfg: &Cfg) -> HashMap<usize, KnownModes> {
-    let forward = cfg.blocks.iter().all(|b| {
-        matches!(b.term, Terminator::Jump(_) | Terminator::Branch { .. } | Terminator::End)
-            && cfg.successors(b.id).iter().all(|&s| s > b.id)
-            && !b.insts.iter().any(|i| {
-                i.name().is_none_or(|n| n.starts_with("s_set_gpr_idx") || n.starts_with("s_movrel") || n.starts_with("s_subvector_loop_"))
-            })
-    });
-    analyze_buffers(cfg, true, forward)
-}
-
-fn analyze_buffers(cfg: &Cfg, wave64: bool, mesh: bool) -> HashMap<usize, KnownModes> {
     let n = cfg.blocks.len();
     let mut out = HashMap::new();
     if n == 0 {
@@ -254,7 +186,7 @@ fn analyze_buffers(cfg: &Cfg, wave64: bool, mesh: bool) -> HashMap<usize, KnownM
                 continue;
             };
             for inst in &cfg.blocks[b].insts {
-                step(&mut st, inst, wave64, None);
+                step(&mut st, inst, wave64);
             }
             if matches!(cfg.blocks[b].term, Terminator::Call { .. } | Terminator::IndirectJump { .. }) {
                 st = [Bits::UNKNOWN; SGPRS];
@@ -284,42 +216,27 @@ fn analyze_buffers(cfg: &Cfg, wave64: bool, mesh: bool) -> HashMap<usize, KnownM
         }
         ins
     };
-    let mut incoming: Vec<Option<VgprSet>> = vec![None; if mesh { n } else { 0 }];
     for (b, blk) in cfg.blocks.iter().enumerate() {
         let Some(mut st) = ins[b] else {
             continue;
         };
-        let mut offsets = mesh.then(|| incoming[b].unwrap_or_default());
         for inst in &blk.insts {
             if inst.name().is_some_and(is_buffer_access)
-                && let Fields::Buffer { rsrc: Operand::Scalar { code, .. }, addr, .. } = inst.fields(wave64)
+                && let Fields::Buffer { rsrc: Operand::Scalar { code, .. }, .. } = inst.fields(wave64)
                 && usize::from(code) + 3 < SGPRS
             {
                 let r = usize::from(code);
                 let known = KnownModes {
                     oob_select: st[r + 3].field(28, 2),
                     stride: st[r + 1].field(16, 14),
-                    format: st[r + 3].field(12, 7).map(|f| f as u8),
-                    aligned_base: st[r].field(0, 2) == Some(0),
-                    aligned_stride: st[r + 1].field(16, 2) == Some(0),
                     add_tid: st[r + 3].field(23, 1).map(|v| v != 0),
                     swizzle_zero: st[r + 1].field(30, 2) == Some(0),
-                    compact_vertex: offsets.is_some_and(|set| {
-                        matches!(addr, Operand::Vector { reg, dwords: 1 } if set.contains(reg))
-                            && st[r + 2].field(0, 32) == Some(u32::MAX)
-                    }),
                 };
                 if known.is_any_known() {
                     out.insert(inst.offset, known);
                 }
             }
-            step(&mut st, inst, wave64, offsets.as_mut());
-        }
-        if let Some(set) = offsets {
-            for succ in cfg.successors(b) {
-                let next = &mut incoming[succ];
-                *next = Some(if next.is_some() { VgprSet::default() } else { set });
-            }
+            step(&mut st, inst, wave64);
         }
     }
     let _ = &mut ins;

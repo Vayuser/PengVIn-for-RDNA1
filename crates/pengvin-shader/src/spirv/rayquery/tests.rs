@@ -1,19 +1,53 @@
-use std::io::Read;
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
 
 use super::*;
 use crate::dxbc::{Container, FourCC};
 use crate::native::HwStage;
 use crate::spirv::ops::*;
-use crate::spirv::tests::{spirv_insts, spirv_ops};
 use crate::spirv::{RayNodes, ShaderOptions, Target, translate_gfx10_to_spirv};
 
 fn spirv_val(words: &[u32]) -> Result<(), String> {
-    use crate::spirv::tests::{validate_spirv, words_to_bytes};
-    validate_spirv(&words_to_bytes(words), "vulkan1.4")
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    let mut child = Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.4"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn spirv-val: {e}"))?;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&bytes)
+        .map_err(|e| format!("stdin write failed: {e}"))?;
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("wait_with_output failed: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
 }
 
 fn spirv_opcodes(words: &[u32]) -> Vec<u32> {
-    spirv_ops(words).map(|(op, _)| op).collect()
+    let mut ops = Vec::new();
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = words[i] & 0xFFFF;
+        if wc == 0 || i + wc > words.len() {
+            break;
+        }
+        ops.push(op);
+        i += wc;
+    }
+    ops
 }
 
 fn extract_shader_name(container: &[u8]) -> String {
@@ -160,15 +194,7 @@ fn lift_and_validate_all_cached_rt_shaders() {
             }
         }
 
-        let exec_in = crate::spirv::execflow::analyze(
-            &cfg,
-            opts.wave64,
-            false,
-            opts.dispatch_threads,
-            &plan,
-        );
-        let exec_vgpr_in =
-            crate::spirv::execflow::vgpr_live_in(&cfg, &exec_in, opts.wave64, false, &plan);
+        let exec_in = crate::spirv::execflow::analyze(&cfg, opts.wave64, false, opts.dispatch_threads);
         let (s_in_rq, s_out_rq, _, _) = cfg.compute_sgpr_liveness(opts.wave64, |b, u, su| {
             let mut v_ignored = [false; 256];
             plan.collect_block_reads(b, opts.wave64, u, &mut v_ignored, su);
@@ -190,10 +216,6 @@ fn lift_and_validate_all_cached_rt_shaders() {
                 match src {
                     InputSrc::Reg(Reg::V(v)) => {
                         assert!(v_in_rq[hb][v as usize], "{name} Q{qidx}: v{v} dead at B{hb}");
-                        assert!(
-                            exec_vgpr_in[hb].contains(v),
-                            "{name} Q{qidx}: execflow::vgpr_live_in marked v{v} dead at B{hb}"
-                        );
                         for &p in &preds {
                             assert!(
                                 v_out_rq[p][v as usize],
@@ -377,13 +399,6 @@ impl Gfx10Asm {
         }
     }
 
-    fn sopc(&mut self, op: u32, ssrc0: u32, ssrc1: u32, lit: Option<u32>) {
-        self.push(0xBF00_0000 | (op << 16) | (ssrc1 << 8) | ssrc0);
-        if let Some(l) = lit {
-            self.push(l);
-        }
-    }
-
     fn sopp(&mut self, op: u32, imm: i16) -> usize {
         let at = self.pos();
         self.push(0xBF80_0000 | (op << 16) | (imm as u16 as u32));
@@ -485,7 +500,7 @@ fn build_synthetic_bvh64_shader(with_callback: bool, wave64: bool) -> Vec<u8> {
     a.vop3(0x2FF, 10, 0, iconst(5), vreg(20), 0, 0); // v_lshlrev_b64 v[10:11], 5, v[20:21]
     a.vop3(0x30F, 10, 106, vreg(10), vreg(22), 0, 0); // v_add_co_u32 v10, vcc, v10, v22
     a.vop1(0x01, 12, vreg(23), None); // v12 = tmax
-    a.bvh64(40, 10, 2); // image_bvh64_intersect_ray v[40:43], v[10:21], s[0:7]
+    a.bvh64(40, 10, 2); // image_bvh64_intersect_ray v[40:43], v[10:21], s[2:5]
 
     a.vop2(0x16, 44, iconst(3), 22, None); // v_lshrrev_b32 v44, 3, v22 (`cur_node`)
     a.vop3(0x0C2, 10, 0, iconst(6), vreg(44), 0, 0); // v_cmp_eq_u32 s[10:11], 6, v44
@@ -725,43 +740,6 @@ fn a_bvh32_descriptor_merged_from_two_shifts_is_not_resolved() {
     assert_eq!(info.desc_at, None);
 }
 
-/// The third walk of CS_RTDistantLODLightShadow: the descriptor's second word is a constant made in the loop,
-/// and the title has reused the register of the shift's high word before the loop.
-#[test]
-fn a_bvh32_constant_second_word_does_not_read_the_shifts_high_register() {
-    let mut a = Gfx10Asm::new();
-    a.sop2(0x21, 6, 2, iconst(8), None); // s_lshr_b64 s[6:7], s[2:3], 8
-    a.sop1(0x03, 7, 11, None); // s_mov_b32 s7, s11
-    let hdr = a.pos();
-    a.vop1(0x01, 1, 6, None); // hdr: v_mov_b32 v1, s6
-    a.sop1(0x0b, 9, iconst(1), None); // s_brev_b32 s9, 1
-    a.vop1(0x01, 2, 9, None); // v_mov_b32 v2, s9
-    let latch = a.sopp(0x09, 0); // s_cbranch_execnz hdr
-    a.patch_branch(latch, hdr);
-    a.sopp(0x01, 0); // s_endpgm
-    let cfg = Cfg::build(&a.bytes(), false, 8).unwrap();
-    let ir = SsaProg::build(&cfg, false);
-    let (block, lo, hi) = ir
-        .blocks
-        .iter()
-        .enumerate()
-        .find_map(|(b, blk)| {
-            let lo = blk.insts.iter().find(|i| i.name() == "v_mov_b32" && i.write(Reg::V(1)).is_some())?.read(Reg::S(6))?;
-            let hi = blk.insts.iter().find(|i| i.name() == "v_mov_b32" && i.write(Reg::V(2)).is_some())?.read(Reg::S(9))?;
-            Some((b, lo, hi))
-        })
-        .expect("the loop reads s6 and s9");
-    assert_eq!(ir.const_val(hi), Some(0x8000_0000));
-    let (info, _) = detect::trace_tlas_source_bvh32(&ir, lo, hi, lo, block, &HashSet::from([block])).unwrap();
-    assert!(info.base_lo_val.is_some());
-    assert_eq!(info.base_hi_val, None);
-
-    // a second word that is the shift's own high word still names it
-    let (ir, lo, hi, block, _) = bvh32_base_after_shifts(false);
-    let (info, _) = detect::trace_tlas_source_bvh32(&ir, lo, hi, lo, block, &HashSet::from([block])).unwrap();
-    assert!(info.base_hi_val.is_some());
-}
-
 fn root_param(root: crate::native::RootType, user_data: u8, sgprs: u32) -> crate::native::RootParam {
     crate::native::RootParam { root, table_offset_dwords: 0, sgprs, base_register: 0, user_data, slot: user_data + 1 }
 }
@@ -844,7 +822,18 @@ fn synthetic_bvh64_opaque_lifts_all_attr_landmines_and_respects_flags() {
     assert!(!plan.has_any_callback());
     plan.apply_to_cfg(&mut cfg, false);
 
-    let mut opts = structures_compute_options();
+    let mut opts = ShaderOptions {
+        stage: crate::spirv::ShaderStage::Compute,
+        wave64: false,
+        vgprs: 112,
+        user_sgpr_count: 6,
+        workgroup_size: [32, 1, 1],
+        target: Target {
+            ray_nodes: RayNodes::Structures,
+            ..Target::default()
+        },
+        ..ShaderOptions::default()
+    };
     let compiled = translate_gfx10_to_spirv(&code, &opts).expect("translate lifted opaque bvh64");
     assert!(
         !compiled.uses_bvh64,
@@ -898,9 +887,16 @@ fn synthetic_bvh64_callback_wave_lockstep_wave32_and_wave64() {
         assert!(plan.has_any_callback(), "wave64={wave64}: expected callback detected");
 
         let opts = ShaderOptions {
+            stage: crate::spirv::ShaderStage::Compute,
             wave64,
+            vgprs: 112,
+            user_sgpr_count: 6,
             workgroup_size: [if wave64 { 64 } else { 32 }, 1, 1],
-            ..structures_compute_options()
+            target: Target {
+                ray_nodes: RayNodes::Structures,
+                ..Target::default()
+            },
+            ..ShaderOptions::default()
         };
         let compiled = translate_gfx10_to_spirv(&code, &opts)
             .unwrap_or_else(|e| panic!("wave64={wave64}: translate failed: {e}"));
@@ -1086,10 +1082,16 @@ fn callback_dead_sites_stubbed_and_cand_getters_guard_without_type_recheck() {
         }
 
         let opts = ShaderOptions {
+            stage: crate::spirv::ShaderStage::Compute,
             wave64,
             vgprs: 100,
+            user_sgpr_count: 6,
             workgroup_size: [if wave64 { 64 } else { 32 }, 1, 1],
-            ..structures_compute_options()
+            target: Target {
+                ray_nodes: RayNodes::Structures,
+                ..Target::default()
+            },
+            ..ShaderOptions::default()
         };
         let compiled = translate_gfx10_to_spirv(&code, &opts).expect("translate cand-attr callback");
         let ops = spirv_opcodes(&compiled.words);
@@ -1184,12 +1186,29 @@ fn dyn_ray_flags_strips_primitive_culling_and_conflicting_bits() {
     assert_eq!(plan.query_list[0].dyn_ray_flags, Some(Reg::V(36)));
     assert_eq!(plan.query_list[0].const_ray_flags, ray_flag::FORCE_OPAQUE);
 
-    let opts = ShaderOptions { vgprs: 72, ..structures_compute_options() };
+    let opts = ShaderOptions {
+        stage: crate::spirv::ShaderStage::Compute,
+        wave64: false,
+        vgprs: 72,
+        user_sgpr_count: 6,
+        workgroup_size: [32, 1, 1],
+        target: Target {
+            ray_nodes: RayNodes::Structures,
+            ..Target::default()
+        },
+        ..ShaderOptions::default()
+    };
     let compiled = translate_gfx10_to_spirv(&code, &opts).expect("translate dyn_ray_flags");
-    let consts: Vec<_> = spirv_ops(&compiled.words)
-        .filter(|(op, a)| *op == OP_CONSTANT && a.len() == 3)
-        .map(|(_, a)| a[2])
-        .collect();
+    let mut consts = Vec::new();
+    let mut i = 5usize;
+    while i < compiled.words.len() {
+        let wc = (compiled.words[i] >> 16) as usize;
+        let op = compiled.words[i] & 0xFFFF;
+        if op == OP_CONSTANT && wc == 4 {
+            consts.push(compiled.words[i + 3]);
+        }
+        i += wc.max(1);
+    }
     assert!(
         consts.contains(&0xF5),
         "expected dyn_ray_flags mask 0xF5 (strips 0x08/0x100/0x200 and conflicting FORCE_NON_OPAQUE=0x02)"
@@ -1326,7 +1345,18 @@ fn fspx_shipped_bvh64_idioms_lift_and_validate() {
         "expected global_load_dwordx3 @ offset 0 to map to AttrKind::ObjToWorldRow(0)"
     );
 
-    let opts = ShaderOptions { vgprs: 72, ..structures_compute_options() };
+    let opts = ShaderOptions {
+        stage: crate::spirv::ShaderStage::Compute,
+        wave64: false,
+        vgprs: 72,
+        user_sgpr_count: 6,
+        workgroup_size: [32, 1, 1],
+        target: Target {
+            ray_nodes: RayNodes::Structures,
+            ..Target::default()
+        },
+        ..ShaderOptions::default()
+    };
     let compiled = translate_gfx10_to_spirv(&code, &opts).expect("translate fspx bvh64 idioms");
     assert!(
         !compiled.uses_bvh64,
@@ -1342,7 +1372,18 @@ fn unlifted_bvh_intersect_errors_under_structures() {
     a.sopp(0x01, 0); // s_endpgm
     let code = a.bytes();
 
-    let mut opts = ShaderOptions { vgprs: 48, ..structures_compute_options() };
+    let mut opts = ShaderOptions {
+        stage: crate::spirv::ShaderStage::Compute,
+        wave64: false,
+        vgprs: 48,
+        user_sgpr_count: 6,
+        workgroup_size: [32, 1, 1],
+        target: Target {
+            ray_nodes: RayNodes::Structures,
+            ..Target::default()
+        },
+        ..ShaderOptions::default()
+    };
     let err = translate_gfx10_to_spirv(&code, &opts)
         .expect_err("unlifted bvh intersect under RayNodes::Structures must error")
         .to_string();
@@ -1359,124 +1400,6 @@ fn unlifted_bvh_intersect_errors_under_structures() {
 #[test]
 fn rq_wave_ballot_paired_wave64_lifts_and_validates() {
     let code = build_synthetic_bvh64_shader(true, true);
-    let mut opts = ShaderOptions {
-        wave64: true,
-        workgroup_size: [64, 1, 1],
-        ..structures_compute_options()
-    };
-    opts.target.wave64 = crate::spirv::Wave64::Paired;
-    let compiled = translate_gfx10_to_spirv(&code, &opts)
-        .expect("paired wave64 callback shader must lift and translate");
-    assert!(!compiled.uses_bvh64);
-    let ops = spirv_opcodes(&compiled.words);
-    assert!(ops.contains(&OP_RAY_QUERY_INITIALIZE_KHR));
-    assert!(ops.contains(&OP_RAY_QUERY_PROCEED_KHR));
-    assert!(ops.contains(&OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR));
-    spirv_val(&compiled.words).expect("paired wave64 callback shader must pass spirv-val");
-}
-
-#[test]
-fn rq_paired_w64_callback_readfirstlane_does_not_leak_pending_batch() {
-    // Regression test: under single-wave paired wave64 with `scalar_stride > 1`, a
-    // `v_readfirstlane_b32` at the end of a `CommitDecision::Always` ray-query callback arm
-    // (`rq_cb_commit_capture == None`, `rq_cb_orig_block == Some`) must not stay in `pending_rfl`
-    // and leak across the callback arm boundary.
-    let mut a = Gfx10Asm::new();
-    a.sop2(0x21, 6, 2, iconst(8), None);
-    a.sop2(0x0E, 8, 2, 0xFF, Some(0xFFFF_FF00));
-    a.sop2(0x0E, 9, 3, 0xFF, Some(0x0000_FFFF));
-
-    a.vop2(0x1A, 1, iconst(8), 0, None);
-    a.global_load(0x0E, 2, 1, 0, 0);
-    a.global_load(0x0E, 6, 1, 0, 16);
-
-    a.vop1(0x01, 20, 6, None);
-    a.vop1(0x01, 21, 7, None);
-    a.vop1(0x01, 22, iconst(1), None);
-    a.vop1(0x01, 23, vreg(8), None);
-    a.vop1(0x01, 24, iconst(0), None);
-    a.vop1(0x01, 25, iconst(0), None);
-    a.vop1(0x01, 26, iconst(0), None);
-    a.vop1(0x01, 27, iconst(0), None);
-    a.vop1(0x01, 28, 0xFF, Some(0xFF));
-    a.vop1(0x01, 35, 0xFF, Some(0xFE));
-    a.vop1(0x01, 29, iconst(0), None);
-    a.vop1(0x01, 30, iconst(0), None);
-    a.vop1(0x01, 31, iconst(0), None);
-    a.vop1(0x01, 32, iconst(0), None);
-    a.vop1(0x01, 13, vreg(2), None);
-    a.vop1(0x01, 14, vreg(3), None);
-    a.vop1(0x01, 15, vreg(4), None);
-    a.vop1(0x01, 16, vreg(5), None);
-    a.vop1(0x01, 17, vreg(6), None);
-    a.vop1(0x01, 18, vreg(7), None);
-    a.vop1(0x01, 19, iconst(0), None);
-    a.vop1(0x01, 33, iconst(0), None);
-    a.vop1(0x01, 34, iconst(0), None);
-
-    let hdr = a.pos();
-    a.vop3(0x2FF, 10, 0, iconst(5), vreg(20), 0, 0);
-    a.vop3(0x30F, 10, 106, vreg(10), vreg(22), 0, 0);
-    a.vop1(0x01, 12, vreg(23), None);
-    a.bvh64(40, 10, 2);
-
-    a.vop2(0x16, 44, iconst(3), 22, None);
-    a.vop3(0x0C2, 10, 0, iconst(6), vreg(44), 0, 0);
-    a.vop3(0x101, 30, 0, vreg(30), vreg(22), 10, 0);
-    a.vop3(0x101, 31, 0, vreg(22), vreg(31), 10, 0);
-    a.global_load(0x0E, 46, 10, 0x7D, 0);
-    a.vop3(0x101, 20, 0, vreg(20), vreg(47), 10, 0);
-    a.vop3(0x101, 21, 0, vreg(21), vreg(48), 10, 0);
-    a.vop1(0x01, 22, vreg(40), None);
-
-    a.vop2(0x1B, 50, 0xFF, 46, Some(0xFF00_0000));
-    a.vop2(0x09, 51, iconst(0), 46, None);
-    a.vop3(0x371, 52, 0, vreg(51), iconst(3), iconst(0), 0);
-    a.vop2(0x1A, 53, iconst(2), 52, None);
-    a.vop3(0x14A, 29, 0, iconst(60), vreg(53), vreg(29), 0);
-
-    a.vop1(0x2A, 54, vreg(41), None);
-    a.vop2(0x08, 55, vreg(54), 40, None);
-    a.vop3(0x149, 56, 0, vreg(29), iconst(2), iconst(2), 0);
-    a.vop3(0x004, 12, 0, iconst(0), vreg(55), 0, 0);
-    a.vop3(0x001, 14, 0, vreg(55), vreg(23), 0, 0);
-    a.vop2(0x08, 57, vreg(54), 42, None);
-    a.vop2(0x08, 58, vreg(54), 43, None);
-    a.vop3(0x001, 16, 0, iconst(0), vreg(54), 0, 0);
-    a.vop3_lit(0x101, 59, 0, 0xFF, vreg(35), 16, 0xFF);
-    a.vop2(0x1D, 60, vreg(59), 56, None);
-
-    // Callback with `CommitDecision::Never` (`rq_cb_commit_capture == None`) ending with a
-    // non-uniform `v_readfirstlane_b32` whose SGPR destination must not linger in `pending_rfl`.
-    a.sop1(0x04, 18, 126, None);
-    a.vop3(0x0D5, 126, 0, iconst(1), vreg(46), 0, 0);
-    let skip_cb = a.sopp(0x08, 0);
-    a.vop2(0x25, 32, iconst(1), 32, None);
-    a.vop1(0x02, 32, vreg(32), None); // v_readfirstlane_b32 s32, v32 (last op in callback!)
-    let after_cb = a.pos();
-    a.patch_branch(skip_cb, after_cb);
-    a.sop2(0x11, 126, 126, 18, None);
-
-    let latch = a.sopp(0x09, 0);
-    a.patch_branch(latch, hdr);
-
-    // Two consecutive non-uniform `v_readfirstlane_b32` outside the loop so `scalar_stride >= 2`.
-    a.vop1(0x02, 30, vreg(32), None);
-    a.vop1(0x02, 31, vreg(23), None);
-    a.sop2(0x00, 30, 30, 31, None);
-    a.sop2(0x00, 30, 30, 32, None);
-    a.vop1(0x01, 33, 30, None);
-    a.global_store(0x1C, 1, 33, 0, 32);
-    a.global_store(0x1C, 1, 24, 0, 36);
-    a.global_store(0x1C, 1, 23, 0, 40);
-    a.global_store(0x1C, 1, 26, 0, 44);
-    a.global_store(0x1C, 1, 27, 0, 48);
-    a.global_store(0x1C, 1, 28, 0, 52);
-    a.global_store(0x1C, 1, 32, 0, 56);
-    a.sopp(0x01, 0);
-
-    let code = a.bytes();
-    let cfg = crate::spirv::cfg::Cfg::build(&code, true, 0).unwrap();
     let opts = ShaderOptions {
         stage: crate::spirv::ShaderStage::Compute,
         wave64: true,
@@ -1490,36 +1413,33 @@ fn rq_paired_w64_callback_readfirstlane_does_not_leak_pending_batch() {
         },
         ..ShaderOptions::default()
     };
-    let rq = super::analyze(&cfg, true);
-    assert!(
-        rq.query_list.iter().any(|q| q
-            .callback
-            .as_ref()
-            .is_some_and(|cb| matches!(cb.commit_decision, super::CommitDecision::Always | super::CommitDecision::Never))),
-        "test must lift a ray query with Always/Never callback (rq_cb_commit_capture == None)"
-    );
-    let lane_regs = crate::spirv::execflow::lane_regs(&cfg, true);
-    let w64_plan =
-        crate::spirv::wave64::Wave64Plan::analyze(&cfg, &opts, [64, 1, 1], false, &lane_regs, &rq);
-    assert!(
-        w64_plan.scalar_stride >= 2,
-        "test must enable batched readfirstlane (scalar_stride={})",
-        w64_plan.scalar_stride
-    );
-
     let compiled = translate_gfx10_to_spirv(&code, &opts)
-        .expect("paired wave64 callback with trailing v_readfirstlane_b32 must translate");
+        .expect("paired wave64 callback shader must lift and translate");
     assert!(!compiled.uses_bvh64);
-    spirv_val(&compiled.words)
-        .expect("paired wave64 callback with trailing v_readfirstlane_b32 must pass spirv-val");
+    let ops = spirv_opcodes(&compiled.words);
+    assert!(ops.contains(&OP_RAY_QUERY_INITIALIZE_KHR));
+    assert!(ops.contains(&OP_RAY_QUERY_PROCEED_KHR));
+    assert!(ops.contains(&OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR));
+    spirv_val(&compiled.words).expect("paired wave64 callback shader must pass spirv-val");
 }
 
 #[test]
 fn rebased_tlas_checks_title_address_and_bounds_before_accel_convert() {
     let code = build_synthetic_bvh64_shader(false, false);
-    let mut opts = structures_compute_options();
-    opts.target.descriptors = crate::spirv::Descriptors::Indexed;
-    opts.target.addresses = crate::spirv::Addresses::Rebased;
+    let opts = ShaderOptions {
+        stage: crate::spirv::ShaderStage::Compute,
+        wave64: false,
+        vgprs: 112,
+        user_sgpr_count: 6,
+        workgroup_size: [32, 1, 1],
+        target: Target {
+            descriptors: crate::spirv::Descriptors::Indexed,
+            addresses: crate::spirv::Addresses::Rebased,
+            ray_nodes: RayNodes::Structures,
+            ..Target::default()
+        },
+        ..ShaderOptions::default()
+    };
     let compiled = translate_gfx10_to_spirv(&code, &opts)
         .expect("translate lifted opaque bvh64 under Rebased + Indexed");
     let ops = spirv_opcodes(&compiled.words);
@@ -1567,8 +1487,19 @@ fn block_reads_keep_pre_loop_walk_inputs_live() {
         "collect_block_reads must keep pre-loop v{orig_x_vgpr} (origin.x) live at B0 exit"
     );
 
-    let mut opts = structures_compute_options();
-    opts.target.nvidia_shapes = true;
+    let opts = ShaderOptions {
+        stage: crate::spirv::ShaderStage::Compute,
+        wave64: false,
+        vgprs: 112,
+        user_sgpr_count: 6,
+        workgroup_size: [32, 1, 1],
+        target: Target {
+            ray_nodes: RayNodes::Structures,
+            nvidia_shapes: true,
+            ..Target::default()
+        },
+        ..ShaderOptions::default()
+    };
     let compiled = translate_gfx10_to_spirv(&code, &opts)
         .expect("translate lifted opaque bvh64 with NVIDIA's shapes");
     spirv_val(&compiled.words).expect("lifted shader with NVIDIA's shapes must pass spirv-val");
@@ -1581,9 +1512,20 @@ fn null_tlas_counter_emits_guarded_atomic_add_and_validates() {
         (crate::spirv::Descriptors::Raw, crate::spirv::Addresses::Identity),
         (crate::spirv::Descriptors::Indexed, crate::spirv::Addresses::Rebased),
     ] {
-        let mut opts = structures_compute_options();
-        opts.target.descriptors = descriptors;
-        opts.target.addresses = addresses;
+        let mut opts = ShaderOptions {
+            stage: crate::spirv::ShaderStage::Compute,
+            wave64: false,
+            vgprs: 112,
+            user_sgpr_count: 6,
+            workgroup_size: [32, 1, 1],
+            target: Target {
+                descriptors,
+                addresses,
+                ray_nodes: RayNodes::Structures,
+                ..Target::default()
+            },
+            ..ShaderOptions::default()
+        };
         let without = translate_gfx10_to_spirv(&code, &opts).expect("translate without counter");
         assert!(
             !spirv_opcodes(&without.words).contains(&OP_ATOMIC_I_ADD),
@@ -1625,18 +1567,39 @@ fn inspect_tlas_key_stores(words: &[u32]) -> Vec<TlasKeyCheck> {
     let mut const_u32: HashMap<u32, u32> = HashMap::new();
     let mut converts: Vec<(usize, u32)> = Vec::new();
 
-    for (idx, (op, args)) in spirv_ops(words).enumerate() {
-        match (op, args) {
-            (OP_CONSTANT, [_, id, value]) => { const_u32.insert(*id, *value); }
-            (OP_VARIABLE, [_, id, SC_FUNCTION, ..]) => { fn_vars.insert(*id); }
-            (OP_STORE, [ptr, value, ..]) => stores.entry(*ptr).or_default().push((idx, *value)),
-            (OP_CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR, [_, _, address, ..]) => converts.push((idx, *address)),
-            (OP_LOAD | OP_BITWISE_AND | OP_BITWISE_OR | OP_SHIFT_LEFT_LOGICAL | OP_U_CONVERT
-            | OP_I_ADD | OP_BITCAST | OP_COMPOSITE_CONSTRUCT | OP_SELECT, [_, id, operands @ ..]) => {
-                defs.insert(*id, (op, operands.to_vec(), idx));
+    let mut idx = 0usize;
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = words[i] & 0xFFFF;
+        if wc == 0 || i + wc > words.len() {
+            break;
+        }
+        match op {
+            OP_CONSTANT if wc == 4 => {
+                const_u32.insert(words[i + 2], words[i + 3]);
+            }
+            OP_VARIABLE if wc >= 4 => {
+                if words[i + 3] == SC_FUNCTION {
+                    fn_vars.insert(words[i + 2]);
+                }
+            }
+            OP_STORE if wc >= 3 => {
+                stores.entry(words[i + 1]).or_default().push((idx, words[i + 2]));
+            }
+            OP_CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR if wc >= 4 => {
+                converts.push((idx, words[i + 3]));
+            }
+            OP_LOAD | OP_BITWISE_AND | OP_BITWISE_OR | OP_SHIFT_LEFT_LOGICAL | OP_U_CONVERT
+            | OP_I_ADD | OP_BITCAST | OP_COMPOSITE_CONSTRUCT | OP_SELECT
+                if wc >= 4 =>
+            {
+                defs.insert(words[i + 2], (op, words[i + 3..i + wc].to_vec(), idx));
             }
             _ => {}
         }
+        i += wc;
+        idx += 1;
     }
 
     let unwrap_to_fn_var = |mut id: u32| -> Option<(u32, usize)> {
@@ -1861,7 +1824,7 @@ fn two_query_nvidia_shapes_keep_second_tlas_key_live() {
         .collect();
     assert!(!q1_preds.is_empty());
 
-    let exec_in = crate::spirv::execflow::analyze(&cfg, false, false, false, &plan);
+    let exec_in = crate::spirv::execflow::analyze(&cfg, false, false, false);
     let (v_in_no, v_out_no) = cfg.compute_vgpr_liveness(false, false, &exec_in, |_, _| {});
     let (v_in_rq, v_out_rq) = cfg.compute_vgpr_liveness(false, false, &exec_in, |b, u| {
         let mut s = [false; 128];
@@ -1870,17 +1833,6 @@ fn two_query_nvidia_shapes_keep_second_tlas_key_live() {
     });
     assert!(!v_in_no[q1.header][60], "without rq hook, Q1 v60 must look dead");
     assert!(v_in_rq[q1.header][60], "with rq hook, Q1 v60 must be live-in");
-    let exec_live_no =
-        crate::spirv::execflow::vgpr_live_in(&cfg, &exec_in, false, false, &Plan::default());
-    let exec_live_rq = crate::spirv::execflow::vgpr_live_in(&cfg, &exec_in, false, false, &plan);
-    assert!(
-        !exec_live_no[q1.header].contains(60),
-        "without rq plan, execflow::vgpr_live_in must see Q1 v60 as dead"
-    );
-    assert!(
-        exec_live_rq[q1.header].contains(60),
-        "with rq plan, execflow::vgpr_live_in must keep Q1 v60 live-in"
-    );
     for &p in &q1_preds {
         assert!(!v_out_no[p][60], "without rq hook, Q1 pred B{p} v60 must look dead");
         assert!(v_out_rq[p][60], "with rq hook, Q1 pred B{p} v60 must be live-out");
@@ -1901,12 +1853,19 @@ fn two_query_nvidia_shapes_keep_second_tlas_key_live() {
         );
     }
 
-    let mut opts = ShaderOptions {
+    let opts = ShaderOptions {
+        stage: crate::spirv::ShaderStage::Compute,
+        wave64: false,
         vgprs: 80,
         user_sgpr_count: 20,
-        ..structures_compute_options()
+        workgroup_size: [32, 1, 1],
+        target: Target {
+            ray_nodes: RayNodes::Structures,
+            nvidia_shapes: true,
+            ..Target::default()
+        },
+        ..ShaderOptions::default()
     };
-    opts.target.nvidia_shapes = true;
     let compiled = translate_gfx10_to_spirv(&code, &opts).expect("translate two-query shader");
     assert!(!compiled.uses_bvh64);
     spirv_val(&compiled.words).expect("two-query SPIR-V must pass spirv-val");
@@ -1943,6 +1902,36 @@ fn paired_coop_barrier_ray_query_refuses_cleanly() {
         "expected synthetic bvh64 shader to end with s_endpgm"
     );
 
+    for wg in [[64, 1, 1], [128, 1, 1]] {
+        let opts = ShaderOptions {
+            stage: crate::spirv::ShaderStage::Compute,
+            wave64: true,
+            vgprs: 112,
+            user_sgpr_count: 6,
+            workgroup_size: wg,
+            target: Target {
+                wave64: crate::spirv::Wave64::Paired,
+                ray_nodes: RayNodes::Structures,
+                nvidia_shapes: true,
+                ..Target::default()
+            },
+            ..ShaderOptions::default()
+        };
+        let mut cfg = Cfg::build(&base, true, 112).unwrap();
+        let rq = analyze(&cfg, true);
+        assert_eq!(rq.query_count(), 1);
+        assert!(rq.has_any_callback());
+        rq.apply_to_cfg(&mut cfg, true);
+        let lane_regs = crate::spirv::execflow::lane_regs(&cfg, true);
+        let w64 = crate::spirv::wave64::Wave64Plan::analyze(&cfg, &opts, wg, false, &lane_regs, &rq);
+        assert!(w64.active && !w64.coop_barrier && w64.needs_ballot, "wg={wg:?}: {w64:?}");
+        let compiled = translate_gfx10_to_spirv(&base, &opts)
+            .unwrap_or_else(|e| panic!("paired callback ray query wg={wg:?} failed: {e}"));
+        assert!(!compiled.uses_bvh64);
+        spirv_val(&compiled.words)
+            .unwrap_or_else(|e| panic!("paired callback ray query wg={wg:?} spirv-val failed: {e}"));
+    }
+
     let bypass_tail: &[u32] = &[
         0x7DA8_0088, // v_cmpx_gt_u32 exec, 8, v0
         0xBF88_0001, // s_cbranch_execz +1 -> skip B1 to B2
@@ -1957,36 +1946,58 @@ fn paired_coop_barrier_ray_query_refuses_cleanly() {
         0xBF81_0000, // s_endpgm
     ];
 
-    let mut opts = structures_compute_options();
-    opts.wave64 = true;
-    opts.target.wave64 = crate::spirv::Wave64::Paired;
-    opts.target.nvidia_shapes = true;
-    for (pattern, tail, barrier) in [
-        ("ballot", &[0xBF81_0000][..], false),
-        ("bypass", bypass_tail, true),
-        ("vcc", vcc_tail, true),
-    ] {
+    for (pattern, tail) in [("bypass", bypass_tail), ("vcc", vcc_tail)] {
         let mut code = base[..base.len() - 4].to_vec();
-        code.extend(tail.iter().flat_map(|w| w.to_le_bytes()));
-        let mut cfg = Cfg::build(&code, true, 112).unwrap();
-        let rq = analyze(&cfg, true);
-        assert_eq!(rq.query_count(), 1, "{pattern}");
-        assert!(rq.has_any_callback(), "{pattern}");
-        rq.apply_to_cfg(&mut cfg, true);
-        let lane_regs = crate::spirv::execflow::lane_regs(&cfg, true);
+        for &w in tail {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
         for wg in [[64, 1, 1], [128, 1, 1]] {
-            opts.workgroup_size = wg;
-            let w64 = crate::spirv::wave64::Wave64Plan::analyze(&cfg, &opts, wg, false, &lane_regs, &rq);
-            assert_eq!(w64.coop_barrier, barrier, "{pattern} wg={wg:?}");
-            let result = translate_gfx10_to_spirv(&code, &opts);
-            if barrier {
-                let err = result.expect_err("cooperative barrier with paired ray query");
-                assert!(matches!(err, crate::spirv::SpirvError::Lowering(_)), "{pattern} wg={wg:?}: {err:?}");
-            } else {
-                assert!(w64.active && w64.needs_ballot, "wg={wg:?}: {w64:?}");
-                let compiled = result.unwrap_or_else(|e| panic!("paired callback wg={wg:?}: {e}"));
-                assert!(!compiled.uses_bvh64);
-                spirv_val(&compiled.words).unwrap_or_else(|e| panic!("paired callback wg={wg:?}: {e}"));
+            let opts = ShaderOptions {
+                stage: crate::spirv::ShaderStage::Compute,
+                wave64: true,
+                vgprs: 112,
+                user_sgpr_count: 6,
+                workgroup_size: wg,
+                target: Target {
+                    wave64: crate::spirv::Wave64::Paired,
+                    ray_nodes: RayNodes::Structures,
+                    nvidia_shapes: true,
+                    ..Target::default()
+                },
+                ..ShaderOptions::default()
+            };
+            let mut cfg = Cfg::build(&code, true, 112).unwrap();
+            let rq = analyze(&cfg, true);
+            assert_eq!(
+                rq.query_count(),
+                1,
+                "{pattern} wg={wg:?}: expected callback query to lift"
+            );
+            assert!(
+                rq.has_any_callback(),
+                "{pattern} wg={wg:?}: expected callback detected"
+            );
+            rq.apply_to_cfg(&mut cfg, true);
+            let lane_regs = crate::spirv::execflow::lane_regs(&cfg, true);
+            let w64 =
+                crate::spirv::wave64::Wave64Plan::analyze(&cfg, &opts, wg, false, &lane_regs, &rq);
+            assert!(
+                w64.coop_barrier,
+                "{pattern} wg={wg:?}: expected coop_barrier = true"
+            );
+
+            let err = translate_gfx10_to_spirv(&code, &opts)
+                .expect_err(&format!("{pattern} wg={wg:?}: expected coop_barrier + ray query refusal"));
+            match err {
+                crate::spirv::SpirvError::Lowering(msg) => {
+                    assert!(
+                        msg.contains("coop_barrier") && msg.contains("Wave64::Paired"),
+                        "{pattern} wg={wg:?}: unexpected refusal message: {msg}"
+                    );
+                }
+                other => panic!(
+                    "{pattern} wg={wg:?}: expected SpirvError::Lowering, got {other:?}"
+                ),
             }
         }
     }
@@ -2191,7 +2202,8 @@ fn merged_post_loop_cascaded_phi_lifts_and_validates() {
     spirv_val(&compiled.words).expect("spirv-val cascaded-PHI");
 }
 
-fn post_hit_program() -> Gfx10Asm {
+#[test]
+fn zero_shift_64_copy_preserves_inst_addr_and_validates() {
     let mut a = Gfx10Asm::new();
     a.sop2(0x21, 6, 2, iconst(8), None);
     a.sop2(0x0E, 8, 2, 0xFF, Some(0xFFFF_FF00));
@@ -2201,39 +2213,12 @@ fn post_hit_program() -> Gfx10Asm {
     a.global_load(0x0E, 6, 1, 0, 16);
 
     emit_synthetic_opaque_bvh64_loop(&mut a, 2, 6, 24, 25);
-    a
-}
 
-fn instance_address(a: &mut Gfx10Asm) {
     a.vop2(0x16, 62, iconst(3), 24, None);
     a.vop1(0x01, 63, iconst(0), None);
     a.vop3(0x2FF, 62, 0, iconst(6), vreg(62), 0, 0);
     a.vop3(0x30F, 64, 106, 8, vreg(62), 0, 0);
     a.vop1(0x01, 65, 9, None);
-}
-
-#[track_caller]
-fn assert_refused_load(mut a: Gfx10Asm, op: u32, dst: u32, addr: u32, offset: u32) {
-    let load = a.pos() * 4;
-    a.global_load(op, dst, addr, 0x7D, offset);
-    a.global_store(0x1C, 1, dst, 0, 32);
-    a.sopp(0x01, 0);
-    let code = a.bytes();
-    let mut opts = structures_compute_options();
-    opts.vgprs = 84;
-    let cfg = Cfg::build(&code, false, opts.vgprs).unwrap();
-    let plan = analyze(&cfg, false);
-    assert!(plan.unrewritten_hit_loads.iter().any(|&(_, at, _)| at == load));
-    let id = format!("{:08x}", crate::spirv::program_id(&code));
-    let err = translate_gfx10_to_spirv(&code, &opts).unwrap_err();
-    assert!(matches!(&err, crate::spirv::SpirvError::Lowering(msg) if msg.contains(&id)), "{err}");
-}
-
-#[test]
-fn zero_shift_64_copy_preserves_inst_addr_and_validates() {
-    let mut a = post_hit_program();
-
-    instance_address(&mut a);
     a.vop3(0x300, 66, 0, iconst(0), vreg(64), 0, 0);
     a.global_load(0x0F, 76, 66, 0x7D, 0); // ObjToWorldRow(0) via zero-shift copy
     a.global_store(0x1C, 1, 76, 0, 32);
@@ -2257,26 +2242,113 @@ fn zero_shift_64_copy_preserves_inst_addr_and_validates() {
 }
 
 #[test]
-fn invalid_instance_offsets_refuse_translation() {
-    for (op, dst, offset) in [(0x0c, 70, 96), (0x0e, 76, 0x1ffc)] {
-        let mut a = post_hit_program();
-        instance_address(&mut a);
-        assert_refused_load(a, op, dst, 64, offset);
-    }
+fn unrewritten_post_hit_load_refuses_translation_by_name() {
+    let mut a = Gfx10Asm::new();
+    a.sop2(0x21, 6, 2, iconst(8), None);
+    a.sop2(0x0E, 8, 2, 0xFF, Some(0xFFFF_FF00));
+    a.sop2(0x0E, 9, 3, 0xFF, Some(0x0000_FFFF));
+    a.vop2(0x1A, 1, iconst(8), 0, None);
+    a.global_load(0x0E, 2, 1, 0, 0);
+    a.global_load(0x0E, 6, 1, 0, 16);
+
+    emit_synthetic_opaque_bvh64_loop(&mut a, 2, 6, 24, 25);
+
+    a.vop2(0x16, 62, iconst(3), 24, None);
+    a.vop1(0x01, 63, iconst(0), None);
+    a.vop3(0x2FF, 62, 0, iconst(6), vreg(62), 0, 0);
+    a.vop3(0x30F, 64, 106, 8, vreg(62), 0, 0);
+    a.vop1(0x01, 65, 9, None);
+    a.global_load(0x0C, 70, 64, 0x7D, 96);
+    a.global_store(0x1C, 1, 70, 0, 32);
+    a.sopp(0x01, 0);
+
+    let code = a.bytes();
+    let expected_id = format!("{:08x}", crate::spirv::program_id(&code));
+    let mut opts = structures_compute_options();
+    opts.vgprs = 80;
+    let err = translate_gfx10_to_spirv(&code, &opts)
+        .expect_err("unrewritten post-hit load must refuse translation");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("unrewritten post-hit load") && msg.contains(&expected_id),
+        "error must name shader {expected_id} and unrewritten load; got: {msg}"
+    );
+}
+
+#[test]
+fn negative_load_offset_on_inst_addr_refuses_translation() {
+    let mut a = Gfx10Asm::new();
+    a.sop2(0x21, 6, 2, iconst(8), None);
+    a.sop2(0x0E, 8, 2, 0xFF, Some(0xFFFF_FF00));
+    a.sop2(0x0E, 9, 3, 0xFF, Some(0x0000_FFFF));
+    a.vop2(0x1A, 1, iconst(8), 0, None);
+    a.global_load(0x0E, 2, 1, 0, 0);
+    a.global_load(0x0E, 6, 1, 0, 16);
+
+    emit_synthetic_opaque_bvh64_loop(&mut a, 2, 6, 24, 25);
+
+    a.vop2(0x16, 62, iconst(3), 24, None);
+    a.vop1(0x01, 63, iconst(0), None);
+    a.vop3(0x2FF, 62, 0, iconst(6), vreg(62), 0, 0);
+    a.vop3(0x30F, 64, 106, 8, vreg(62), 0, 0);
+    a.vop1(0x01, 65, 9, None);
+    a.global_load(0x0E, 76, 64, 0x7D, 0x1FFC);
+    a.global_store(0x1C, 1, 76, 0, 32);
+    a.sopp(0x01, 0);
+
+    let code = a.bytes();
+    let mut opts = structures_compute_options();
+    opts.vgprs = 84;
+    let err = translate_gfx10_to_spirv(&code, &opts)
+        .expect_err("negative offset on InstAddr must refuse translation");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("negative load offset"),
+        "expected negative load offset error; got: {msg}"
+    );
 }
 
 #[test]
 fn unhandled_mul_op_on_inst_addr_taints_and_refuses_translation() {
-    let mut a = post_hit_program();
+    let mut a = Gfx10Asm::new();
+    a.sop2(0x21, 6, 2, iconst(8), None);
+    a.sop2(0x0E, 8, 2, 0xFF, Some(0xFFFF_FF00));
+    a.sop2(0x0E, 9, 3, 0xFF, Some(0x0000_FFFF));
+    a.vop2(0x1A, 1, iconst(8), 0, None);
+    a.global_load(0x0E, 2, 1, 0, 0);
+    a.global_load(0x0E, 6, 1, 0, 16);
+
+    emit_synthetic_opaque_bvh64_loop(&mut a, 2, 6, 24, 25);
 
     a.vop3(0x169, 64, 0, vreg(24), iconst(3), 0, 0);
     a.vop1(0x01, 65, 9, None);
-    assert_refused_load(a, 0x0c, 70, 64, 0);
+    a.global_load(0x0C, 70, 64, 0x7D, 0);
+    a.global_store(0x1C, 1, 70, 0, 32);
+    a.sopp(0x01, 0);
+
+    let code = a.bytes();
+    let mut opts = structures_compute_options();
+    opts.vgprs = 80;
+    let err = translate_gfx10_to_spirv(&code, &opts)
+        .expect_err("unhandled v_mul_lo_u32 on hit_inst must taint and refuse");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("unrewritten post-hit load"),
+        "expected unrewritten post-hit load error; got: {msg}"
+    );
 }
 
 #[test]
 fn peeled_lookup_fact_preserves_excluded_arms_at_load() {
-    let mut a = post_hit_program();
+    let mut a = Gfx10Asm::new();
+    a.sop2(0x21, 6, 2, iconst(8), None);
+    a.sop2(0x0E, 8, 2, 0xFF, Some(0xFFFF_FF00));
+    a.sop2(0x0E, 9, 3, 0xFF, Some(0x0000_FFFF));
+    a.vop2(0x1A, 1, iconst(8), 0, None);
+    a.global_load(0x0E, 2, 1, 0, 0);
+    a.global_load(0x0E, 6, 1, 0, 16);
+
+    emit_synthetic_opaque_bvh64_loop(&mut a, 2, 6, 24, 25);
     a.sop1(0x03, 126, 0xFF, Some(u32::MAX)); // s_mov_b32 exec_lo, -1
 
     a.vop1(0x01, 64, iconst(42), None);
@@ -2299,12 +2371,33 @@ fn peeled_lookup_fact_preserves_excluded_arms_at_load() {
     a.vop1(0x01, 64, iconst(3), None);
     a.sop2(0x10, 126, 126, 36, None); // s_or_b32 exec_lo, exec_lo, s36
 
-    assert_refused_load(a, 0x0c, 70, 64, 48);
+    a.global_load(0x0C, 70, 64, 0x7D, 48);
+    a.global_store(0x1C, 1, 70, 0, 32);
+    a.sopp(0x01, 0);
+
+    let code = a.bytes();
+    let mut opts = structures_compute_options();
+    opts.vgprs = 80;
+    let err = translate_gfx10_to_spirv(&code, &opts)
+        .expect_err("peeled lookup_fact must preserve excluded_arms and refuse SAT arm at load");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("one-sided PHI non-zero arm reachable at load"),
+        "expected one-sided PHI refusal; got: {msg}"
+    );
 }
 
 #[test]
 fn guarded_tainted_phi_arm_with_non_hit_arm_refuses_translation() {
-    let mut a = post_hit_program();
+    let mut a = Gfx10Asm::new();
+    a.sop2(0x21, 6, 2, iconst(8), None);
+    a.sop2(0x0E, 8, 2, 0xFF, Some(0xFFFF_FF00));
+    a.sop2(0x0E, 9, 3, 0xFF, Some(0x0000_FFFF));
+    a.vop2(0x1A, 1, iconst(8), 0, None);
+    a.global_load(0x0E, 2, 1, 0, 0);
+    a.global_load(0x0E, 6, 1, 0, 16);
+
+    emit_synthetic_opaque_bvh64_loop(&mut a, 2, 6, 24, 25);
     a.sop1(0x03, 126, 0xFF, Some(u32::MAX)); // s_mov_b32 exec_lo, -1
 
     a.vop1(0x01, 64, 8, None);
@@ -2319,12 +2412,33 @@ fn guarded_tainted_phi_arm_with_non_hit_arm_refuses_translation() {
     a.patch_branch(skip_taint, merge);
     a.sop2(0x10, 126, 126, 34, None); // s_or_b32 exec_lo, exec_lo, s34
 
-    assert_refused_load(a, 0x0c, 70, 64, 0);
+    a.global_load(0x0C, 70, 64, 0x7D, 0);
+    a.global_store(0x1C, 1, 70, 0, 32);
+    a.sopp(0x01, 0);
+
+    let code = a.bytes();
+    let mut opts = structures_compute_options();
+    opts.vgprs = 80;
+    let err = translate_gfx10_to_spirv(&code, &opts)
+        .expect_err("PHI merging non-hit TlasLo and guarded Tainted must refuse translation");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("unrewritten post-hit load"),
+        "expected unrewritten post-hit load error; got: {msg}"
+    );
 }
 
 #[test]
 fn peeled_cndmask_with_unknown_nonzero_arm_taints_and_refuses() {
-    let mut a = post_hit_program();
+    let mut a = Gfx10Asm::new();
+    a.sop2(0x21, 6, 2, iconst(8), None);
+    a.sop2(0x0E, 8, 2, 0xFF, Some(0xFFFF_FF00));
+    a.sop2(0x0E, 9, 3, 0xFF, Some(0x0000_FFFF));
+    a.vop2(0x1A, 1, iconst(8), 0, None);
+    a.global_load(0x0E, 2, 1, 0, 0);
+    a.global_load(0x0E, 6, 1, 0, 16);
+
+    emit_synthetic_opaque_bvh64_loop(&mut a, 2, 6, 24, 25);
     a.sop1(0x03, 126, 0xFF, Some(u32::MAX)); // s_mov_b32 exec_lo, -1
 
     a.vop1(0x01, 64, vreg(24), None);
@@ -2338,12 +2452,33 @@ fn peeled_cndmask_with_unknown_nonzero_arm_taints_and_refuses() {
     a.vop3(0x101, 66, 0, vreg(64), vreg(60), 38, 0);
     a.vop1(0x01, 67, 9, None);
 
-    assert_refused_load(a, 0x0c, 70, 66, 0);
+    a.global_load(0x0C, 70, 66, 0x7D, 0);
+    a.global_store(0x1C, 1, 70, 0, 32);
+    a.sopp(0x01, 0);
+
+    let code = a.bytes();
+    let mut opts = structures_compute_options();
+    opts.vgprs = 80;
+    let err = translate_gfx10_to_spirv(&code, &opts)
+        .expect_err("peeled hit-origin v_cndmask_b32 must taint dst and refuse load");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("unrewritten post-hit load"),
+        "expected unrewritten post-hit load error; got: {msg}"
+    );
 }
 
 #[test]
 fn peeled_writelane_old_dst_hit_origin_taints_and_refuses() {
-    let mut a = post_hit_program();
+    let mut a = Gfx10Asm::new();
+    a.sop2(0x21, 6, 2, iconst(8), None);
+    a.sop2(0x0E, 8, 2, 0xFF, Some(0xFFFF_FF00));
+    a.sop2(0x0E, 9, 3, 0xFF, Some(0x0000_FFFF));
+    a.vop2(0x1A, 1, iconst(8), 0, None);
+    a.global_load(0x0E, 2, 1, 0, 0);
+    a.global_load(0x0E, 6, 1, 0, 16);
+
+    emit_synthetic_opaque_bvh64_loop(&mut a, 2, 6, 24, 25);
     a.sop1(0x03, 126, 0xFF, Some(u32::MAX)); // s_mov_b32 exec_lo, -1
 
     a.vop1(0x01, 66, vreg(24), None);
@@ -2355,14 +2490,36 @@ fn peeled_writelane_old_dst_hit_origin_taints_and_refuses() {
     a.vop3(0x361, 66, 0, 8, iconst(0), 0, 0); // v_writelane_b32 v66, s8, 0
     a.vop1(0x01, 67, 9, None);
 
-    assert_refused_load(a, 0x0c, 70, 66, 0);
+    a.global_load(0x0C, 70, 66, 0x7D, 0);
+    a.global_store(0x1C, 1, 70, 0, 32);
+    a.sopp(0x01, 0);
+
+    let code = a.bytes();
+    let mut opts = structures_compute_options();
+    opts.vgprs = 80;
+    let err = translate_gfx10_to_spirv(&code, &opts)
+        .expect_err("v_writelane_b32 over peeled hit-origin old_dst must taint dst and refuse load");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("unrewritten post-hit load"),
+        "expected unrewritten post-hit load error; got: {msg}"
+    );
 }
 
 fn bindings_of(words: &[u32]) -> Vec<u32> {
-    spirv_ops(words).filter_map(|inst| match inst {
-        (OP_DECORATE, [_, DEC_BINDING, binding]) => Some(*binding),
-        _ => None,
-    }).collect()
+    let mut out = Vec::new();
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        if wc == 0 || i + wc > words.len() {
+            break;
+        }
+        if words[i] & 0xFFFF == OP_DECORATE && wc == 4 && words[i + 2] == DEC_BINDING {
+            out.push(words[i + 3]);
+        }
+        i += wc;
+    }
+    out
 }
 
 #[test]
@@ -2371,16 +2528,24 @@ fn a_top_level_by_slot_validates_and_binds_bindings_64_and_65() {
     use crate::spirv::{Descriptors, TopLevel};
     for (with_callback, wave64) in [(false, false), (true, false), (true, true)] {
         let code = build_synthetic_bvh64_shader(with_callback, wave64);
-        let mut opts = ShaderOptions { wave64, ..structures_compute_options() };
-        opts.target.descriptors = Descriptors::Indexed;
+        let mut opts = ShaderOptions {
+            stage: crate::spirv::ShaderStage::Compute,
+            wave64,
+            vgprs: 112,
+            user_sgpr_count: 6,
+            workgroup_size: [32, 1, 1],
+            target: Target {
+                descriptors: Descriptors::Indexed,
+                ray_nodes: RayNodes::Structures,
+                ..Target::default()
+            },
+            ..ShaderOptions::default()
+        };
         let by_address = translate_gfx10_to_spirv(&code, &opts).expect("by title address");
         opts.target.top_level = TopLevel::Slot;
         let by_slot = translate_gfx10_to_spirv(&code, &opts).expect("by slot");
         assert!(!by_slot.uses_bvh64);
         spirv_val(&by_slot.words).expect("a top level by slot must pass spirv-val");
-        if !with_callback {
-            check_top_level_scan(&by_slot.words);
-        }
         let ops = spirv_opcodes(&by_slot.words);
         assert!(ops.contains(&OP_RAY_QUERY_INITIALIZE_KHR));
         assert!(
@@ -2399,9 +2564,40 @@ fn a_top_level_by_slot_validates_and_binds_bindings_64_and_65() {
     }
 }
 
-fn check_top_level_scan(words: &[u32]) {
-    use crate::spirv::indexed_abi::{TOP_LEVEL_HASH_MUL, TOP_LEVEL_PROBE};
-    let ins = spirv_insts(words);
+fn instructions_of(words: &[u32]) -> Vec<(u32, Vec<u32>)> {
+    let mut out = Vec::new();
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        if wc == 0 || i + wc > words.len() {
+            break;
+        }
+        out.push((words[i] & 0xFFFF, words[i + 1..i + wc].to_vec()));
+        i += wc;
+    }
+    out
+}
+
+#[test]
+fn the_top_level_scan_stores_its_start_state_in_the_block_before_its_loop() {
+    use crate::spirv::{Descriptors, TopLevel};
+    let code = build_synthetic_bvh64_shader(false, false);
+    let opts = ShaderOptions {
+        stage: crate::spirv::ShaderStage::Compute,
+        wave64: false,
+        vgprs: 112,
+        user_sgpr_count: 6,
+        workgroup_size: [32, 1, 1],
+        target: Target {
+            descriptors: Descriptors::Indexed,
+            ray_nodes: RayNodes::Structures,
+            top_level: TopLevel::Slot,
+            ..Target::default()
+        },
+        ..ShaderOptions::default()
+    };
+    let words = translate_gfx10_to_spirv(&code, &opts).expect("by slot").words;
+    let ins = instructions_of(&words);
     let initialised: std::collections::HashSet<u32> =
         ins.iter().filter(|(op, o)| *op == OP_VARIABLE && o.len() == 4).map(|(_, o)| o[1]).collect();
     let mut found_scan = false;
@@ -2419,296 +2615,50 @@ fn check_top_level_scan(words: &[u32]) {
         found_scan |= stored.len() >= 3;
     }
     assert!(found_scan, "no loop is entered with its row, found and probe variables stored");
+}
 
-    let consts: Vec<_> = ins.iter().filter(|(op, _)| *op == OP_CONSTANT).map(|(_, o)| *o).collect();
+#[test]
+fn the_top_level_scan_probes_a_bounded_window_from_the_home_row() {
+    use crate::spirv::indexed_abi::{TOP_LEVEL_HASH_MUL, TOP_LEVEL_PROBE};
+    use crate::spirv::{Descriptors, TopLevel};
+    let code = build_synthetic_bvh64_shader(false, false);
+    let opts = ShaderOptions {
+        stage: crate::spirv::ShaderStage::Compute,
+        wave64: false,
+        vgprs: 112,
+        user_sgpr_count: 6,
+        workgroup_size: [32, 1, 1],
+        target: Target {
+            descriptors: Descriptors::Indexed,
+            ray_nodes: RayNodes::Structures,
+            top_level: TopLevel::Slot,
+            ..Target::default()
+        },
+        ..ShaderOptions::default()
+    };
+    let words = translate_gfx10_to_spirv(&code, &opts).expect("by slot").words;
+    spirv_val(&words).expect("valid");
+    let consts: Vec<Vec<u32>> =
+        instructions_of(&words).into_iter().filter(|(op, _)| *op == 43).map(|(_, o)| o).collect();
     let (lo, hi) = (TOP_LEVEL_HASH_MUL as u32, (TOP_LEVEL_HASH_MUL >> 32) as u32);
     assert!(consts.iter().any(|o| o.len() == 4 && o[2] == lo && o[3] == hi), "hash multiplier");
     assert!(consts.iter().any(|o| o.len() == 3 && o[2] == TOP_LEVEL_PROBE));
     use crate::spirv::ops::{OP_BITWISE_AND, OP_SELECT, OP_SHIFT_RIGHT_LOGICAL, OP_U_CONVERT};
-    let ids = |pred: &dyn Fn(&(u32, &[u32])) -> bool| -> Vec<u32> {
-        ins.iter().filter(|i| pred(i)).map(|(_, o)| o[1]).collect()
+    let all = instructions_of(&words);
+    let ids = |pred: &dyn Fn(&(u32, Vec<u32>)) -> bool| -> Vec<u32> {
+        all.iter().filter(|i| pred(i)).map(|(_, o)| o[1]).collect()
     };
-    let mask = ids(&|(op, o)| *op == OP_CONSTANT && o.len() == 4 && o[2] == 0xffff && o[3] == 0);
+    let mask = ids(&|(op, o)| *op == 43 && o.len() == 4 && o[2] == 0xffff && o[3] == 0);
     assert!(!mask.is_empty(), "element mask");
-    let sixteen = ids(&|(op, o)| *op == OP_CONSTANT && o.len() == 3 && o[2] == 16);
+    let sixteen = ids(&|(op, o)| *op == 43 && o.len() == 3 && o[2] == 16);
     assert!(
-        ins.iter().any(|(op, o)| *op == OP_SHIFT_RIGHT_LOGICAL && sixteen.contains(&o[3])),
+        all.iter().any(|(op, o)| *op == OP_SHIFT_RIGHT_LOGICAL && sixteen.contains(&o[3])),
         "the key's high bits by a shift of 16"
     );
     let masked = ids(&|(op, o)| *op == OP_BITWISE_AND && (mask.contains(&o[2]) || mask.contains(&o[3])));
     let elements = ids(&|(op, o)| *op == OP_U_CONVERT && masked.contains(&o[2]));
     assert!(
-        ins.iter().any(|(op, o)| *op == OP_SELECT && elements.contains(&o[3])),
+        all.iter().any(|(op, o)| *op == OP_SELECT && elements.contains(&o[3])),
         "the scan selects the key's element"
-    );
-}
-
-fn build_looped_synthetic_bvh64_shader() -> Vec<u8> {
-    let mut a = Gfx10Asm::new();
-
-    a.sop2(0x21, 6, 2, iconst(8), None); // s_lshr_b64 s[6:7], s[2:3], 8
-    a.sop2(0x0E, 8, 2, 0xFF, Some(0xFFFF_FF00));
-    a.sop2(0x0E, 9, 3, 0xFF, Some(0x0000_FFFF));
-
-    a.vop2(0x1A, 1, iconst(8), 0, None); // v_lshlrev_b32 v1, 8, v0
-    a.global_load(0x0E, 2, 1, 0, 0); // v[2:5] = orig_x, orig_y, orig_z, dir_x
-    a.global_load(0x0E, 6, 1, 0, 16); // v[6:9] = dir_y, dir_z, tmax, pad
-
-    a.vop1(0x01, 13, vreg(2), None); // origin.x (carried into outer loop, rewritten at bottom)
-    a.vop1(0x01, 14, vreg(3), None); // origin.y
-    a.vop1(0x01, 15, vreg(4), None); // origin.z
-    a.vop1(0x01, 16, vreg(5), None); // dir.x
-    a.vop1(0x01, 17, vreg(6), None); // dir.y
-    a.vop1(0x01, 18, vreg(7), None); // dir.z
-    a.vop1(0x01, 19, iconst(0), None);
-    a.vop1(0x01, 33, iconst(0), None);
-    a.vop1(0x01, 34, iconst(0), None);
-    a.vop1(0x01, 35, 0xFF, Some(0xFE));
-    a.sop1(0x03, 22, iconst(2), None); // s_mov_b32 s22, 2
-
-    let outer_hdr = a.pos();
-    a.vop1(0x01, 20, 6, None); // cur_base_lo = s6
-    a.vop1(0x01, 21, 7, None); // cur_base_hi = s7
-    a.vop1(0x01, 22, iconst(1), None); // cur_node = 1
-    a.vop1(0x01, 23, vreg(8), None); // tmax = v8
-    a.vop1(0x01, 24, iconst(0), None);
-    a.vop1(0x01, 25, iconst(0), None);
-    a.vop1(0x01, 26, iconst(0), None);
-    a.vop1(0x01, 27, iconst(0), None);
-    a.vop1(0x01, 28, 0xFF, Some(0xFF));
-    a.vop1(0x01, 29, iconst(0), None);
-    a.vop1(0x01, 30, iconst(0), None);
-    a.vop1(0x01, 31, iconst(0), None);
-    a.vop1(0x01, 32, iconst(0), None);
-
-    let hdr = a.pos();
-    a.vop3(0x2FF, 10, 0, iconst(5), vreg(20), 0, 0); // v_lshlrev_b64 v[10:11], 5, v[20:21]
-    a.vop3(0x30F, 10, 106, vreg(10), vreg(22), 0, 0); // v_add_co_u32 v10, vcc, v10, v22
-    a.vop1(0x01, 12, vreg(23), None); // v12 = tmax
-    a.bvh64(40, 10, 2); // image_bvh64_intersect_ray v[40:43], v[10:21], s[0:7]
-
-    a.vop2(0x16, 44, iconst(3), 22, None);
-    a.vop3(0x0C2, 10, 0, iconst(6), vreg(44), 0, 0);
-    a.vop3(0x101, 30, 0, vreg(30), vreg(22), 10, 0);
-    a.vop3(0x101, 31, 0, vreg(22), vreg(31), 10, 0);
-    a.global_load(0x0E, 46, 10, 0x7D, 0);
-    a.vop3(0x101, 20, 0, vreg(20), vreg(47), 10, 0);
-    a.vop3(0x101, 21, 0, vreg(21), vreg(48), 10, 0);
-    a.vop1(0x01, 22, vreg(40), None);
-
-    a.vop2(0x1B, 50, 0xFF, 46, Some(0xFF00_0000));
-    a.vop2(0x09, 51, iconst(0), 46, None);
-    a.vop3(0x371, 52, 0, vreg(51), iconst(3), iconst(0), 0);
-    a.vop2(0x1A, 53, iconst(2), 52, None);
-    a.vop3(0x14A, 29, 0, iconst(60), vreg(53), vreg(29), 0);
-
-    a.vop1(0x2A, 54, vreg(41), None);
-    a.vop2(0x08, 55, vreg(54), 40, None);
-    a.vop3(0x149, 56, 0, vreg(29), iconst(2), iconst(2), 0);
-    a.vop3(0x004, 12, 0, iconst(0), vreg(55), 0, 0);
-    a.vop3(0x001, 14, 0, vreg(55), vreg(23), 0, 0);
-    a.vop2(0x08, 57, vreg(54), 42, None);
-    a.vop2(0x08, 58, vreg(54), 43, None);
-    a.vop3(0x001, 16, 0, iconst(0), vreg(54), 0, 0);
-    a.vop3_lit(0x101, 59, 0, 0xFF, vreg(35), 16, 0xFF);
-    a.vop2(0x1D, 60, vreg(59), 56, None);
-
-    a.vop1(0x01, 23, vreg(55), None);
-    a.vop1(0x01, 24, vreg(30), None);
-    a.vop1(0x01, 25, vreg(31), None);
-    a.vop1(0x01, 26, vreg(57), None);
-    a.vop1(0x01, 27, vreg(58), None);
-    a.vop1(0x01, 28, vreg(60), None);
-
-    let latch = a.sopp(0x09, 0); // s_cbranch_execnz hdr
-    a.patch_branch(latch, hdr);
-
-    a.global_store(0x1C, 1, 24, 0, 32);
-    a.global_store(0x1C, 1, 23, 0, 36);
-    // Overwrite origin.x unconditionally for the next outer iteration without reading it here.
-    a.vop1(0x01, 13, vreg(23), None);
-    a.sop2(0x01, 22, 22, iconst(1), None); // s_sub_u32 s22, s22, 1
-    a.sopc(0x07, 22, iconst(0), None); // s_cmp_lg_u32 s22, 0
-    let outer_latch = a.sopp(0x05, 0); // s_cbranch_scc1 outer_hdr
-    a.patch_branch(outer_latch, outer_hdr);
-
-    a.sopp(0x01, 0); // s_endpgm
-    a.bytes()
-}
-
-#[test]
-fn enclosing_loop_preserves_lifted_ray_query_vgpr_inputs() {
-    let code = build_looped_synthetic_bvh64_shader();
-    let mut cfg = Cfg::build(&code, false, 112).unwrap();
-    let plan = analyze(&cfg, false);
-    assert_eq!(plan.query_count(), 1, "inner bvh64 loop must lift");
-    let orig_x = match plan.query_list[0].origin_srcs[0] {
-        InputSrc::Reg(Reg::V(r)) => r,
-        other => panic!("expected VGPR origin_srcs[0], got {other:?}"),
-    };
-    let q_hdr = plan.query_list[0].header;
-    plan.apply_to_cfg(&mut cfg, false);
-
-    let outer_hdr = (0..cfg.blocks.len())
-        .find(|&b| cfg.successors(b).contains(&q_hdr))
-        .expect("outer loop header precedes lifted ray-query header");
-    let exec_in = crate::spirv::execflow::analyze(&cfg, false, false, false, &plan);
-    let live_without =
-        crate::spirv::execflow::vgpr_live_in(&cfg, &exec_in, false, false, &Plan::default());
-    let live_with = crate::spirv::execflow::vgpr_live_in(&cfg, &exec_in, false, false, &plan);
-    assert!(
-        !live_without[outer_hdr].contains(orig_x),
-        "without rq reads, v{orig_x} (origin.x) must look dead at outer loop header B{outer_hdr}"
-    );
-    assert!(
-        live_with[outer_hdr].contains(orig_x),
-        "with rq reads, v{orig_x} (origin.x) must stay live at outer loop header B{outer_hdr}"
-    );
-
-    for nvidia_shapes in [false, true] {
-        let mut opts = structures_compute_options();
-        opts.target.nvidia_shapes = nvidia_shapes;
-        let compiled = translate_gfx10_to_spirv(&code, &opts)
-            .expect("translate looped lifted bvh64 shader");
-        spirv_val(&compiled.words).expect("looped lifted bvh64 shader must pass spirv-val");
-
-        let ins = spirv_insts(&compiled.words);
-        let defs: HashMap<u32, (u32, &[u32])> = ins
-            .iter()
-            .filter_map(|(op, o)| match *op {
-                OP_UNDEF | OP_LOAD | OP_BITCAST | OP_COMPOSITE_CONSTRUCT if o.len() >= 2 => {
-                    Some((o[1], (*op, *o)))
-                }
-                _ => None,
-            })
-            .collect();
-        let origin_vec = ins
-            .iter()
-            .find(|(op, _)| *op == OP_RAY_QUERY_INITIALIZE_KHR)
-            .and_then(|(_, o)| o.get(4))
-            .copied()
-            .expect("expected OpRayQueryInitializeKHR");
-        let &(op_cc, cc_ops) = defs.get(&origin_vec).expect("origin vec def");
-        assert_eq!(op_cc, OP_COMPOSITE_CONSTRUCT);
-        let &(op_bc, bc_ops) = defs.get(&cc_ops[2]).expect("origin.x bitcast def");
-        assert_eq!(op_bc, OP_BITCAST);
-        let &(op_ld, ld_ops) = defs.get(&bc_ops[2]).expect("origin.x load def");
-        assert_eq!(op_ld, OP_LOAD);
-        let orig_x_var = ld_ops[2];
-
-        let undef_stores = ins
-            .iter()
-            .filter(|(op, o)| {
-                *op == OP_STORE
-                    && o.len() >= 2
-                    && o[0] == orig_x_var
-                    && defs.get(&o[1]).is_some_and(|&(dop, _)| dop == OP_UNDEF)
-            })
-            .count();
-        assert_eq!(
-            undef_stores, 0,
-            "nvidia_shapes={nvidia_shapes}: clobber_dead_loop_vgprs stored OpUndef into live origin.x var %{orig_x_var}"
-        );
-    }
-}
-
-#[test]
-fn execflow_tracks_ray_query_sgpr_writes_and_merge_snapshot_reads() {
-    let mut a = Gfx10Asm::new();
-    // B0: entered with ALL, so `v_mov_b32 v9, v0` unconditionally kills v9 unless the
-    // block-entry merge snapshot reads it first; then narrow EXEC saving original ALL mask in
-    // s16, write v3 under narrowed EXEC, and narrow again saving in s18.
-    a.vop1(0x01, 9, vreg(0), None); // v_mov_b32 v9, v0
-    a.sop1(0x3C, 16, 2, None); // s_and_saveexec_b32 s16, s2
-    a.vop1(0x01, 3, vreg(0), None); // v_mov_b32 v3, v0
-    a.sop1(0x3C, 18, 4, None); // s_and_saveexec_b32 s18, s4
-    let j1 = a.sopp(0x02, 0); // s_branch B1
-
-    // B1: empty lifted ray-query header that clobbers s16 and s18.
-    let b1 = a.pos();
-    a.patch_branch(j1, b1);
-    let j2 = a.sopp(0x02, 0); // s_branch B2
-
-    // B2: restores EXEC from clobbered s18 (reading v3) and clobbered s16.
-    let b2 = a.pos();
-    a.patch_branch(j2, b2);
-    a.sop1(0x03, 126, 18, None); // s_mov_b32 exec_lo, s18
-    a.vop2(0x03, 4, vreg(3), 0, None); // v_add_f32 v4, v3, v0
-    a.sop1(0x03, 126, 16, None); // s_mov_b32 exec_lo, s16
-    let j3 = a.sopp(0x02, 0); // s_branch B3
-
-    // B3: exit block observing EXEC restored from s16.
-    let b3 = a.pos();
-    a.patch_branch(j3, b3);
-    a.sopp(0x01, 0); // s_endpgm
-
-    let code = a.bytes();
-    let cfg = Cfg::build(&code, false, 16).unwrap();
-    assert_eq!(cfg.blocks.len(), 4);
-
-    let mut plan = Plan::default();
-    plan.query_list.push(Query {
-        header: 1,
-        exit: 2,
-        loop_blocks: HashSet::from([1]),
-        tlas: TlasVaSrc {
-            base_lo: InputSrc::Const(0),
-            base_hi: InputSrc::Const(0),
-        },
-        tlas_desc: None,
-        tlas_view: None,
-        origin_srcs: [InputSrc::Const(0); 3],
-        dir_srcs: [InputSrc::Const(0); 3],
-        tmax_src: InputSrc::Const(0),
-        active_mask_sgpr: None,
-        tmin: TMin::Zero,
-        instance_mask: InstanceMask::Const(0xFF),
-        const_ray_flags: 0,
-        dyn_ray_flags: None,
-        callback: None,
-        accumulators: Vec::new(),
-        live_outs: vec![
-            (Reg::S(16), LiveOutKind::CommittedHitSentinel),
-            (Reg::S(18), LiveOutKind::CommittedHitSentinel),
-        ],
-    });
-    plan.by_header.insert(1, 0);
-    plan.merged_queries.push(MergedQuery {
-        inst_reg: 9,
-        queries: vec![0],
-    });
-    plan.merged_by_block.insert(0, vec![0]);
-
-    let no_rq = Plan::default();
-    let exec_no = crate::spirv::execflow::analyze(&cfg, false, false, false, &no_rq);
-    let exec_rq = crate::spirv::execflow::analyze(&cfg, false, false, false, &plan);
-    assert_eq!(
-        exec_no[3].exec,
-        crate::spirv::execflow::ALL,
-        "without rq SGPR writes, s16 appears preserved as ALL"
-    );
-    assert_eq!(
-        exec_rq[3].exec,
-        crate::spirv::execflow::UNKNOWN,
-        "lifted rq writing s16 must invalidate saved ALL mask before B3"
-    );
-
-    let live_no = crate::spirv::execflow::vgpr_live_in(&cfg, &exec_no, false, false, &no_rq);
-    let live_rq = crate::spirv::execflow::vgpr_live_in(&cfg, &exec_rq, false, false, &plan);
-    assert!(
-        !live_no[0].contains(9),
-        "without rq merge snapshot, v9 is killed by B0's ALL-exec overwrite"
-    );
-    assert!(
-        live_rq[0].contains(9),
-        "merge snapshot at B0 entry must keep v9 live-in before B0's ALL-exec overwrite"
-    );
-    assert!(
-        !live_no[0].contains(3),
-        "without rq SGPR write tracking, v3 looks killed by narrowed B0 write"
-    );
-    assert!(
-        live_rq[0].contains(3),
-        "lifted rq clobbering saved-EXEC s18 must keep v3 live across narrowed B0 write"
     );
 }

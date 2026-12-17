@@ -182,8 +182,7 @@ impl<'a> LoweringCtx<'a> {
             let mut ddx_arr = [zero_f; 4];
             let mut ddy_arr = [zero_f; 4];
             if has_grad {
-                // `_g16` packs the derivatives as halves even without a16.
-                if a16 || tokens.contains(&"g16") {
+                if a16 {
                     let gx = self.unpack_a16_floats(&mut cursor, grad_cnt);
                     let gy = self.unpack_a16_floats(&mut cursor, grad_cnt);
                     ddx_arr[..grad_cnt].copy_from_slice(&gx[..grad_cnt]);
@@ -649,7 +648,6 @@ impl<'a> LoweringCtx<'a> {
 
         let saved_cache = std::mem::take(&mut self.cache);
         let (state, p) = self.b.begin_helper_function(
-            "indexed image resinfo",
             uvec4_ty,
             &[u32_ty, u32_ty, u32_ty, u32_ty],
             FUNC_CONTROL_NONE,
@@ -760,7 +758,6 @@ impl<'a> LoweringCtx<'a> {
 
         let saved_cache = std::mem::take(&mut self.cache);
         let (state, p) = self.b.begin_helper_function(
-            "indexed image load",
             uvec4_ty,
             &[u32_ty, u32_ty, u32_ty, ivec4_ty, i32_ty],
             FUNC_CONTROL_NONE,
@@ -876,7 +873,6 @@ impl<'a> LoweringCtx<'a> {
 
         let saved_cache = std::mem::take(&mut self.cache);
         let (state, p) = self.b.begin_helper_function(
-            "indexed image store",
             void_ty,
             &[bool_ty, u32_ty, u32_ty, ivec4_ty, i32_ty, vec4_ty],
             FUNC_CONTROL_NONE,
@@ -1031,14 +1027,14 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn intern_indexed_literal_sampler(&mut self, ssharp: [u32; 4], compare: bool) -> u32 {
-        for &(existing, compared, spec_id) in &self.indexed_literal_samplers {
+        for &(existing, compared, spec_id, _) in &self.indexed_literal_samplers {
             if existing == ssharp && compared == compare {
                 return spec_id;
             }
         }
         let spec_idx = self.indexed_literal_samplers.len() as u32;
-        let id = self.b.spec_const_u32(spec_idx, 0);
-        self.indexed_literal_samplers.push((ssharp, compare, id));
+        let (id, rel_offset) = self.b.spec_const_u32(spec_idx, 0);
+        self.indexed_literal_samplers.push((ssharp, compare, id, rel_offset));
         id
     }
 

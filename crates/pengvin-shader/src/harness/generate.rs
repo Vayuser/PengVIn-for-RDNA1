@@ -72,7 +72,9 @@ impl Host for SliceHost<'_> {
         if addr >= self.base && end <= self.base + self.memory.len() as u64 {
             let at = (addr - self.base) as usize;
             out.copy_from_slice(&self.memory[at..at + out.len()]);
-            self.touched[(at / 4)..=((at + out.len() - 1) / 4)].fill(true);
+            for k in (at / 4)..=((at + out.len() - 1) / 4) {
+                self.touched[k] = true;
+            }
             return true;
         }
         if addr < BACKGROUND.0 || end > BACKGROUND.1 {

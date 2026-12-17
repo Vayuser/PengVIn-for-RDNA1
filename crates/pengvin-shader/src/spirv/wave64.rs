@@ -52,7 +52,6 @@ pub(crate) struct Wave64Plan {
     pub needs_xfer: bool,
     pub needs_lds_sync: bool,
     pub needs_sync: bool,
-    pub scalar_stride: u32,
     pub reserved_lds_bytes: u32,
 }
 
@@ -269,7 +268,7 @@ fn has_nonuniform_barrier(cfg: &Cfg) -> bool {
     false
 }
 
-pub(crate) fn is_ballot_producer(name: &str) -> bool {
+fn is_ballot_producer(name: &str) -> bool {
     name.starts_with("v_cmp_")
         || name.starts_with("v_cmpx_")
         || name.contains("_co_")
@@ -323,7 +322,7 @@ pub(crate) fn non_exec_ballot_dst(fields: &crate::gfx10::Fields, name: &str) -> 
     if name.starts_with("v_cmp_") {
         if let Fields::Valu(v) = fields {
             let code = match v.dst {
-                Some(Operand::Scalar { code, .. }) => code,
+                Some(Operand::Scalar { code, .. }) => code & 0x7F,
                 _ => 106,
             };
             return (code < 126).then_some(code);
@@ -337,7 +336,7 @@ pub(crate) fn non_exec_ballot_dst(fields: &crate::gfx10::Fields, name: &str) -> 
     {
         if let Fields::Valu(v) = fields {
             let code = match v.carry {
-                Some(Operand::Scalar { code, .. }) => code,
+                Some(Operand::Scalar { code, .. }) => code & 0x7F,
                 None if name.contains("_co_") => 106,
                 _ => return None,
             };
@@ -419,7 +418,7 @@ pub(crate) fn compute_local_ballots(
             && lane_regs.get(&reg).is_some_and(|lr| lr.pure)
         {
             if let Some(Operand::Scalar { code, .. }) = v.dst {
-                let c = usize::from(code);
+                let c = usize::from(code & 0x7F);
                 if c < 126 {
                     let key = (reg, lane);
                     let parity_bit = 1u8 << (c & 1);
@@ -859,7 +858,6 @@ fn is_uniform_buffer_load_write(
 pub(crate) fn compute_uniform_readfirstlanes(
     cfg: &Cfg,
     opts: &ShaderOptions,
-    rq: &super::rayquery::Plan,
 ) -> HashSet<usize> {
     use crate::gfx10::{Fields, Operand};
     let mut out = HashSet::new();
@@ -868,7 +866,6 @@ pub(crate) fn compute_uniform_readfirstlanes(
         true,
         opts.stage == ShaderStage::Pixel,
         opts.dispatch_threads && opts.stage == ShaderStage::Compute,
-        rq,
     );
     let pixel = opts.stage == ShaderStage::Pixel;
     for (b, blk) in cfg.blocks.iter().enumerate() {
@@ -949,66 +946,6 @@ pub(crate) fn compute_uniform_readfirstlanes(
     out
 }
 
-pub(crate) fn w64_inst_allows_pending_rfl(name: &str) -> bool {
-    name == "v_readfirstlane_b32"
-        || name == "s_nop"
-        || name == "v_nop"
-        || name.starts_with("s_waitcnt")
-        || name == "s_clause"
-}
-
-fn compute_max_rfl_batch(cfg: &Cfg, uniform_rfl: &HashSet<usize>) -> u32 {
-    use crate::gfx10::{Fields, NULL, Operand};
-    let mut best = 1u32;
-    for blk in &cfg.blocks {
-        let mut pending = [false; 128];
-        let mut count = 0u32;
-        for inst in &blk.insts {
-            let name = inst.name().unwrap_or("");
-            if !w64_inst_allows_pending_rfl(name) {
-                pending = [false; 128];
-                count = 0;
-                continue;
-            }
-            let fields = inst.fields(true);
-            let mut sr = [false; 128];
-            let mut sw = [false; 128];
-            super::cfg::collect_sgpr_rw(&fields, name, &mut sr, &mut sw);
-            if (0..126).any(|c| sr[c] && pending[c]) || sw[126] || sw[127] {
-                pending = [false; 128];
-                count = 0;
-            }
-            if name == "v_readfirstlane_b32" && !uniform_rfl.contains(&inst.offset) {
-                if let Fields::Valu(v) = &fields
-                    && let Some(Operand::Scalar { code, .. }) = v.dst
-                    && code != NULL
-                    && code < 126
-                {
-                    let idx = usize::from(code & 0x7F);
-                    if !pending[idx] {
-                        pending[idx] = true;
-                        count += 1;
-                        if count > best {
-                            best = count;
-                        }
-                    }
-                } else {
-                    pending = [false; 128];
-                    count = 0;
-                }
-            } else {
-                for c in 0..126 {
-                    if sw[c] && pending[c] {
-                        pending[c] = false;
-                        count = count.saturating_sub(1);
-                    }
-                }
-            }
-        }
-    }
-    best.min(8)
-}
-
 pub(crate) fn inst_yield_reason(
     inst: &crate::gfx10::Instruction,
     plan: &Wave64Plan,
@@ -1034,7 +971,10 @@ pub(crate) fn inst_yield_reason(
         }
     }
     if (name == "v_readfirstlane_b32" && !uniform_rfl.contains(&inst.offset))
-        || matches!(name, "ds_append" | "ds_consume")
+        || matches!(
+            name,
+            "ds_bpermute_b32" | "ds_permute_b32" | "ds_append" | "ds_consume"
+        )
     {
         return Some(name);
     }
@@ -2173,7 +2113,12 @@ impl<'a> CoopLocalEnv<'a> {
             || name.contains("_atomic_") && matches!(inst.encoding, E::Smem)
             || matches!(
                 name,
-                "ds_append" | "ds_consume" | "s_wqm_b32" | "s_wqm_b64"
+                "ds_bpermute_b32"
+                    | "ds_permute_b32"
+                    | "ds_append"
+                    | "ds_consume"
+                    | "s_wqm_b32"
+                    | "s_wqm_b64"
             )
         {
             return false;
@@ -2299,7 +2244,7 @@ impl<'a> CoopLocalEnv<'a> {
             if let Fields::Valu(v) = &fields
                 && let Some(Operand::Scalar { code, .. }) = v.dst
             {
-                let c = usize::from(code);
+                let c = usize::from(code & 0x7F);
                 if c >= 126 {
                     return false;
                 }
@@ -2331,7 +2276,7 @@ impl<'a> CoopLocalEnv<'a> {
                 return false;
             }
             if let Some(Operand::Scalar { code, .. }) = v.dst {
-                let c = usize::from(code);
+                let c = usize::from(code & 0x7F);
                 if c >= 126 {
                     return false;
                 }
@@ -2434,7 +2379,7 @@ impl<'a> CoopLocalEnv<'a> {
             writes.sgpr[126] = true;
             writes.sgpr[127] = true;
             if let Some(Operand::Scalar { code, .. }) = v.dst {
-                let dc = usize::from(code);
+                let dc = usize::from(code & 0x7F);
                 if dc < 125 {
                     state.sgpr[dc] = HalfTaint::Mask;
                     state.parity[dc] = (dc & 1) as u8;
@@ -3528,8 +3473,8 @@ impl<'a> CoopLocalEnv<'a> {
             state.scc_bool_vid = 0;
             writes.scc = true;
         } else {
-            for (c, &written) in exp_w.iter().enumerate().take(126) {
-                if written {
+            for c in 0..126 {
+                if exp_w[c] {
                     Self::invalidate_scc_pair_if_written(state, c);
                 }
             }
@@ -3670,7 +3615,7 @@ impl<'a> CoopLocalEnv<'a> {
                     else {
                         return false;
                     };
-                    let sk_c = usize::from(sk);
+                    let sk_c = usize::from(sk & 0x7F);
                     if sk_c >= 126 || sk_c == rem_c || sk_c == rem_c + 1 {
                         return false;
                     }
@@ -3939,30 +3884,30 @@ impl<'a> CoopLocalEnv<'a> {
         };
         let max_k1 = (idx + 16).min(insts.len());
         let mut k1 = None;
-        for (j, inst) in insts.iter().enumerate().take(max_k1).skip(idx + 1) {
-            if let Some((d1, a1, b1, w1)) = parse_xor(inst)
+        for j in (idx + 1)..max_k1 {
+            if let Some((d1, a1, b1, w1)) = parse_xor(&insts[j])
                 && same_pair(a1, b1, w1)
                 && d1 != d0
             {
                 k1 = Some((j, d1));
                 break;
             }
-            if touches_pair_or_scc(inst) {
+            if touches_pair_or_scc(&insts[j]) {
                 return None;
             }
         }
         let (k1, d1) = k1?;
         let max_k2 = (k1 + 16).min(insts.len());
         let mut k2 = None;
-        for (j, inst) in insts.iter().enumerate().take(max_k2).skip(k1 + 1) {
-            if let Some((d2, a2, b2, w2)) = parse_xor(inst)
+        for j in (k1 + 1)..max_k2 {
+            if let Some((d2, a2, b2, w2)) = parse_xor(&insts[j])
                 && same_pair(a2, b2, w2)
                 && d2 == d0
             {
                 k2 = Some(j);
                 break;
             }
-            if touches_pair_or_scc(inst) {
+            if touches_pair_or_scc(&insts[j]) {
                 return None;
             }
         }
@@ -3970,12 +3915,12 @@ impl<'a> CoopLocalEnv<'a> {
         let mut tmp_state = state.clone();
         let mut tmp_writes = WriteLog::default();
         let mut tmp_scc = HashSet::new();
-        for (j, inst) in insts.iter().enumerate().take(k2).skip(idx + 1) {
+        for j in (idx + 1)..k2 {
             if j == k1 {
                 continue;
             }
             if !self.step_inst(
-                inst,
+                &insts[j],
                 &mut tmp_state,
                 tracker,
                 &mut tmp_writes,
@@ -4151,7 +4096,7 @@ impl<'a> CoopLocalEnv<'a> {
         else {
             return false;
         };
-        let s_pick = usize::from(s_pick_raw);
+        let s_pick = usize::from(s_pick_raw & 0x7F);
         if s_pick >= 126 {
             return false;
         }
@@ -4337,10 +4282,10 @@ impl<'a> CoopLocalEnv<'a> {
                             let Some(Operand::Scalar { code, .. }) = v.dst else {
                                 return None;
                             };
-                            let sc = usize::from(code);
+                            let sc = usize::from(code & 0x7F);
                             if high {
                                 let &(ident, v_src) = red_capture.get(&slot)?;
-                                if sc >= 128 || pending_red.is_some() {
+                                if pending_red.is_some() {
                                     return None;
                                 }
                                 pending_red = Some((sc, ident, v_src, false));
@@ -4527,12 +4472,15 @@ impl<'a> CoopLocalEnv<'a> {
             false
         };
 
-        type CheckBlock<'a> = dyn Fn(usize, bool, &mut WriteLog, &mut HashSet<usize>) -> Option<Option<(usize, u32, u8)>> + 'a;
-
         fn validate_region(
             r: &Region,
             is_all_equal: bool,
-            check_block: &CheckBlock<'_>,
+            check_block: &dyn Fn(
+                usize,
+                bool,
+                &mut WriteLog,
+                &mut HashSet<usize>,
+            ) -> Option<Option<(usize, u32, u8)>>,
             block_narrows: &dyn Fn(usize, usize, u8) -> bool,
             arm_w: &mut WriteLog,
             arm_scc64: &mut HashSet<usize>,
@@ -6652,7 +6600,7 @@ impl Wave64Plan {
         let mut needs_xfer = false;
         let needs_lds_sync = active && compute_lds_hazards(cfg, true).0;
         let uniform_rfl = if active && !has_harness {
-            compute_uniform_readfirstlanes(cfg, opts, rq_plan)
+            compute_uniform_readfirstlanes(cfg, opts)
         } else {
             HashSet::new()
         };
@@ -6683,6 +6631,8 @@ impl Wave64Plan {
                     || matches!(name, "ds_append" | "ds_consume")
                 {
                     needs_scalar = true;
+                } else if matches!(name, "ds_bpermute_b32" | "ds_permute_b32") {
+                    needs_xfer = true;
                 } else if name == "v_readlane_b32" {
                     let fields = inst.fields(true);
                     let is_pure = if let crate::gfx10::Fields::Valu(v) = fields {
@@ -6711,59 +6661,11 @@ impl Wave64Plan {
             && !coop_barrier
             && max_waves > 1
             && (needs_ballot || needs_scalar || needs_xfer || needs_lds_sync);
-        let base_lds_bytes = (if needs_ballot { max_waves * 4 * 4 } else { 0 })
+        let reserved_lds_bytes = (if needs_ballot { max_waves * 4 * 4 } else { 0 })
             + (if needs_scalar { max_waves * 2 * 4 } else { 0 })
             + (if needs_xfer { max_waves * 128 * 4 } else { 0 })
             + (if needs_sync { max_waves * 4 } else { 0 })
             + (if coop_barrier { 6 * 4 } else { 0 });
-        let vgpr_array_len = u32::from(cfg.max_vgpr.max(opts.vgprs).clamp(1, 256));
-        let shared_vgpr_bytes = if opts.wave64
-            && opts.vgprs != 0
-            && opts.stage == ShaderStage::Compute
-            && !has_harness
-        {
-            let rows = vgpr_array_len.saturating_sub(u32::from(opts.vgprs)).max(1);
-            max_waves * rows * 32 * 4
-        } else {
-            0
-        };
-        let scalar_stride = if active
-            && !coop_barrier
-            && !needs_sync
-            && !has_harness
-            && opts.probe.is_none()
-            && opts.stage == ShaderStage::Compute
-            && needs_scalar
-            && !(cfg.uses_lds && opts.lds_bytes == 0)
-        {
-            let max_run = compute_max_rfl_batch(cfg, &uniform_rfl);
-            if max_run >= 2 {
-                let stage_limit = opts.target.lds_limits.compute;
-                let guest_lds_bytes = opts
-                    .lds_bytes
-                    .div_ceil(4)
-                    .saturating_mul(4)
-                    .saturating_add(if cfg.uses_lds { 4 } else { 0 });
-                let headroom = stage_limit
-                    .saturating_sub(guest_lds_bytes)
-                    .saturating_sub(shared_vgpr_bytes)
-                    .saturating_sub(base_lds_bytes);
-                let per_slot_bytes = max_waves * 2 * 4;
-                let max_slots = (1 + (headroom.min(4096) / per_slot_bytes.max(1))).min(8);
-                let cap_pow2 = 1u32 << (31 - max_slots.leading_zeros());
-                max_run.next_power_of_two().min(cap_pow2)
-            } else {
-                1
-            }
-        } else {
-            1
-        };
-        let reserved_lds_bytes = base_lds_bytes
-            + if needs_scalar {
-                max_waves * 2 * (scalar_stride - 1) * 4
-            } else {
-                0
-            };
 
         Self {
             active,
@@ -6777,7 +6679,6 @@ impl Wave64Plan {
             needs_xfer,
             needs_lds_sync,
             needs_sync,
-            scalar_stride,
             reserved_lds_bytes,
         }
     }
@@ -6942,25 +6843,9 @@ impl<'a> LoweringCtx<'a> {
         if let Some(id) = self.w64.scalar_var {
             return id;
         }
-        let stride = self.w64.plan.scalar_stride.max(1);
-        let id = self.w64_wg_array(self.w64.plan.max_waves * 2 * stride);
+        let id = self.w64_wg_array(self.w64.plan.max_waves * 2);
         self.w64.scalar_var = Some(id);
         id
-    }
-
-    fn w64_scalar_slot_base(&mut self, v_wave: u32, ping: u32) -> u32 {
-        let u32_ty = self.b.ty_u32();
-        let c1 = self.b.const_u32(1);
-        let w2 = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[v_wave, c1]);
-        let pair = self.b.emit_res(OP_I_ADD, u32_ty, &[w2, ping]);
-        let stride = self.w64.plan.scalar_stride.max(1);
-        debug_assert!(stride.is_power_of_two());
-        if stride <= 1 {
-            pair
-        } else {
-            let sh = self.b.const_u32(stride.trailing_zeros());
-            self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[pair, sh])
-        }
     }
 
     fn w64_xfer_var(&mut self) -> u32 {
@@ -7064,7 +6949,6 @@ impl<'a> LoweringCtx<'a> {
 
         let saved_cache = std::mem::take(&mut self.cache);
         let (state, p) = self.b.begin_helper_function(
-            "w64 pair sync",
             void_ty,
             &[u32_ty, u32_ty],
             FUNC_CONTROL_NONE,
@@ -7289,58 +7173,6 @@ impl<'a> LoweringCtx<'a> {
             .emit_res(OP_GROUP_NON_UNIFORM_BROADCAST, u32_ty, &[scope, src0, lane])
     }
 
-    /// Batched cross-half `v_readfirstlane_b32`: readfirstlanes under the same `EXEC` mask share
-    /// one `w64_first_active_lane`, one `if (v_lane == first_lane)` branch, and one `w64_pair_sync`.
-    pub(crate) fn w64_readfirstlane_batch(&mut self, srcs: &[u32]) -> Vec<u32> {
-        debug_assert!(!srcs.is_empty() && srcs.len() <= self.w64.plan.scalar_stride.max(1) as usize);
-        debug_assert!(!self.w64_yield_splits_blocks());
-        let u32_ty = self.b.ty_u32();
-        let bool_ty = self.b.ty_bool();
-        let lo = self.read_sgpr(126);
-        let hi = self.read_sgpr(127);
-        let (first_lane, _) = self.w64_first_active_lane(lo, hi);
-        let v_lane = self.w64_lane_id();
-        let v_wave = self.w64_wave_id();
-        let (ping, target_epoch) = self.w64_advance_ping();
-        let base = self.w64_scalar_slot_base(v_wave, ping);
-        let batch_var = self.w64_scalar_var();
-        let ptr_ty = self.b.ty_ptr(SC_WORKGROUP, u32_ty);
-
-        let is_first = self.b.emit_res(OP_I_EQUAL, bool_ty, &[v_lane, first_lane]);
-        let then_lbl = self.b.alloc_id();
-        let merge_lbl = self.b.alloc_id();
-        self.b.selection_merge(merge_lbl);
-        self.b.branch_cond(is_first, then_lbl, merge_lbl);
-        self.b.label(then_lbl);
-        for (j, &src0) in srcs.iter().enumerate() {
-            let idx = if j == 0 {
-                base
-            } else {
-                let jc = self.b.const_u32(j as u32);
-                self.b.emit_res(OP_I_ADD, u32_ty, &[base, jc])
-            };
-            let p = self.b.access_chain(ptr_ty, batch_var, &[idx]);
-            self.b.store_workgroup(p, src0);
-        }
-        self.b.branch(merge_lbl);
-        self.b.label(merge_lbl);
-
-        self.w64_pair_sync(v_wave, target_epoch);
-
-        let mut out = Vec::with_capacity(srcs.len());
-        for j in 0..srcs.len() {
-            let idx = if j == 0 {
-                base
-            } else {
-                let jc = self.b.const_u32(j as u32);
-                self.b.emit_res(OP_I_ADD, u32_ty, &[base, jc])
-            };
-            let p = self.b.access_chain(ptr_ty, batch_var, &[idx]);
-            out.push(self.b.load_workgroup(u32_ty, p));
-        }
-        out
-    }
-
     pub(crate) fn w64_readfirstlane(&mut self, src0: u32) -> u32 {
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
@@ -7350,7 +7182,9 @@ impl<'a> LoweringCtx<'a> {
         let v_lane = self.w64_lane_id();
         let v_wave = self.w64_wave_id();
         let (ping, target_epoch) = self.w64_advance_ping();
-        let slot = self.w64_scalar_slot_base(v_wave, ping);
+        let c1 = self.b.const_u32(1);
+        let w2 = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[v_wave, c1]);
+        let slot = self.b.emit_res(OP_I_ADD, u32_ty, &[w2, ping]);
         let scalar_var = self.w64_scalar_var();
         let ptr_ty = self.b.ty_ptr(SC_WORKGROUP, u32_ty);
 
@@ -7376,13 +7210,25 @@ impl<'a> LoweringCtx<'a> {
         self.b.load_workgroup(u32_ty, p)
     }
 
-    pub(crate) fn w64_shuffle(&mut self, val: u32, target_lane: u32) -> u32 {
+    /// When `mask_inactive_zero` is true (`ds_bpermute_b32`), inactive source lanes contribute `0`.
+    pub(crate) fn w64_shuffle(
+        &mut self,
+        val: u32,
+        target_lane: u32,
+        mask_inactive_zero: bool,
+    ) -> u32 {
         let u32_ty = self.b.ty_u32();
         let c0 = self.b.const_u32(0);
         let c6 = self.b.const_u32(6);
         let c7 = self.b.const_u32(7);
         let c32 = self.b.const_u32(32);
         let c63 = self.b.const_u32(63);
+        let write_val = if mask_inactive_zero && self.cfg.modifies_exec && !self.exec_all {
+            let act = self.exec_active();
+            self.b.select(u32_ty, act, val, c0)
+        } else {
+            val
+        };
         let v_wave = self.w64_wave_id();
         let v_lane = self.w64_lane_id();
         let (ping, target_epoch) = self.w64_advance_ping();
@@ -7395,7 +7241,7 @@ impl<'a> LoweringCtx<'a> {
 
         let w_idx = self.b.emit_res(OP_I_ADD, u32_ty, &[base, v_lane]);
         let w_ptr = self.b.access_chain(ptr_ty, xfer_var, &[w_idx]);
-        self.b.store_workgroup(w_ptr, val);
+        self.b.store_workgroup(w_ptr, write_val);
 
         if !self.w64.plan.always_has_partner {
             let hp = self.w64_has_partner(v_wave);
@@ -7426,6 +7272,51 @@ impl<'a> LoweringCtx<'a> {
         self.b.load_workgroup(u32_ty, r_ptr)
     }
 
+    pub(crate) fn w64_ds_permute(&mut self, val: u32, dst_lane: u32) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        let c0 = self.b.const_u32(0);
+        let c6 = self.b.const_u32(6);
+        let c7 = self.b.const_u32(7);
+        let c63 = self.b.const_u32(63);
+        let v_wave = self.w64_wave_id();
+        let v_lane = self.w64_lane_id();
+        let (ping, epoch_clear) = self.w64_advance_ping();
+        let w128 = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[v_wave, c7]);
+        let p64 = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[ping, c6]);
+        let base = self.b.emit_res(OP_I_ADD, u32_ty, &[w128, p64]);
+        let xfer_var = self.w64_xfer_var();
+        let ptr_ty = self.b.ty_ptr(SC_WORKGROUP, u32_ty);
+
+        let my_idx = self.b.emit_res(OP_I_ADD, u32_ty, &[base, v_lane]);
+        let my_ptr = self.b.access_chain(ptr_ty, xfer_var, &[my_idx]);
+        self.b.store_workgroup(my_ptr, c0);
+        let (base, val, dst_lane, my_idx) = if self.w64_yield_splits_blocks() {
+            let r = self.coop_sync_vals(&[base, val, dst_lane, my_idx]);
+            (r[0], r[1], r[2], r[3])
+        } else {
+            self.w64_pair_sync(v_wave, epoch_clear);
+            (base, val, dst_lane, my_idx)
+        };
+
+        let clamped_dst = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[dst_lane, c63]);
+        self.emit_guarded(|ctx| {
+            let d_idx = ctx.b.emit_res(OP_I_ADD, u32_ty, &[base, clamped_dst]);
+            let d_ptr = ctx.b.access_chain(ptr_ty, xfer_var, &[d_idx]);
+            ctx.b.store_workgroup(d_ptr, val);
+        });
+
+        let my_idx = if self.w64_yield_splits_blocks() {
+            self.coop_sync_1(my_idx)
+        } else {
+            let epoch_push = self.w64_next_epoch();
+            self.w64_pair_sync(v_wave, epoch_push);
+            my_idx
+        };
+
+        let r_ptr = self.b.access_chain(ptr_ty, xfer_var, &[my_idx]);
+        self.b.load_workgroup(u32_ty, r_ptr)
+    }
+
     pub(crate) fn w64_ds_append_consume(&mut self, atomic_op: u32, at: u32, lanes: u32) -> u32 {
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
@@ -7435,7 +7326,9 @@ impl<'a> LoweringCtx<'a> {
         let v_lane = self.w64_lane_id();
         let v_wave = self.w64_wave_id();
         let (ping, target_epoch) = self.w64_advance_ping();
-        let slot = self.w64_scalar_slot_base(v_wave, ping);
+        let c1 = self.b.const_u32(1);
+        let w2 = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[v_wave, c1]);
+        let slot = self.b.emit_res(OP_I_ADD, u32_ty, &[w2, ping]);
         let scalar_var = self.w64_scalar_var();
         let ptr_ty = self.b.ty_ptr(SC_WORKGROUP, u32_ty);
 
@@ -7501,11 +7394,6 @@ impl<'a> LoweringCtx<'a> {
         assert_eq!(
             self.coop_inline_depth, 0,
             "coop_yield called inside an inline yield-free region"
-        );
-        self.close_fused_group();
-        debug_assert!(
-            !self.in_region,
-            "coop_yield called inside a divergent lane region"
         );
         let coop = self.w64.coop.as_mut().expect("coop_yield requires coop_mode");
         let cont_pc = coop.next_pc;
@@ -8304,16 +8192,14 @@ enum HoistNode {
     Loop(Vec<HoistNode>),
     Break,
     Continue,
-    Exit(u32),
-    Dispatch(Vec<Vec<HoistNode>>),
 }
 
 impl HoistNode {
     /// True when the node can leave the rest of the innermost hoisted loop's iteration
-    /// (`Break`/`Continue`/`Exit`, or an `If`/`Dispatch` holding one outside a nested hoisted loop).
+    /// (`Break`/`Continue`, or an `If` holding one outside a nested hoisted loop).
     fn escapes(&self) -> bool {
         match self {
-            HoistNode::Break | HoistNode::Continue | HoistNode::Exit(_) => true,
+            HoistNode::Break | HoistNode::Continue => true,
             HoistNode::If {
                 then_nodes,
                 else_nodes,
@@ -8324,9 +8210,6 @@ impl HoistNode {
                         .as_ref()
                         .is_some_and(|e| e.iter().any(HoistNode::escapes))
             }
-            HoistNode::Dispatch(arms) => {
-                arms.iter().any(|arm| arm.iter().any(HoistNode::escapes))
-            }
             HoistNode::Inline(_)
             | HoistNode::LocalHalf(..)
             | HoistNode::Block(_)
@@ -8334,33 +8217,20 @@ impl HoistNode {
         }
     }
 
-    fn max_loop_depth(&self) -> u32 {
+    fn has_loop(&self) -> bool {
         match self {
-            HoistNode::Loop(body) => {
-                1 + body.iter().map(HoistNode::max_loop_depth).max().unwrap_or(0)
-            }
+            HoistNode::Loop(_) => true,
             HoistNode::If {
                 then_nodes,
                 else_nodes,
                 ..
             } => {
-                let t = then_nodes
-                    .iter()
-                    .map(HoistNode::max_loop_depth)
-                    .max()
-                    .unwrap_or(0);
-                let e = else_nodes
-                    .as_ref()
-                    .and_then(|e| e.iter().map(HoistNode::max_loop_depth).max())
-                    .unwrap_or(0);
-                t.max(e)
+                then_nodes.iter().any(HoistNode::has_loop)
+                    || else_nodes
+                        .as_ref()
+                        .is_some_and(|e| e.iter().any(HoistNode::has_loop))
             }
-            HoistNode::Dispatch(arms) => arms
-                .iter()
-                .flat_map(|arm| arm.iter().map(HoistNode::max_loop_depth))
-                .max()
-                .unwrap_or(0),
-            _ => 0,
+            _ => false,
         }
     }
 }
@@ -8601,7 +8471,10 @@ fn analyze_deferred_rfl_arm(
                 {
                     return false;
                 }
-                if matches!(name, "ds_append" | "ds_consume") {
+                if matches!(
+                    name,
+                    "ds_bpermute_b32" | "ds_permute_b32" | "ds_append" | "ds_consume"
+                ) {
                     return false;
                 }
                 if name == "v_readlane_b32" {
@@ -8633,7 +8506,7 @@ fn analyze_deferred_rfl_arm(
                 let Some(Operand::Scalar { code, .. }) = v.dst else {
                     return false;
                 };
-                let c = usize::from(code);
+                let c = usize::from(code & 0x7F);
                 if c >= 106 || deferred_sgpr[c] || written_before[c] || entries.len() >= max_slots {
                     return false;
                 }
@@ -9163,31 +9036,21 @@ impl<'a> LoweringCtx<'a> {
         // Hoisted loops keep one u32 per wave in LDS; with the deferred-RFL slots it must fit in
         // the 6 u32s `coop_barrier` reserves (`reserved_lds_bytes`), which this plan does not
         // otherwise use.
-        let max_hoist_loop_depth = steps
-            .iter()
-            .map(|st| match st {
-                UniformStep::HoistedYieldIf {
-                    then_nodes,
-                    else_nodes,
-                    ..
-                } => {
-                    let t = then_nodes
-                        .iter()
-                        .map(HoistNode::max_loop_depth)
-                        .max()
-                        .unwrap_or(0);
-                    let e = else_nodes
+        let has_hoisted_loop = steps.iter().any(|st| match st {
+            UniformStep::HoistedYieldIf {
+                then_nodes,
+                else_nodes,
+                ..
+            } => {
+                then_nodes.iter().any(HoistNode::has_loop)
+                    || else_nodes
                         .as_ref()
-                        .and_then(|e| e.iter().map(HoistNode::max_loop_depth).max())
-                        .unwrap_or(0);
-                    t.max(e)
-                }
-                _ => 0,
-            })
-            .max()
-            .unwrap_or(0);
+                        .is_some_and(|e| e.iter().any(HoistNode::has_loop))
+            }
+            _ => false,
+        });
         let waves = self.w64.plan.max_waves.max(1);
-        if max_hoist_loop_depth > 0 && waves * (max_hoist_loop_depth + max_deferred_slots) > 6 {
+        if has_hoisted_loop && waves * (1 + max_deferred_slots) > 6 {
             refuse("hoisted loop flags do not fit the reserved LDS");
             return None;
         }
@@ -9315,25 +9178,12 @@ impl<'a> LoweringCtx<'a> {
             }
             Region::Break if in_loop => Some(vec![HoistNode::Break]),
             Region::Continue if in_loop => Some(vec![HoistNode::Continue]),
-            Region::Exit(k) if in_loop => Some(vec![HoistNode::Exit(*k)]),
-            Region::Dispatch(arms) => {
-                let mut planned = Vec::with_capacity(arms.len());
-                for arm in arms {
-                    planned.push(self.plan_hoisted_arm(
-                        arm,
-                        block_yields,
-                        local_meta,
-                        cont_live,
-                        in_loop,
-                    )?);
-                }
-                Some(vec![HoistNode::Dispatch(planned)])
-            }
             Region::End(_)
             | Region::Return
             | Region::Break
             | Region::Continue
-            | Region::Exit(_) => None,
+            | Region::Exit(_)
+            | Region::Dispatch(_) => None,
         }
     }
 
@@ -9343,7 +9193,6 @@ impl<'a> LoweringCtx<'a> {
             "hoisted yield inside an inline yield-free region"
         );
         assert!(!self.in_region, "hoisted yield inside a divergent EXEC region");
-        self.close_fused_group();
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
         let mut hoist = self.w64_hoist.take().expect("w64_hoist_yield requires a hoisted arm");
@@ -9653,53 +9502,17 @@ impl<'a> LoweringCtx<'a> {
                     else_nodes,
                 } => self.lower_hoisted_if(*header, cond_op, then_nodes, else_nodes.as_deref())?,
                 HoistNode::Loop(body) => self.lower_hoisted_loop(body)?,
-                HoistNode::Break | HoistNode::Continue | HoistNode::Exit(_) => {
-                    if let HoistNode::Exit(k) = node {
-                        let var = self.exit_var();
-                        let v = self.b.const_u32(*k);
-                        self.b.store(var, v);
-                    }
+                HoistNode::Break | HoistNode::Continue => {
                     let hoist = self.w64_hoist.as_ref().expect("hoisted arm");
                     let lp = hoist.loops.last().ok_or_else(|| {
                         SpirvError::Lowering("hoisted break outside a hoisted loop".into())
                     })?;
                     let (active, run) = (lp.active, lp.run);
                     let c_false = self.b.const_bool(false);
-                    if matches!(node, HoistNode::Break | HoistNode::Exit(_)) {
+                    if matches!(node, HoistNode::Break) {
                         self.b.store(active, c_false);
                     }
                     self.b.store(run, c_false);
-                }
-                HoistNode::Dispatch(arms) => {
-                    if !arms.is_empty() {
-                        let var = self.exit_var();
-                        let u32_ty = self.b.ty_u32();
-                        let bool_ty = self.b.ty_bool();
-                        let sel = self.b.load(u32_ty, var);
-                        let f = self.b.const_bool(false);
-                        let last = arms.len() - 1;
-                        let mut pred_vars = Vec::with_capacity(arms.len());
-                        for (k, arm) in arms.iter().enumerate() {
-                            if arm.is_empty() {
-                                pred_vars.push(None);
-                                continue;
-                            }
-                            let pv = self.b.local_var_init(bool_ty, f);
-                            let kc = self.b.const_u32(k as u32);
-                            let cond = if k == last {
-                                self.b.emit_res(OP_U_GREATER_THAN_EQUAL, bool_ty, &[sel, kc])
-                            } else {
-                                self.b.emit_res(OP_I_EQUAL, bool_ty, &[sel, kc])
-                            };
-                            self.b.store(pv, cond);
-                            pred_vars.push(Some(pv));
-                        }
-                        for (pv, arm) in pred_vars.into_iter().zip(arms.iter()) {
-                            if let Some(pv) = pv {
-                                self.lower_hoisted_level(pv, false, arm)?;
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -10781,27 +10594,6 @@ impl<'a> LoweringCtx<'a> {
         res
     }
 
-    pub(crate) fn lower_structured_paired_w64(
-        &mut self,
-        region: &Region,
-    ) -> Result<bool, SpirvError> {
-        let block_yields = compute_block_yields(
-            self.cfg,
-            &self.w64.plan,
-            &self.lane_regs,
-            &self.w64.uniform_readfirstlanes,
-            &self.w64.local_ballots,
-            &self.barriers_left_out,
-        );
-        if !region_has_yield(region, &block_yields) {
-            return self.lower_region(region);
-        }
-        let local_meta = CoopLocalMeta::new(self.cfg, self.w64.plan, &self.lane_regs);
-        let no_live = [false; 128];
-        let cont_live = Some((&no_live, false, local_meta.no_lanes_live.as_slice()));
-        self.lower_region_local_half_rec(region, &local_meta, &block_yields, cont_live, false)
-    }
-
     fn region_is_trivial_exit(&self, r: &Region) -> bool {
         match r {
             Region::Return => true,
@@ -10957,80 +10749,70 @@ impl<'a> LoweringCtx<'a> {
                         .lower_with_local_half_meta(std::slice::from_ref(region), &half_meta);
                 }
                 self.lower_block_body(&self.cfg.blocks[*header])?;
-                let then_empty = self.region_is_empty(then_body);
-                let else_empty = else_body
-                    .as_deref()
-                    .is_none_or(|er| self.region_is_empty(er));
-                if then_empty && else_empty {
-                    return Ok(false);
-                }
-                let _tally = super::op_tally::structure(cond_op, "if");
                 let cond = self.eval_branch_cond_in_block(cond_op, Some(*header));
-                self.lower_if_arms(
-                    cond,
-                    then_empty,
-                    else_empty,
-                    |ctx| {
-                        ctx.lower_region_local_half_rec(
-                            then_body,
-                            local_meta,
-                            block_yields,
-                            cont_live,
-                            after_has_code,
-                        )
-                    },
-                    |ctx| {
-                        ctx.lower_region_local_half_rec(
-                            else_body.as_deref().expect("checked non-empty"),
-                            local_meta,
-                            block_yields,
-                            cont_live,
-                            after_has_code,
-                        )
-                    },
-                )
-            }
-            Region::Loop(body) => {
-                let env = local_meta.env(
-                    self.cfg,
-                    &self.lane_regs,
-                    &self.w64.uniform_readfirstlanes,
-                    &self.exec_in,
-                );
-                if !after_has_code
-                    && !region_has_active_barrier(self.cfg, region, &self.barriers_left_out)
-                    && let Some(half_meta) = env.check_local_half_suffix_with_exits(
-                        std::slice::from_ref(region),
-                        block_yields,
-                    )
-                {
-                    return self
-                        .lower_with_local_half_meta(std::slice::from_ref(region), &half_meta);
-                }
-                if let Some((_, half_meta)) = env.find_local_half_prefix(
-                    std::slice::from_ref(region),
-                    block_yields,
-                    cont_live,
-                ) {
-                    return self
-                        .lower_with_local_half_meta(std::slice::from_ref(region), &half_meta);
-                }
-                let body_cont_live = region_entry_block(body).map(|b| {
-                    (
-                        &local_meta.live_in[b],
-                        local_meta.scc_live_in[b],
-                        local_meta.lane_live_in[b].as_slice(),
-                    )
-                });
-                self.lower_loop_with(body, |ctx| {
-                    ctx.lower_region_local_half_rec(
-                        body,
+                let merge_lbl = self.b.alloc_id();
+                let then_lbl = self.b.alloc_id();
+                if let Some(else_r) = else_body.as_deref() {
+                    let else_lbl = self.b.alloc_id();
+                    self.b.selection_merge(merge_lbl);
+                    self.b.branch_cond(cond, then_lbl, else_lbl);
+
+                    self.b.label(then_lbl);
+                    self.invalidate_cache();
+                    let then_ended = self.lower_region_local_half_rec(
+                        then_body,
                         local_meta,
                         block_yields,
-                        body_cont_live,
-                        true,
-                    )
-                })
+                        cont_live,
+                        after_has_code,
+                    )?;
+                    if !then_ended {
+                        self.b.branch(merge_lbl);
+                    }
+
+                    self.b.label(else_lbl);
+                    self.invalidate_cache();
+                    let else_ended = self.lower_region_local_half_rec(
+                        else_r,
+                        local_meta,
+                        block_yields,
+                        cont_live,
+                        after_has_code,
+                    )?;
+                    if !else_ended {
+                        self.b.branch(merge_lbl);
+                    }
+
+                    if then_ended && else_ended {
+                        self.b.label(merge_lbl);
+                        self.b.emit(OP_UNREACHABLE, &[]);
+                        self.invalidate_cache();
+                        return Ok(true);
+                    }
+                    self.b.label(merge_lbl);
+                    self.invalidate_cache();
+                    Ok(false)
+                } else {
+                    self.b.selection_merge(merge_lbl);
+                    self.b.branch_cond(cond, then_lbl, merge_lbl);
+
+                    self.b.label(then_lbl);
+                    self.invalidate_cache();
+                    let then_ended = self.lower_region_local_half_rec(
+                        then_body,
+                        local_meta,
+                        block_yields,
+                        cont_live,
+                        after_has_code,
+                    )?;
+                    if !then_ended {
+                        self.b.branch(merge_lbl);
+                    }
+
+                    self.b.label(merge_lbl);
+                    self.invalidate_cache();
+                    Ok(false)
+                }
             }
             _ => self.lower_region(region),
         }

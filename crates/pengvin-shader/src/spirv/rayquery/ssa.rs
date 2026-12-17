@@ -539,9 +539,7 @@ impl SsaProg {
             }
         }
 
-        /// An instruction's offset, name, fields, reads and writes.
-        type RawInst = (usize, &'static str, Fields, Vec<Reg>, Vec<Reg>);
-        let mut raw_insts: Vec<Vec<RawInst>> =
+        let mut raw_insts: Vec<Vec<(usize, &'static str, Fields, Vec<Reg>, Vec<Reg>)>> =
             vec![Vec::new(); n];
         let mut def_blocks: BTreeMap<Reg, Vec<usize>> = BTreeMap::new();
         let mut all_regs: HashSet<Reg> = HashSet::new();

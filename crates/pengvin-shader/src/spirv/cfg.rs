@@ -4,53 +4,6 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use crate::ShaderError;
 use crate::gfx10::{self, Encoding, Fields, Flow, Instruction, NULL, Operand};
 
-/// The SGPRs a program reads before it writes them: read in the entry block before a write there
-/// that `always_runs`, or read anywhere else with no such write in the entry block.
-fn live_in_sgprs(
-    entry: &[Instruction],
-    wave64: bool,
-    read_sgprs: &[bool; 128],
-    always_runs: impl Fn(&Instruction) -> bool,
-) -> [bool; 106] {
-    let mut live_in = [false; 106];
-    let mut written = [false; 106];
-    for inst in entry {
-        let mut r = [false; 128];
-        let mut w = [false; 128];
-        collect_sgpr_rw(&inst.fields(wave64), inst.name().unwrap_or(""), &mut r, &mut w);
-        let always = always_runs(inst);
-        for s in 0..106 {
-            if r[s] && !written[s] {
-                live_in[s] = true;
-            }
-            if w[s] && always {
-                written[s] = true;
-            }
-        }
-    }
-    for s in 0..106 {
-        if read_sgprs[s] && !written[s] {
-            live_in[s] = true;
-        }
-    }
-    live_in
-}
-
-/// The branch condition "the merged program running is one of `mask`" ([`Cfg::guard_variants`]).
-pub(crate) fn variant_cond(mask: u32) -> &'static str {
-    static NAMES: std::sync::Mutex<Option<HashMap<u32, &'static str>>> = std::sync::Mutex::new(None);
-    let mut names = NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    names
-        .get_or_insert_with(HashMap::new)
-        .entry(mask)
-        .or_insert_with(|| Box::leak(format!("variant_{mask:08x}").into_boxed_str()))
-}
-
-/// The mask of a [`variant_cond`] condition.
-pub(crate) fn variant_of(cond_op: &str) -> Option<u32> {
-    u32::from_str_radix(cond_op.strip_prefix("variant_")?, 16).ok()
-}
-
 #[derive(Debug, Clone)]
 pub enum Terminator {
     Jump(usize),
@@ -425,10 +378,7 @@ fn touches_memory(inst: &Instruction) -> bool {
 
 impl Cfg {
     pub fn build(code: &[u8], wave64: bool, hint_vgprs: u16) -> Result<Self, ShaderError> {
-        Self::from_decoded(gfx10::decode(code)?, code.len(), wave64, hint_vgprs)
-    }
-
-    pub(super) fn from_decoded(list: Vec<Instruction>, len: usize, wave64: bool, hint_vgprs: u16) -> Result<Self, ShaderError> {
+        let list = gfx10::decode(code)?;
         if list.is_empty() {
             return Ok(Self {
                 blocks: vec![BasicBlock {
@@ -453,7 +403,7 @@ impl Cfg {
         let mut flows = Vec::with_capacity(list.len());
         let mut leaders = vec![0usize];
         for (i, inst) in list.iter().enumerate() {
-            let flow = gfx10::control(inst, len, |at| {
+            let flow = gfx10::control(inst, code.len(), |at| {
                 list[..list.partition_point(|x| x.offset < at)].last()
             })?;
             if let Flow::Jump(t) | Flow::Branch(t) = flow {
@@ -608,7 +558,27 @@ impl Cfg {
             }
         }
 
-        let live_in_sgprs = live_in_sgprs(&blocks[0].insts, wave64, &read_sgprs, |_| true);
+        let mut live_in_sgprs = [false; 106];
+        let mut written_in_entry = [false; 106];
+        for inst in &blocks[0].insts {
+            let fields = inst.fields(wave64);
+            let mut r = [false; 128];
+            let mut w = [false; 128];
+            collect_sgpr_rw(&fields, inst.name().unwrap_or(""), &mut r, &mut w);
+            for s in 0..106 {
+                if r[s] && !written_in_entry[s] {
+                    live_in_sgprs[s] = true;
+                }
+                if w[s] {
+                    written_in_entry[s] = true;
+                }
+            }
+        }
+        for s in 0..106 {
+            if read_sgprs[s] && !written_in_entry[s] {
+                live_in_sgprs[s] = true;
+            }
+        }
 
         Ok(Self {
             blocks,
@@ -800,117 +770,6 @@ impl Cfg {
         self.blocks = new_blocks;
     }
 
-    /// Merged programs: every run of instructions that belongs to some of the programs only
-    /// becomes a block of its own, entered through an empty block that branches on the program
-    /// running ([`variant_cond`]). Analyses then see that the run may not execute. A branch or end
-    /// that belongs to some programs only ends its block for those programs alone: the block
-    /// branches on the program running to an empty block that ends as the instruction does, or on
-    /// to the next block, where the other programs go on.
-    pub(crate) fn guard_variants(&mut self, variants: &super::Variants) -> Result<(), super::SpirvError> {
-        let inside: HashSet<usize> = self.blocks.iter().flat_map(|b| b.insts.iter().map(|i| i.offset)).collect();
-        let mut term_masks: Vec<Option<(usize, u32)>> = vec![None; self.blocks.len()];
-        for &(at, mask) in variants.0.iter().filter(|&&(at, _)| !inside.contains(&(at as usize))) {
-            let at = at as usize;
-            let b = self.blocks.partition_point(|blk| blk.offset <= at).checked_sub(1);
-            let Some(b) = b.filter(|&b| b + 1 < self.blocks.len()) else {
-                return Err(super::SpirvError::Lowering(format!(
-                    "the instruction at {at:#x} belongs to some merged programs only and ends the program"
-                )));
-            };
-            let block = &self.blocks[b];
-            let end = block.insts.last().map_or(block.offset, |i| i.offset + 4 * i.words.len());
-            if at != end || term_masks[b].is_some() {
-                return Err(super::SpirvError::Lowering(format!(
-                    "no merged program terminator at {at:#x}"
-                )));
-            }
-            term_masks[b] = Some((at, mask));
-        }
-        // A write in the entry block that only some programs make leaves the others' start value live.
-        if let Some(entry) = self.blocks.first() {
-            self.live_in_sgprs = live_in_sgprs(&entry.insts, false, &self.read_sgprs, |i| variants.mask(i.offset).is_none());
-        }
-        // Per block, its pieces in order: (mask of a guarded run or None, instructions).
-        let mut plan: Vec<Vec<(Option<u32>, Vec<Instruction>)>> = Vec::with_capacity(self.blocks.len());
-        let mut count = 0;
-        let old_blocks = std::mem::take(&mut self.blocks);
-        let mut terms = Vec::with_capacity(old_blocks.len());
-        let mut offsets = Vec::with_capacity(old_blocks.len());
-        for blk in old_blocks {
-            let mut pieces: Vec<(Option<u32>, Vec<Instruction>)> = Vec::new();
-            for inst in blk.insts {
-                let mask = variants.mask(inst.offset);
-                match pieces.last_mut() {
-                    Some((m, insts)) if *m == mask => insts.push(inst),
-                    _ => pieces.push((mask, vec![inst])),
-                }
-            }
-            // A run that ends the block is skipped to the block's own end, an empty block.
-            if pieces.last().is_none_or(|(m, _)| m.is_some()) {
-                pieces.push((None, Vec::new()));
-            }
-            count += pieces.iter().map(|(m, _)| if m.is_some() { 2 } else { 1 }).sum::<usize>() + usize::from(term_masks[plan.len()].is_some());
-            plan.push(pieces);
-            terms.push(blk.term);
-            offsets.push(blk.offset);
-        }
-        let mut old_to_new = Vec::with_capacity(plan.len());
-        let mut cur = 0usize;
-        for (pieces, guarded) in plan.iter().zip(&term_masks) {
-            old_to_new.push(cur);
-            cur += pieces.iter().map(|(m, _)| if m.is_some() { 2 } else { 1 }).sum::<usize>() + usize::from(guarded.is_some());
-        }
-        let remap = |b: usize| -> usize { old_to_new.get(b).copied().unwrap_or(b) };
-        let mut blocks = Vec::with_capacity(count);
-        for (old, ((pieces, term), offset)) in plan.into_iter().zip(terms).zip(offsets).enumerate() {
-            let last = pieces.len() - 1;
-            let guarded = term_masks[old];
-            let mut term = Some(match term {
-                Terminator::Jump(t) => Terminator::Jump(remap(t)),
-                Terminator::Branch { cond_op, taken, not_taken } => {
-                    Terminator::Branch { cond_op, taken: remap(taken), not_taken: remap(not_taken) }
-                }
-                Terminator::Call { dst_sgpr, target, ret_block } => {
-                    Terminator::Call { dst_sgpr, target: remap(target), ret_block: remap(ret_block) }
-                }
-                other => other,
-            });
-            for (k, (mask, insts)) in pieces.into_iter().enumerate() {
-                let at = if k == 0 { offset } else { insts.first().map_or(offset, |i| i.offset) };
-                let next = blocks.len() + if mask.is_some() { 2 } else { 1 };
-                let term = match guarded {
-                    _ if k < last => Terminator::Jump(next),
-                    Some((_, mask)) => Terminator::Branch { cond_op: variant_cond(mask), taken: next, not_taken: remap(old + 1) },
-                    None => term.take().unwrap_or(Terminator::End),
-                };
-                if let Some(mask) = mask {
-                    let id = blocks.len();
-                    blocks.push(BasicBlock {
-                        id,
-                        offset: at,
-                        insts: Vec::new(),
-                        term: Terminator::Branch { cond_op: variant_cond(mask), taken: id + 1, not_taken: next },
-                    });
-                    blocks.push(BasicBlock { id: id + 1, offset: at, insts, term });
-                } else {
-                    let id = blocks.len();
-                    blocks.push(BasicBlock { id, offset: at, insts, term });
-                }
-            }
-            // The last piece is never a guarded run, so it branches to this block as `next`.
-            if let Some((at, _)) = guarded {
-                let id = blocks.len();
-                blocks.push(BasicBlock { id, offset: at, insts: Vec::new(), term: term.take().unwrap_or(Terminator::End) });
-            }
-        }
-        self.offset_to_block.clear();
-        for blk in &blocks {
-            self.offset_to_block.entry(blk.offset).or_insert(blk.id);
-        }
-        self.blocks = blocks;
-        Ok(())
-    }
-
     pub fn plan(&self) -> CfgPlan {
         if self.blocks.len() == 1 && matches!(self.blocks[0].term, Terminator::End) {
             return CfgPlan::SingleBlock;
@@ -919,18 +778,6 @@ impl Cfg {
             Ok(region) => CfgPlan::Structured(region),
             Err(_) => CfgPlan::StateMachine,
         }
-    }
-
-    pub(crate) fn plan_with_returns(&self) -> CfgPlan {
-        if self.blocks.len() > 1
-            && let Ok(mut builder) = Structurizer::new(self)
-        {
-            builder.direct_returns = true;
-            if let Ok(region) = builder.top() {
-                return CfgPlan::Structured(region);
-            }
-        }
-        self.plan()
     }
 
     pub(crate) fn successors(&self, b: usize) -> Vec<usize> {
@@ -1082,7 +929,6 @@ impl Cfg {
             let varies = match cond_op {
                 "s_cbranch_scc0" | "s_cbranch_scc1" => scc,
                 "s_cbranch_vccz" | "s_cbranch_vccnz" => taint[106] || taint[107],
-                c if variant_of(c).is_some() => false,
                 _ => true,
             };
             if !varies {
@@ -1505,7 +1351,6 @@ fn scan_inst_metadata(
     }
     if name.starts_with("v_cmpx_")
         || name.contains("_saveexec_")
-        || name.contains("_wrexec_")
         || name == "s_wqm_b32"
         || name == "s_wqm_b64"
     {
@@ -1765,9 +1610,6 @@ pub(crate) fn inst_reads_scc(fields: &Fields, name: &str) -> bool {
     match fields {
         Fields::Sop { src, .. } => src.iter().any(|o| matches!(o, Operand::Const(253))),
         Fields::Valu(v) => v.src.iter().any(|o| matches!(o, Operand::Const(253))),
-        Fields::Buffer { soffset, .. } | Fields::Smem { soffset, .. } => {
-            matches!(soffset, Operand::Const(253))
-        }
         _ => false,
     }
 }
@@ -1836,47 +1678,6 @@ pub(crate) fn inst_writes_scc(name: &str) -> bool {
         || name.starts_with("s_bitcmp1_")
 }
 
-pub(crate) fn collect_sgpr_rw_with_implicit(
-    fields: &Fields,
-    name: &str,
-    wave64: bool,
-    read: &mut [bool; 128],
-    write: &mut [bool; 128],
-) {
-    collect_sgpr_rw(fields, name, read, write);
-    let mark_pair = |arr: &mut [bool; 128], base: usize| {
-        arr[base] = true;
-        if wave64 {
-            arr[base + 1] = true;
-        }
-    };
-    if let Fields::Valu(v) = fields {
-        if v.carry.is_none() && name.contains("_co_") {
-            mark_pair(write, 106);
-        }
-        if name.starts_with("v_div_fmas_") {
-            mark_pair(read, 106);
-        }
-    }
-    let scan_consts = |ops: &[Operand], r: &mut [bool; 128]| {
-        for o in ops {
-            match *o {
-                Operand::Const(251) => mark_pair(r, 106),
-                Operand::Const(252) => mark_pair(r, 126),
-                _ => {}
-            }
-        }
-    };
-    match fields {
-        Fields::Sop { src, .. } => scan_consts(src, read),
-        Fields::Valu(v) => scan_consts(&v.src, read),
-        Fields::Buffer { soffset, .. } | Fields::Smem { soffset, .. } => {
-            scan_consts(std::slice::from_ref(soffset), read);
-        }
-        _ => {}
-    }
-}
-
 pub(crate) fn collect_liveness_rw(
     inst: &Instruction,
     fields: &Fields,
@@ -1885,7 +1686,17 @@ pub(crate) fn collect_liveness_rw(
     read: &mut [bool; 128],
     write: &mut [bool; 128],
 ) -> (bool, bool) {
-    collect_sgpr_rw_with_implicit(fields, name, wave64, read, write);
+    collect_sgpr_rw(fields, name, read, write);
+    if let Fields::Valu(v) = fields {
+        if v.carry.is_none() && name.contains("_co_") {
+            write[106] = true;
+            write[107] = true;
+        }
+        if name.starts_with("v_div_fmas_") {
+            read[106] = true;
+            read[107] = true;
+        }
+    }
     let mark_pair = |arr: &mut [bool; 128], base: usize| {
         arr[base] = true;
         if wave64 {
@@ -1933,6 +1744,20 @@ pub(crate) fn collect_liveness_rw(
         for slot in &mut write[..106] {
             *slot = false;
         }
+    }
+    let scan_consts = |ops: &[Operand], r: &mut [bool; 128]| {
+        for o in ops {
+            match *o {
+                Operand::Const(251) => mark_pair(r, 106),
+                Operand::Const(252) => mark_pair(r, 126),
+                _ => {}
+            }
+        }
+    };
+    match fields {
+        Fields::Sop { src, .. } => scan_consts(src, read),
+        Fields::Valu(v) => scan_consts(&v.src, read),
+        _ => {}
     }
     (inst_reads_scc(fields, name), inst_writes_scc(name))
 }
@@ -2281,8 +2106,8 @@ impl Cfg {
                 let mut v_use = [false; 256];
                 let mut scc_ignored = false;
                 rq.collect_block_reads(b, wave64, &mut s_ignored, &mut v_use, &mut scc_ignored);
-                for (v, &used) in v_use.iter().enumerate() {
-                    if used {
+                for v in 0..256 {
+                    if v_use[v] {
                         let w = v >> 6;
                         let bit = 1u64 << (v & 63);
                         obs_gen[w] |= bit;
@@ -2344,7 +2169,7 @@ impl Cfg {
     }
 }
 
-pub(crate) fn mem_vgpr_span_conserv(name: &str, dwords: u8) -> usize {
+fn mem_vgpr_span_conserv(name: &str, dwords: u8) -> usize {
     let by_name: usize = if name.contains("cmpswap_x2")
         || name.contains("_b128")
         || name.contains("_dwordx4")
@@ -2593,7 +2418,6 @@ struct Structurizer<'a> {
     loops: HashMap<usize, LoopInfo>,
     innermost: Vec<Option<usize>>,
     budget: std::cell::Cell<usize>,
-    direct_returns: bool,
 }
 
 impl<'a> Structurizer<'a> {
@@ -2752,7 +2576,6 @@ impl<'a> Structurizer<'a> {
             loops,
             innermost,
             budget: std::cell::Cell::new(4 * n + 64),
-            direct_returns: false,
         })
     }
 
@@ -2769,12 +2592,6 @@ impl<'a> Structurizer<'a> {
                     Tgt::ExitTo(i as u32)
                 });
             }
-        }
-        if self.direct_returns
-            && matches!(self.cfg.blocks[t].term, Terminator::End)
-            && self.cfg.blocks[t].insts.is_empty()
-        {
-            return Ok(Tgt::Return);
         }
         match self.innermost[t] {
             r if r == region => Ok(Tgt::Node(t)),
@@ -3158,62 +2975,6 @@ mod tests {
     }
 
     #[test]
-    fn a_register_one_merged_program_writes_stays_live_from_the_start_for_the_other() {
-        // Arrange: the first program writes v3 before reading it; the second reads the v3 it started with.
-        let xor = assemble("v_xor_b32", Some(Arg::V(3)), &[Arg::V(1), Arg::V(2)], Mods::default()).unwrap();
-        let add = assemble("v_add_f32", Some(Arg::V(4)), &[Arg::V(3), Arg::V(1)], Mods::default()).unwrap();
-        let merged = crate::merge::merge(&[&program(&[xor.clone(), add.clone()]), &program(&[add])]).unwrap();
-        let mut cfg = Cfg::build(&merged.code, false, 0).unwrap();
-
-        // Act
-        cfg.guard_variants(&merged.variants).unwrap();
-        let exec_in = super::super::execflow::analyze(&cfg, false, false, false, &super::super::rayquery::Plan::default());
-        let (v_in, _) = cfg.compute_vgpr_liveness(false, false, &exec_in, |_, _| {});
-
-        // Assert
-        let guarded = cfg.blocks.iter().position(|b| b.insts.first().is_some_and(|i| i.name() == Some("v_xor_b32"))).unwrap();
-        let entry = cfg.blocks.iter().position(|b| matches!(b.term, Terminator::Branch { taken, .. } if taken == guarded)).unwrap();
-        assert!(matches!(cfg.blocks[entry].term, Terminator::Branch { cond_op, .. } if variant_of(cond_op) == Some(1)));
-        assert!(v_in[0][3], "v3 is live at the start: the second program never writes it");
-    }
-
-    #[test]
-    fn a_user_sgpr_one_merged_program_overwrites_is_still_loaded_for_the_other() {
-        // Arrange: the first program overwrites s0 before reading it; the second reads the s0 it started with.
-        let set = assemble("s_mov_b32", Some(Arg::S(0)), &[Arg::S(5)], Mods::default()).unwrap();
-        let read = assemble("v_mov_b32", Some(Arg::V(1)), &[Arg::S(0)], Mods::default()).unwrap();
-        let merged = crate::merge::merge(&[&program(&[set, read.clone()]), &program(&[read])]).unwrap();
-        let mut cfg = Cfg::build(&merged.code, false, 0).unwrap();
-
-        // Act
-        cfg.guard_variants(&merged.variants).unwrap();
-
-        // Assert
-        assert!(cfg.live_in_sgprs[0], "the second program would read 0 in s0");
-        assert!(cfg.live_in_sgprs[5]);
-    }
-
-    #[test]
-    fn skipping_a_run_that_ends_a_block_still_reaches_the_blocks_end() {
-        // Arrange: the first program's own instruction is its last before the end.
-        let add = assemble("v_add_f32", Some(Arg::V(4)), &[Arg::V(3), Arg::V(1)], Mods::default()).unwrap();
-        let xor = assemble("v_xor_b32", Some(Arg::V(3)), &[Arg::V(1), Arg::V(2)], Mods::default()).unwrap();
-        let merged = crate::merge::merge(&[&program(&[add.clone(), xor]), &program(&[add])]).unwrap();
-        let mut cfg = Cfg::build(&merged.code, false, 0).unwrap();
-
-        // Act
-        cfg.guard_variants(&merged.variants).unwrap();
-
-        // Assert
-        let n = cfg.blocks.len();
-        let guard = cfg.blocks.iter().position(|b| matches!(b.term, Terminator::Branch { cond_op, .. } if variant_of(cond_op).is_some())).unwrap();
-        let Terminator::Branch { taken, not_taken, .. } = cfg.blocks[guard].term else { unreachable!() };
-        assert!(taken < n && not_taken < n, "the guard's edges stay in the program");
-        assert_eq!(cfg.successors(taken), vec![not_taken], "the run and its skip meet again");
-        assert!(matches!(cfg.blocks[not_taken].term, Terminator::End), "where they meet, the program ends");
-    }
-
-    #[test]
     fn compute_sgpr_and_vgpr_liveness_propagates_and_honors_extra_reads() {
         let cbranch_scc0_plus_2 = 0xBF84_0002u32;
         let bytes = program(&[
@@ -3240,8 +3001,7 @@ mod tests {
         assert!(s_in_extra[2][10] && s_out_extra[1][10] && s_out_extra[0][10] && s_in_extra[0][10]);
         assert!(scc_out_extra[0] && scc_out_extra[1]);
 
-        let exec_in =
-            super::super::execflow::analyze(&cfg, false, false, false, &super::super::rayquery::Plan::default());
+        let exec_in = super::super::execflow::analyze(&cfg, false, false, false);
         let (v_in, v_out) = cfg.compute_vgpr_liveness(false, false, &exec_in, |b, u| {
             if b == 2 {
                 u[12] = true;

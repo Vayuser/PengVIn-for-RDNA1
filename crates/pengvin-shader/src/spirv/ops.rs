@@ -140,7 +140,6 @@ pub const DEC_SAMPLE: u32 = 17;
 pub const DEC_NON_WRITABLE: u32 = 24;
 pub const DEC_LOCATION: u32 = 30;
 pub const DEC_COMPONENT: u32 = 31;
-pub const DEC_INDEX: u32 = 32;
 pub const DEC_BINDING: u32 = 33;
 pub const DEC_DESCRIPTOR_SET: u32 = 34;
 pub const DEC_OFFSET: u32 = 35;
@@ -265,9 +264,11 @@ pub const OP_ACCESS_CHAIN: u32 = 65;
 pub const OP_DECORATE: u32 = 71;
 pub const OP_MEMBER_DECORATE: u32 = 72;
 pub const OP_VECTOR_EXTRACT_DYNAMIC: u32 = 77;
+#[cfg(test)]
 pub const OP_VECTOR_SHUFFLE: u32 = 79;
 pub const OP_COMPOSITE_CONSTRUCT: u32 = 80;
 pub const OP_COMPOSITE_EXTRACT: u32 = 81;
+#[cfg(test)]
 pub const OP_COMPOSITE_INSERT: u32 = 82;
 pub const OP_COPY_OBJECT: u32 = 83;
 pub const OP_SAMPLED_IMAGE: u32 = 86;
@@ -389,7 +390,6 @@ pub const OP_GROUP_NON_UNIFORM_ELECT: u32 = 333;
 pub const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u32 = 338;
 pub const OP_GROUP_NON_UNIFORM_BALLOT: u32 = 339;
 pub const OP_GROUP_NON_UNIFORM_INVERSE_BALLOT: u32 = 340;
-pub const OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT: u32 = 342;
 pub const OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB: u32 = 343;
 pub const OP_GROUP_NON_UNIFORM_BALLOT_FIND_MSB: u32 = 344;
 pub const OP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 345;

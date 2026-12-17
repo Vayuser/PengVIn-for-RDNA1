@@ -39,104 +39,6 @@ pub(crate) struct PsPlan {
     pub split_inputs: BTreeMap<(u8, u8), u32>,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Read {
-    Attr(AttrMode),
-    Split { key: u8, primary: u8, mode: AttrMode },
-    Halves { set: u8, primary: u8 },
-}
-
-impl PsPlan {
-    fn read_at(&self, at: usize, attr: u8) -> Option<Read> {
-        Some(match self.modes.get(&attr).copied().unwrap_or(AttrMode::PerVertex) {
-            AttrMode::Halves(primary) => match self.split_reads.get(&at).copied() {
-                Some(FLAT_KEY) => Read::Split { key: FLAT_KEY, primary: FLAT_KEY, mode: AttrMode::Flat },
-                key => Read::Halves { set: key.unwrap_or(primary), primary },
-            },
-            AttrMode::Split(primary) => {
-                let key = self.split_reads.get(&at).copied()?;
-                let mode = if key == FLAT_KEY { AttrMode::Flat } else { AttrMode::Interpolated(key) };
-                Read::Split { key, primary, mode }
-            }
-            mode => Read::Attr(mode),
-        })
-    }
-
-    fn attr_location(&self, cntl: &[u32], attr: u8, mode: AttrMode) -> u32 {
-        if mode == AttrMode::PerPrimitive {
-            self.linked.prim_at + u32::from(attr) - self.linked.interp
-        } else {
-            let exported = cntl.get(usize::from(attr)).map(|c| c & PS_INPUT_OFFSET);
-            exported.filter(|o| o & PS_INPUT_DEFAULT == 0).unwrap_or(u32::from(attr))
-        }
-    }
-
-    fn split_location(&self, cntl: &[u32], attr: u8, key: u8, primary: u8) -> Option<u32> {
-        let param = cntl.get(usize::from(attr)).and_then(|&c| param_of(c, usize::from(attr))).unwrap_or(attr);
-        if key == primary {
-            Some(u32::from(param))
-        } else {
-            self.linked.splits.get(&(param, key)).copied()
-        }
-    }
-
-    fn half_locations(&self, cntl: &[u32], attr: u8, set: u8, primary: u8) -> Option<[u32; 2]> {
-        let param = cntl.get(usize::from(attr)).and_then(|&c| param_of(c, usize::from(attr)))?;
-        if set == primary {
-            self.linked.halves.get(&param).copied()
-        } else {
-            self.linked.half_splits.get(&(param, set)).copied()
-        }
-    }
-}
-
-pub(crate) fn reads(code: &[u8], opts: &super::ShaderOptions) -> Option<([u64; 4], bool)> {
-    let cfg = Cfg::build(code, opts.wave64, opts.vgprs).ok()?;
-    let rounds = (opts.target.fragment_barycentric
-        && cfg.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == Some("v_interp_p2_f16")))
-        .then(|| super::rounding::execution(&cfg, opts.float_mode, opts.target.rounds_halves_toward_zero).1);
-    let inputs = PsInputs {
-        input_addr: opts.ps_input_addr,
-        cntl: &opts.ps_input_cntl,
-        in_control: opts.ps_in_control,
-        prim_mask: opts.user_sgpr_count,
-        splits: &opts.ps_input_splits,
-    };
-    let plan = plan(&cfg, &inputs, opts.wave64, |offset| {
-        rounds.as_ref().and_then(|r| r.get(&offset)).is_some_and(|&r| r != super::rounding::Rounds::Host)
-    })
-    .ok()?;
-    let cntl = opts.ps_input_cntl.as_slice();
-    let mut mask = [0u64; 4];
-    let mut interpolated_only = true;
-    for inst in cfg.blocks.iter().flat_map(|b| &b.insts) {
-        let name = inst.name().unwrap_or("");
-        if inst.encoding != crate::gfx10::Encoding::Vintrp && !name.starts_with("v_interp_") {
-            continue;
-        }
-        let attr = match inst.fields(opts.wave64) {
-            Fields::Vintrp { attr, .. } => attr,
-            Fields::Valu(v) if name.starts_with("v_interp_") => *v.src.first()?,
-            _ => continue,
-        };
-        let Operand::Attr { index, high, chan } = attr else {
-            return None;
-        };
-        let read = plan.read_at(inst.offset, index)?;
-        interpolated_only &= matches!(
-            read,
-            Read::Attr(AttrMode::Interpolated(_)) | Read::Split { mode: AttrMode::Interpolated(_), .. } | Read::Halves { .. }
-        );
-        let location = match read {
-            Read::Attr(mode) => plan.attr_location(cntl, index, mode),
-            Read::Split { key, primary, .. } => plan.split_location(cntl, index, key, primary)?,
-            Read::Halves { set, primary } => plan.half_locations(cntl, index, set, primary)?[usize::from(high)],
-        };
-        mask[usize::from(chan & 3)] |= 1u64.checked_shl(location)?;
-    }
-    Some((mask, interpolated_only))
-}
-
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Linked {
     pub interp: u32,
@@ -415,70 +317,70 @@ impl Execs {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
-struct Writes {
-    maybe: u16,
-    surely: u16,
-}
-
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Lanes {
     exec: u32,
     saved: BTreeMap<u8, u32>,
-    writes: BTreeMap<u32, Writes>,
+    maybe: Vec<std::collections::BTreeSet<u32>>,
+    surely: Vec<std::collections::BTreeSet<u32>>,
 }
 
-type Slots = [Option<(u8, u8)>; 15];
-
 impl Lanes {
+    fn new(slots: usize) -> Self {
+        Lanes { exec: 0, saved: BTreeMap::new(), maybe: vec![Default::default(); slots], surely: vec![Default::default(); slots] }
+    }
+
     fn join(&mut self, other: &Lanes, execs: &mut Execs, block: usize) {
         if self.exec != other.exec {
             let parent = execs.common(self.exec, other.exec);
             self.exec = execs.node(block, 9, parent, None);
         }
         self.saved.retain(|k, v| other.saved.get(k) == Some(v));
-        for (id, mine) in &mut self.writes {
-            mine.surely &= other.writes.get(id).map_or(0, |w| w.surely);
+        for (mine, theirs) in self.maybe.iter_mut().zip(&other.maybe) {
+            mine.extend(theirs);
         }
-        for (&id, theirs) in &other.writes {
-            self.writes.entry(id).or_default().maybe |= theirs.maybe;
+        for (mine, theirs) in self.surely.iter_mut().zip(&other.surely) {
+            mine.retain(|x| theirs.contains(x));
         }
     }
 
-    fn pristine(&self, s: u8, execs: &Execs) -> bool {
-        self.writes.iter().all(|(&x, w)| w.maybe & (1 << s) == 0 || x != ANY_LANES && execs.apart(x, self.exec))
+    fn pristine(&self, s: usize, execs: &Execs) -> bool {
+        self.maybe[s].iter().all(|&x| x != ANY_LANES && execs.apart(x, self.exec))
     }
 
-    fn written(&self, s: u8, execs: &Execs) -> bool {
-        self.writes.iter().any(|(&x, w)| w.surely & (1 << s) != 0 && execs.within(self.exec, x))
+    fn written(&self, s: usize, execs: &Execs) -> bool {
+        self.surely[s].iter().any(|&x| execs.within(self.exec, x))
     }
 
-    fn step(&mut self, inst: &Instruction, fields: &Fields, name: &str, slots: u16, execs: &mut Execs) {
+    fn step(&mut self, inst: &Instruction, fields: &Fields, name: &str, slot: &HashMap<u8, (u8, u8, u32)>, execs: &mut Execs) {
         let exec = self.exec;
         if clobbers_all(name) {
-            self.writes.entry(exec).or_default().maybe |= slots;
+            for m in &mut self.maybe {
+                m.insert(exec);
+            }
         } else {
-            let mut writes = 0;
+            let anywhere = name == "v_writelane_b32";
             each_vgpr(fields, name, |r, written| {
-                if written && r < 16 {
-                    writes |= slots & (1 << r);
+                if written && let Some(&(_, _, s)) = slot.get(&r) {
+                    let s = s as usize;
+                    if anywhere {
+                        self.maybe[s].insert(ANY_LANES);
+                    } else {
+                        self.maybe[s].insert(exec);
+                        self.surely[s].insert(exec);
+                    }
                 }
             });
-            if writes != 0 {
-                if name == "v_writelane_b32" {
-                    self.writes.entry(ANY_LANES).or_default().maybe |= writes;
-                } else {
-                    let w = self.writes.entry(exec).or_default();
-                    w.maybe |= writes;
-                    w.surely |= writes;
-                }
-            }
         }
         let at = inst.offset;
         let is_exec = |o: Option<&Operand>| o.and_then(scalar_code) == Some(EXEC_LO);
         let saved = |me: &Self, o: Option<&Operand>| o.and_then(scalar_code).and_then(|c| me.saved.get(&c).copied());
         let mut wrote_exec = name.starts_with("v_cmpx");
-        scalars_written(fields, |c| wrote_exec |= c == EXEC_LO);
+        let mut written: Vec<u8> = Vec::new();
+        scalars_written(fields, |c| {
+            written.push(c);
+            wrote_exec |= c == EXEC_LO;
+        });
         let saveexec = name.contains("_saveexec_");
         let (dst, src) = match fields {
             Fields::Sop { dst, src, .. } => (dst.as_ref(), src.as_slice()),
@@ -526,13 +428,11 @@ impl Lanes {
         } else {
             None
         };
-        if !self.saved.is_empty() {
-            scalars_written(fields, |c| {
-                if c != EXEC_LO {
-                    self.saved.remove(&c);
-                    self.saved.remove(&c.wrapping_sub(1));
-                }
-            });
+        for c in &written {
+            if *c != EXEC_LO {
+                self.saved.remove(c);
+                self.saved.remove(&c.wrapping_sub(1));
+            }
         }
         if saveexec && let Some(d) = dst.and_then(scalar_code) {
             self.saved.insert(d, exec);
@@ -770,9 +670,9 @@ pub(crate) fn plan(
     let PsInputs { input_addr, cntl, in_control, prim_mask, splits } = *inputs;
     let linked = linked(cntl, in_control, splits);
     let mut first = [None; 16];
-    let mut slot: Slots = [None; 15];
+    let mut slot: HashMap<u8, (u8, u8, u32)> = HashMap::new();
     let mut next = 0u8;
-    let mut slots = 0u16;
+    let mut slots = 0u32;
     for (bit, &w) in WIDTHS.iter().enumerate() {
         if input_addr >> bit & 1 == 0 {
             continue;
@@ -780,8 +680,8 @@ pub(crate) fn plan(
         first[bit] = Some(next);
         if bit <= 6 {
             for k in 0..w {
-                slot[usize::from(next + k)] = Some((bit as u8, k));
-                slots |= 1 << (next + k);
+                slot.insert(next + k, (bit as u8, k, slots));
+                slots += 1;
             }
         }
         next += w;
@@ -801,7 +701,7 @@ pub(crate) fn plan(
     let into = |b: usize, outs: &[Option<Lanes>], execs: &mut Execs| -> Lanes {
         let mut known = preds[b].iter().filter_map(|&p| outs[p].as_ref());
         let Some(first) = known.next().filter(|_| b != 0) else {
-            return Lanes::default();
+            return Lanes::new(slots as usize);
         };
         let mut lanes = first.clone();
         for other in known {
@@ -809,27 +709,18 @@ pub(crate) fn plan(
         }
         lanes
     };
-    let mut dirty = vec![true; n];
     let mut settled = false;
     for _ in 0..64 {
         let mut changed = false;
         for b in 0..n {
-            if !std::mem::take(&mut dirty[b]) {
-                continue;
-            }
             let mut lanes = into(b, &outs, &mut execs);
             for inst in &cfg.blocks[b].insts {
                 let name = inst.name().unwrap_or("");
-                lanes.step(inst, &inst.fields(wave64), name, slots, &mut execs);
+                lanes.step(inst, &inst.fields(wave64), name, &slot, &mut execs);
             }
             if outs[b].as_ref() != Some(&lanes) {
                 outs[b] = Some(lanes);
                 changed = true;
-                for successor in cfg.successors(b) {
-                    if successor < n {
-                        dirty[successor] = true;
-                    }
-                }
             }
         }
         if !changed {
@@ -839,7 +730,9 @@ pub(crate) fn plan(
     }
     if !settled {
         for lanes in outs.iter_mut().flatten() {
-            lanes.writes.entry(ANY_LANES).or_default().maybe |= slots;
+            for m in &mut lanes.maybe {
+                m.insert(ANY_LANES);
+            }
         }
     }
 
@@ -856,7 +749,9 @@ pub(crate) fn plan(
     for (b, block) in cfg.blocks.iter().enumerate() {
         let mut lanes = into(b, &outs, &mut execs);
         if !settled {
-            lanes.writes.entry(ANY_LANES).or_default().maybe |= slots;
+            for m in &mut lanes.maybe {
+                m.insert(ANY_LANES);
+            }
         }
         let mut pending: HashMap<u8, (usize, u8, u8, u8)> = HashMap::new();
         let mut alias: HashMap<u8, (u8, u8)> = HashMap::new();
@@ -866,14 +761,14 @@ pub(crate) fn plan(
             let fields = inst.fields(wave64);
             let interp = interp_of(&fields, name);
             let pristine = |r: u8, lanes: &Lanes| -> Option<(u8, u8)> {
-                match slot.get(usize::from(r)).copied().flatten() {
-                    Some(value) if lanes.pristine(r, &execs) => Some(value),
+                match slot.get(&r) {
+                    Some(&(set, comp, s)) if lanes.pristine(s as usize, &execs) => Some((set, comp)),
                     _ => alias.get(&r).copied(),
                 }
             };
             let original = |r: u8, lanes: &Lanes| -> Option<(u8, u8)> {
-                match slot.get(usize::from(r)).copied().flatten() {
-                    Some(value) if !lanes.written(r, &execs) => Some(value),
+                match slot.get(&r) {
+                    Some(&(set, comp, s)) if !lanes.written(s as usize, &execs) => Some((set, comp)),
                     _ => alias.get(&r).copied(),
                 }
             };
@@ -911,14 +806,16 @@ pub(crate) fn plan(
                 });
                 this = Some(uses.len() - 1);
             }
+            let mut touched: Vec<u8> = Vec::new();
             let skipped = centroid.map(|(_, centroid, center, _)| [center, centroid]);
             let overwritten = interp
                 .as_ref()
                 .filter(|it| matches!(it.kind, Kind::P1 | Kind::HalfP1 | Kind::Mov(_)) && it.src != Some(it.dst))
                 .map(|it| it.dst);
             each_vgpr(&fields, name, |r, written| {
-                if !written
-                    && let Some((set, _)) = original(r, &lanes)
+                touched.push(r);
+                if let Some((set, _)) = original(r, &lanes)
+                    && !written
                     && !skipped.is_some_and(|s| s.contains(&r))
                     && overwritten != Some(r)
                 {
@@ -929,6 +826,8 @@ pub(crate) fn plan(
                         needed_reads.push((usize::MAX, set));
                     }
                 }
+            });
+            for r in touched {
                 if let Some((p1, attr, chan, set)) = pending.remove(&r) {
                     let partner = interp.as_ref().is_some_and(|it| {
                         let carried = match (uses[p1].kind, it.kind) {
@@ -945,7 +844,7 @@ pub(crate) fn plan(
                         }
                     }
                 }
-            });
+            }
             if let (Some(it), Some(u)) = (&interp, this)
                 && matches!(it.kind, Kind::P1 | Kind::HalfP1)
                 && let Some(set) = uses[u].set
@@ -954,14 +853,14 @@ pub(crate) fn plan(
             }
             if clobbers_all(name) {
                 alias.clear();
-            } else if !alias.is_empty() {
+            } else {
                 each_vgpr(&fields, name, |r, written| {
                     if written {
                         alias.remove(&r);
                     }
                 });
             }
-            lanes.step(inst, &fields, name, slots, &mut execs);
+            lanes.step(inst, &fields, name, &slot, &mut execs);
             if let Some((dst, _, _, read)) = centroid {
                 alias.insert(dst, read);
             }
@@ -1111,18 +1010,14 @@ pub(crate) fn plan(
     })
 }
 
-pub(super) fn may_split(inputs: &crate::native::PixelInputs, addr: u32) -> bool {
-    let sets = addr & 0x7f & !(1 << PULL);
-    (inputs.mixed && sets != 0) || (inputs.repeated && sets.count_ones() > 1)
-}
-
-pub(super) fn splits_wanted(
-    cfg: Result<Cfg, crate::ShaderError>,
+pub(crate) fn splits_wanted(
+    code: &[u8],
     cntl: &[u32],
     in_control: u32,
     opts: &super::ShaderOptions,
 ) -> Vec<(u8, u8)> {
-    cfg.ok()
+    Cfg::build(code, opts.wave64, 0)
+        .ok()
         .and_then(|cfg| {
             let has_half_interp = cfg.blocks.iter().flat_map(|b| &b.insts)
                 .any(|i| i.name() == Some("v_interp_p2_f16"));
@@ -1340,7 +1235,12 @@ impl LoweringCtx<'_> {
         };
         let ptr_ty = self.b.ty_ptr(SC_INPUT, ty);
         let var = self.b.global_var(ptr_ty, SC_INPUT);
-        let location = self.ps_plan.attr_location(&self.opts.ps_input_cntl, attr, mode);
+        let location = if mode == AttrMode::PerPrimitive {
+            self.ps_plan.linked.prim_at + u32::from(attr) - self.ps_plan.linked.interp
+        } else {
+            let exported = self.opts.ps_input_cntl.get(usize::from(attr)).map(|c| c & PS_INPUT_OFFSET);
+            exported.filter(|o| o & PS_INPUT_DEFAULT == 0).unwrap_or(u32::from(attr))
+        };
         self.b.decorate(var, DEC_LOCATION, &[location]);
         match mode {
             AttrMode::Flat => self.b.decorate(var, DEC_FLAT, &[]),
@@ -1365,11 +1265,21 @@ impl LoweringCtx<'_> {
         if let Some(&v) = self.ps_plan.split_inputs.get(&(attr, key)) {
             return Ok(v);
         }
-        let location = self.ps_plan.split_location(&self.opts.ps_input_cntl, attr, key, primary).ok_or_else(|| {
-            SpirvError::Lowering(format!(
-                "pixel shader input {attr}: a split read with no place given to the stage before"
-            ))
-        })?;
+        let param = self
+            .opts
+            .ps_input_cntl
+            .get(usize::from(attr))
+            .and_then(|&c| param_of(c, usize::from(attr)))
+            .unwrap_or(attr);
+        let location = if key == primary {
+            u32::from(param)
+        } else {
+            *self.ps_plan.linked.splits.get(&(param, key)).ok_or_else(|| {
+                SpirvError::Lowering(format!(
+                    "pixel shader input {attr}: a split read with no place given to the stage before"
+                ))
+            })?
+        };
         let vec4_ty = self.b.ty_vec4_f32();
         let ptr_ty = self.b.ty_ptr(SC_INPUT, vec4_ty);
         let var = self.b.global_var(ptr_ty, SC_INPUT);
@@ -1406,7 +1316,19 @@ impl LoweringCtx<'_> {
         let var = match self.ps_plan.halves.get(&(attr, high, set)) {
             Some(&v) => v,
             None => {
-                let Some([lo, hi]) = self.ps_plan.half_locations(&self.opts.ps_input_cntl, attr, set, primary) else {
+                let param = self
+                    .opts
+                    .ps_input_cntl
+                    .get(usize::from(attr))
+                    .and_then(|&c| param_of(c, usize::from(attr)));
+                let place = param.and_then(|p| {
+                    if set == primary {
+                        self.ps_plan.linked.halves.get(&p)
+                    } else {
+                        self.ps_plan.linked.half_splits.get(&(p, set))
+                    }
+                });
+                let Some(&[lo, hi]) = place else {
                     return Err(SpirvError::Lowering(format!(
                         "pixel shader input {attr}: halves with no place given to the stage before"
                     )));
@@ -1538,14 +1460,27 @@ impl LoweringCtx<'_> {
         let f32_ty = self.b.ty_f32();
         let f16_ty = self.b.ty_f16();
         let u16_ty = self.b.ty_u16();
-        let read = self
-            .ps_plan
-            .read_at(inst.offset, index)
-            .ok_or_else(|| unsupported("of a split input it does not read by a kept interpolation"))?;
-        let (var, mode, primary) = match read {
-            Read::Split { key, primary, mode } => (self.ps_split_var(index, key, primary)?, mode, 0),
-            Read::Halves { set, primary } => (0, AttrMode::Halves(set), primary),
-            Read::Attr(mode) => (self.ps_attr_var(index).0, mode, 0),
+        let mode = self.ps_plan.modes.get(&index).copied().unwrap_or(AttrMode::PerVertex);
+        let primary = match mode {
+            AttrMode::Halves(set) => set,
+            _ => 0,
+        };
+        let (var, mode) = match mode {
+            AttrMode::Halves(_) => match self.ps_plan.split_reads.get(&inst.offset).copied() {
+                Some(FLAT_KEY) => (self.ps_split_var(index, FLAT_KEY, FLAT_KEY)?, AttrMode::Flat),
+                key => (0, AttrMode::Halves(key.unwrap_or(primary))),
+            },
+            AttrMode::Split(primary) => {
+                let key = self
+                    .ps_plan
+                    .split_reads
+                    .get(&inst.offset)
+                    .copied()
+                    .ok_or_else(|| unsupported("of a split input it does not read by a kept interpolation"))?;
+                let var = self.ps_split_var(index, key, primary)?;
+                (var, if key == FLAT_KEY { AttrMode::Flat } else { AttrMode::Interpolated(key) })
+            }
+            _ => (self.ps_attr_var(index).0, mode),
         };
 
         let clamp01 = |ctx: &mut Self, ty: u32, x: u32, zero: u32, one: u32| -> u32 {

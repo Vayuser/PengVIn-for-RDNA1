@@ -602,8 +602,6 @@ impl LoweringCtx<'_> {
         let Some(act) = act else {
             return self.lower_inst(inst);
         };
-        // The reduction's own code, around the instruction and after it, is charged to the instruction.
-        let _tally = super::op_tally::structure(inst.name().unwrap_or(super::op_tally::OUTSIDE), "reduction");
         let u32_ty = self.b.ty_u32();
         let slot = match act {
             Act::Capture { slot, .. }
@@ -723,6 +721,58 @@ mod tests {
         0xbf810000,
     ];
 
+    #[test]
+    fn finds_wave32_min_max_reductions() {
+        let acts = plan_of(WAVE32_MIN_MAX);
+        assert_eq!(
+            acts.get(&1),
+            Some(&Act::Capture {
+                slot: 0,
+                reg: 142,
+                op: Combine::UMin
+            })
+        );
+        assert_eq!(
+            acts.get(&7),
+            Some(&Act::Settle {
+                slot: 0,
+                reg: 142,
+                tmp: 143
+            })
+        );
+        assert_eq!(
+            acts.get(&11),
+            Some(&Act::Read {
+                slot: 0,
+                high: false
+            })
+        );
+        assert_eq!(
+            acts.get(&12),
+            Some(&Act::Capture {
+                slot: 1,
+                reg: 142,
+                op: Combine::UMax
+            })
+        );
+        assert_eq!(
+            acts.get(&18),
+            Some(&Act::Settle {
+                slot: 1,
+                reg: 142,
+                tmp: 143
+            })
+        );
+        assert_eq!(
+            acts.get(&20),
+            Some(&Act::Read {
+                slot: 1,
+                high: false
+            })
+        );
+        assert_eq!(acts.len(), 6);
+    }
+
     fn plan_of(words: &[u32]) -> HashMap<usize, Act> {
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let insts = crate::gfx10::decode(&bytes).expect("decodes");
@@ -756,6 +806,58 @@ mod tests {
         0xbf810000,
     ];
 
+    #[test]
+    fn finds_masked_dpp8_min_max_reductions() {
+        let acts = plan_of(&MASKED_MIN_MAX);
+        assert_eq!(
+            acts.get(&2),
+            Some(&Act::Capture {
+                slot: 0,
+                reg: 6,
+                op: Combine::UMin
+            })
+        );
+        assert_eq!(
+            acts.get(&8),
+            Some(&Act::Settle {
+                slot: 0,
+                reg: 6,
+                tmp: 7
+            })
+        );
+        assert_eq!(
+            acts.get(&9),
+            Some(&Act::Read {
+                slot: 0,
+                high: false
+            })
+        );
+        assert_eq!(
+            acts.get(&14),
+            Some(&Act::Capture {
+                slot: 1,
+                reg: 6,
+                op: Combine::UMax
+            })
+        );
+        assert_eq!(
+            acts.get(&20),
+            Some(&Act::Settle {
+                slot: 1,
+                reg: 6,
+                tmp: 7
+            })
+        );
+        assert_eq!(
+            acts.get(&21),
+            Some(&Act::Read {
+                slot: 1,
+                high: false
+            })
+        );
+        assert_eq!(acts.len(), 6);
+    }
+
     const MASKED_OR: &[u32] = &[
         0xbe843dc1,
         0x8703043e,
@@ -771,6 +873,35 @@ mod tests {
         0xbefe0304,
         0xbf810000,
     ];
+
+    #[test]
+    fn finds_masked_dpp8_or_reduction() {
+        let acts = plan_of(MASKED_OR);
+        assert_eq!(
+            acts.get(&3),
+            Some(&Act::Capture {
+                slot: 0,
+                reg: 6,
+                op: Combine::Or
+            })
+        );
+        assert_eq!(
+            acts.get(&9),
+            Some(&Act::Settle {
+                slot: 0,
+                reg: 6,
+                tmp: 7
+            })
+        );
+        assert_eq!(
+            acts.get(&10),
+            Some(&Act::Read {
+                slot: 0,
+                high: false
+            })
+        );
+        assert_eq!(acts.len(), 3);
+    }
 
     #[test]
     fn leaves_other_masked_dpp8_forms_alone() {
@@ -821,37 +952,39 @@ mod tests {
         };
         let mut other = MASKED_MIN_MAX;
         other[9] = 0xe0092406;
-        let blocks: [(bool, &[u32], &[usize], [usize; 3]); 7] = [
-            (false, &MASKED_MIN_MAX, &[0x8, 0x54], [2, 2, 0]),
-            (false, MASKED_OR, &[0xc], [0, 0, 2]),
-            (false, WAVE32_MIN_MAX, &[0x4, 0x50], [2, 2, 0]),
-            (false, &other, &[0x54], [0, 2, 0]),
-            (true, &W64_MASKED_MIN, &[0x8], [4, 0, 0]),
-            (true, &W64_MASKED_MAX, &[0x8], [0, 4, 0]),
-            (true, &W64_MASKED_OR, &[0xc], [0, 0, 4]),
+        let blocks: [(&[u32], &[usize], [usize; 3]); 4] = [
+            (&MASKED_MIN_MAX, &[0x8, 0x54], [2, 2, 0]),
+            (MASKED_OR, &[0xc], [0, 0, 2]),
+            (WAVE32_MIN_MAX, &[0x4, 0x50], [2, 2, 0]),
+            (&other, &[0x54], [0, 2, 0]),
         ];
-        for (wave64, words, captures, reductions) in blocks {
-            let options = ShaderOptions {
-                stage: ShaderStage::Pixel,
-                wave64,
-                ..ShaderOptions::default()
-            };
-            let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            if wave64 {
-                bytes.extend(0xbf810000u32.to_le_bytes());
-            }
+        let options = ShaderOptions {
+            stage: ShaderStage::Pixel,
+            wave64: false,
+            ..ShaderOptions::default()
+        };
+        for (words, captures, reductions) in blocks {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             assert_eq!(
-                whole_wave_reductions(&bytes, wave64).expect("decodes"),
+                whole_wave_reductions(&bytes, false).expect("decodes"),
                 captures
             );
             let spirv = translate_gfx10_to_spirv(&bytes, &options)
                 .expect("translates")
                 .words;
-            let found = [
-                OP_GROUP_NON_UNIFORM_U_MIN,
-                OP_GROUP_NON_UNIFORM_U_MAX,
-                OP_GROUP_NON_UNIFORM_BITWISE_OR,
-            ].map(|op| crate::spirv::tests::count_op(&spirv, op));
+            let mut found = [0usize; 3];
+            let mut at = 5;
+            while at < spirv.len() {
+                let op = spirv[at] & 0xffff;
+                for (n, kind) in found.iter_mut().zip([
+                    OP_GROUP_NON_UNIFORM_U_MIN,
+                    OP_GROUP_NON_UNIFORM_U_MAX,
+                    OP_GROUP_NON_UNIFORM_BITWISE_OR,
+                ]) {
+                    *n += usize::from(op == kind);
+                }
+                at += ((spirv[at] >> 16) as usize).max(1);
+            }
             assert_eq!(
                 found, reductions,
                 "the block with v_cndmask at {captures:#x?}"
@@ -921,16 +1054,22 @@ mod tests {
 
     #[test]
     fn finds_wave64_masked_dpp8_reductions_read_from_the_high_half_first() {
-        for (words, first) in [
-            (W64_MASKED_MIN.as_slice(), 9),
-            (W64_MASKED_MAX.as_slice(), 9),
-            (W64_MASKED_OR.as_slice(), 10),
-        ] {
+        for (words, op) in [(&W64_MASKED_MIN, Combine::UMin), (&W64_MASKED_MAX, Combine::UMax)] {
             let acts = plan_of_wave64(words);
-            assert!(matches!(acts[&first], Act::Read { high: true, .. }));
-            assert!(matches!(acts[&(first + 1)], Act::Fold { high: true, .. }));
-            assert!(matches!(acts[&(first + 2)], Act::Read { high: false, .. }));
+            assert_eq!(acts.get(&2), Some(&Act::Capture { slot: 0, reg: 5, op }));
+            assert_eq!(acts.get(&8), Some(&Act::Settle { slot: 0, reg: 5, tmp: 6 }));
+            assert_eq!(acts.get(&9), Some(&Act::Read { slot: 0, high: true }));
+            assert_eq!(acts.get(&10), Some(&Act::Fold { slot: 0, op, high: true }));
+            assert_eq!(acts.get(&11), Some(&Act::Read { slot: 0, high: false }));
+            assert_eq!(acts.len(), 5);
         }
+        let acts = plan_of_wave64(&W64_MASKED_OR);
+        assert_eq!(acts.get(&3), Some(&Act::Capture { slot: 0, reg: 5, op: Combine::Or }));
+        assert_eq!(acts.get(&9), Some(&Act::Settle { slot: 0, reg: 5, tmp: 6 }));
+        assert_eq!(acts.get(&10), Some(&Act::Read { slot: 0, high: true }));
+        assert_eq!(acts.get(&11), Some(&Act::Fold { slot: 0, op: Combine::Or, high: true }));
+        assert_eq!(acts.get(&12), Some(&Act::Read { slot: 0, high: false }));
+        assert_eq!(acts.len(), 5);
     }
 
     #[test]
@@ -956,6 +1095,34 @@ mod tests {
         ];
         for (name, at, words, acts) in cases {
             assert_eq!(max(at, words).len(), acts, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave64_masked_dpp8_reductions_lower_to_subgroup_reductions() {
+        use crate::spirv::ops::{OP_GROUP_NON_UNIFORM_BITWISE_OR, OP_GROUP_NON_UNIFORM_U_MAX, OP_GROUP_NON_UNIFORM_U_MIN};
+        use crate::spirv::{ShaderOptions, ShaderStage, translate_gfx10_to_spirv, whole_wave_reductions};
+        let blocks: [(&[u32], usize, [usize; 3]); 3] =
+            [(&W64_MASKED_MIN, 0x8, [4, 0, 0]), (&W64_MASKED_MAX, 0x8, [0, 4, 0]), (&W64_MASKED_OR, 0xc, [0, 0, 4])];
+        let options = ShaderOptions { stage: ShaderStage::Pixel, wave64: true, ..ShaderOptions::default() };
+        for (words, capture, reductions) in blocks {
+            let mut words = words.to_vec();
+            words.push(0xbf810000);
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            assert_eq!(whole_wave_reductions(&bytes, true).expect("decodes"), [capture]);
+            let spirv = translate_gfx10_to_spirv(&bytes, &options).expect("translates").words;
+            let mut found = [0usize; 3];
+            let mut at = 5;
+            while at < spirv.len() {
+                let op = spirv[at] & 0xffff;
+                for (n, kind) in
+                    found.iter_mut().zip([OP_GROUP_NON_UNIFORM_U_MIN, OP_GROUP_NON_UNIFORM_U_MAX, OP_GROUP_NON_UNIFORM_BITWISE_OR])
+                {
+                    *n += usize::from(op == kind);
+                }
+                at += ((spirv[at] >> 16) as usize).max(1);
+            }
+            assert_eq!(found, reductions, "the block with v_cndmask at {capture:#x}");
         }
     }
 

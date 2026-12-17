@@ -1,3 +1,4 @@
+
 use super::lower::LoweringCtx;
 use super::ops::*;
 
@@ -85,7 +86,7 @@ impl LoweringCtx<'_> {
                 }
                 let (interrupted, params) =
                     self.b
-                        .begin_helper_function("ray node", uvec4_ty, &params, FUNC_CONTROL_NONE);
+                        .begin_helper_function(uvec4_ty, &params, FUNC_CONTROL_NONE);
                 let found = self.lowered_node(
                     params[..6].try_into().expect("six parameters"),
                     params.get(6).copied().unwrap_or(0),
@@ -293,13 +294,10 @@ impl LoweringCtx<'_> {
 
     fn ray_diag_nan(&mut self, ray: &Ray) -> u32 {
         let bool_ty = self.b.ty_bool();
-        let f32_ty = self.b.ty_f32();
         let mut any_nan = self.b.emit_res(OP_IS_NAN, bool_ty, &[ray.tmax]);
         for c in 0..3 {
-            let o = self.b.composite_extract(f32_ty, ray.origin, c);
-            let d = self.b.composite_extract(f32_ty, ray.dir, c);
-            let no = self.b.emit_res(OP_IS_NAN, bool_ty, &[o]);
-            let nd = self.b.emit_res(OP_IS_NAN, bool_ty, &[d]);
+            let no = self.b.emit_res(OP_IS_NAN, bool_ty, &[ray.origin[c]]);
+            let nd = self.b.emit_res(OP_IS_NAN, bool_ty, &[ray.dir[c]]);
             any_nan = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[any_nan, no]);
             any_nan = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[any_nan, nd]);
         }
@@ -451,15 +449,19 @@ impl LoweringCtx<'_> {
         let bool_ty = self.b.ty_bool();
         let u32_ty = self.b.ty_u32();
         let uvec4_ty = self.b.ty_uvec4();
+        let split = |ctx: &mut Self, v: u32| -> [u32; 3] {
+            std::array::from_fn(|c| ctx.b.composite_extract(f32_ty, v, c as u32))
+        };
         let ray = Ray {
             tmax,
-            origin,
-            dir,
-            inv: inv_dir,
+            origin: split(self, origin),
+            dir: split(self, dir),
+            inv: split(self, inv_dir),
         };
 
         let miss = self.b.const_u32(MISS);
         let missed = self.b.const_composite(uvec4_ty, &[miss, miss, miss, miss]);
+        let result = self.b.temp_var(uvec4_ty, missed);
         // Which of the site's node tests this one is while the walk is counted (nothing otherwise).
         let (ticket, all_null) = if diag == 0 {
             (0, 0)
@@ -490,7 +492,7 @@ impl LoweringCtx<'_> {
                 self.ray_diag_taken(Some(end));
             }
         }
-        let tri_end = self.b.current_label();
+        self.b.store(result, hit);
         self.b.branch(merge_lbl);
 
         self.b.label(other_lbl);
@@ -518,11 +520,10 @@ impl LoweringCtx<'_> {
                 self.ray_diag_taken(Some(end));
             }
         }
-        let box_end = self.b.current_label();
+        self.b.store(result, children);
         self.b.branch(box_merge);
 
         self.b.label(box_merge);
-        let box_res = self.b.phi(uvec4_ty, &[(children, box_end), (missed, other_lbl)]);
         if diag != 0 {
             if let Some(end) = self.ray_diag_take(diag, ticket) {
                 self.ray_diag_ray(diag, at, kind, tmax, origin, dir, inv_dir);
@@ -547,7 +548,7 @@ impl LoweringCtx<'_> {
 
         self.b.label(merge_lbl);
         self.invalidate_cache();
-        let found = self.b.phi(uvec4_ty, &[(hit, tri_end), (box_res, box_merge)]);
+        let found = self.b.load(uvec4_ty, result);
         if diag == 0 {
             return found;
         }
@@ -576,208 +577,110 @@ impl LoweringCtx<'_> {
         self.b.load_aligned(u32_ty, ptr, 4)
     }
 
-    /// Loads `count` contiguous dwords starting at `at + 4 * first_word`.
-    /// BVH node addresses from [`Self::node_address`] are 64-byte aligned, so a 16-word or
-    /// 12-word node slice checks the arena bound once and loads in `uvec4` chunks.
-    fn node_words(&mut self, at: u32, first_word: u64, count: usize) -> Vec<u32> {
-        if self.harness.is_some() || count < 4 {
-            return (0..count)
-                .map(|k| self.node_word(at, first_word + k as u64))
-                .collect();
-        }
-        let u32_ty = self.b.ty_u32();
-        let u64_ty = self.b.ty_u64();
-        let start = if first_word == 0 {
-            at
-        } else {
-            let offset = self.b.const_u64(4 * first_word);
-            self.b.emit_res(OP_I_ADD, u64_ty, &[at, offset])
-        };
-        let base = self.title_va(start, 4 * count as u64);
-        let mut out = Vec::with_capacity(count);
-        for (k, n) in Self::word_chunks(count) {
-            let align = if n == 4 && first_word.is_multiple_of(4) {
-                16
-            } else {
-                4
-            };
-            let (ptr, ty) = self.words_ptr(base, k, n, 4);
-            let value = self.b.load_aligned(ty, ptr, align);
-            for j in 0..n {
-                let word = if n == 1 {
-                    value
-                } else {
-                    self.b.composite_extract(u32_ty, value, j as u32)
-                };
-                out.push(word);
-            }
-        }
-        out
-    }
-
-    fn node_uvec4s(&mut self, at: u32, first_word: u64, quads: usize) -> Vec<u32> {
-        let uvec4_ty = self.b.ty_uvec4();
-        if self.harness.is_some() {
-            return (0..quads)
-                .map(|q| {
-                    let w = [
-                        self.node_word(at, first_word + 4 * q as u64),
-                        self.node_word(at, first_word + 4 * q as u64 + 1),
-                        self.node_word(at, first_word + 4 * q as u64 + 2),
-                        self.node_word(at, first_word + 4 * q as u64 + 3),
-                    ];
-                    self.b.composite_construct(uvec4_ty, &w)
-                })
-                .collect();
-        }
-        let u64_ty = self.b.ty_u64();
-        let start = if first_word == 0 {
-            at
-        } else {
-            let offset = self.b.const_u64(4 * first_word);
-            self.b.emit_res(OP_I_ADD, u64_ty, &[at, offset])
-        };
-        let base = self.title_va(start, 16 * quads as u64);
-        (0..quads)
-            .map(|q| {
-                let (ptr, ty) = self.words_ptr(base, 4 * q, 4, 4);
-                self.b.load_aligned(ty, ptr, 16)
-            })
-            .collect()
+    fn node_float(&mut self, at: u32, word: u64) -> u32 {
+        let f32_ty = self.b.ty_f32();
+        let bits = self.node_word(at, word);
+        self.b.bitcast(f32_ty, bits)
     }
 
     fn lowered_box(&mut self, at: u32, wide: u32, ray: &Ray) -> u32 {
         let u32_ty = self.b.ty_u32();
         let f32_ty = self.b.ty_f32();
         let vec2_ty = self.b.ty_vec2_f32();
-        let vec3_ty = self.b.ty_vec3_f32();
         let bool_ty = self.b.ty_bool();
-        let bvec3_ty = self.b.ty_vec(bool_ty, 3);
         let uvec4_ty = self.b.ty_uvec4();
+        let u32_ptr = self.b.ty_ptr(SC_FUNCTION, u32_ty);
+        let f32_ptr = self.b.ty_ptr(SC_FUNCTION, f32_ty);
 
-        // Load the 16-dword header (4 aligned uvec4 loads) and conditionally the 12-dword
-        // BOX32 tail (3 aligned uvec4 loads) purely in SSA, avoiding a 112-byte local array.
-        let low_quads = self.node_uvec4s(at, 0, 4);
-        let null_q = self.b.const_null(uvec4_ty);
-        let before_wide = self.b.current_label();
+        // NVIDIA's compiler inlines at every intersection (#1548).
+        let words_ty = self.b.ty_array(u32_ty, 28);
+        let none = self.b.const_null(words_ty);
+        let words = self.b.temp_var(words_ty, none);
+        let word = |ctx: &mut Self, k: u32| ctx.b.access_chain(u32_ptr, words, &[k]);
+        let store_word = |ctx: &mut Self, k: u64| {
+            let w = ctx.node_word(at, k);
+            let k = ctx.b.const_u32(k as u32);
+            let ptr = word(ctx, k);
+            ctx.b.store(ptr, w);
+        };
+        for k in 0..16 {
+            store_word(self, k);
+        }
         let wide_lbl = self.b.alloc_id();
         let wide_merge = self.b.alloc_id();
         self.b.selection_merge(wide_merge);
         self.b.branch_cond(wide, wide_lbl, wide_merge);
-
         self.b.label(wide_lbl);
-        let hi_loaded = self.node_uvec4s(at, 16, 3);
-        let wide_end = self.b.current_label();
+        for k in 16..28 {
+            store_word(self, k);
+        }
         self.b.branch(wide_merge);
-
         self.b.label(wide_merge);
         self.invalidate_cache();
-        let hi_quads: [u32; 3] = std::array::from_fn(|k| {
-            self.b
-                .phi(uvec4_ty, &[(hi_loaded[k], wide_end), (null_q, before_wide)])
-        });
-        let children_vec = low_quads[0];
-        let mut w = [0u32; 28];
-        for (q, &quad) in low_quads.iter().chain(&hi_quads).enumerate() {
-            if q == 0 {
-                continue;
-            }
-            for j in 0..4 {
-                w[4 * q + j] = self.b.composite_extract(u32_ty, quad, j as u32);
-            }
-        }
-        // Transpose child words into 4-wide vectors so child `i` extracts in O(1) without stack slots.
-        let half_cols: [u32; 3] = std::array::from_fn(|h| {
-            let elems = [w[4 + h], w[7 + h], w[10 + h], w[13 + h]];
-            self.b.composite_construct(uvec4_ty, &elems)
-        });
-        let wide_cols: [u32; 6] = std::array::from_fn(|k| {
-            let elems = [w[4 + k], w[10 + k], w[16 + k], w[22 + k]];
-            self.b.composite_construct(uvec4_ty, &elems)
-        });
 
         let miss = self.b.const_u32(MISS);
         let zero_f = self.b.const_f32(0.0);
         let inf = self.b.const_f32_bits(0x7F80_0000);
-        let backs = self.ray_sign_negative_v3(ray.inv);
-        let neg_origin = self.b.emit_res(OP_F_NEGATE, vec3_ty, &[ray.origin]);
-        let origin_inf = self.b.emit_res(OP_IS_INF, bvec3_ty, &[neg_origin]);
-        let inv_exp0 = self.ray_exponent_zero_v3(ray.inv);
-        let inv_inf = self.b.emit_res(OP_IS_INF, bvec3_ty, &[ray.inv]);
+        let backs: [u32; 3] = std::array::from_fn(|c| self.ray_sign_negative(ray.inv[c]));
+        let near_ty = self.b.ty_array(f32_ty, 4);
+        let found_ty = self.b.ty_array(u32_ty, 4);
+        let near_var = self.b.local_var(near_ty);
+        let found_var = self.b.local_var(found_ty);
 
         let zero = self.b.const_u32(0);
-        let one = self.b.const_u32(1);
-        let four = self.b.const_u32(4);
-        let entry = self.b.current_label();
+        let index = self.b.temp_var(u32_ty, zero);
         let header = self.b.alloc_id();
         let body = self.b.alloc_id();
         let next = self.b.alloc_id();
         let done = self.b.alloc_id();
         self.b.branch(header);
-
         self.b.label(header);
-        let i = self.b.alloc_id();
-        let i_next = self.b.alloc_id();
-        self.b.emit(OP_PHI, &[u32_ty, i, zero, entry, i_next, next]);
-        let near_phi: [u32; 4] = std::array::from_fn(|_| self.b.alloc_id());
-        let near_next: [u32; 4] = std::array::from_fn(|_| self.b.alloc_id());
-        let found_phi: [u32; 4] = std::array::from_fn(|_| self.b.alloc_id());
-        let found_next: [u32; 4] = std::array::from_fn(|_| self.b.alloc_id());
-        for k in 0..4 {
-            self.b
-                .emit(OP_PHI, &[f32_ty, near_phi[k], inf, entry, near_next[k], next]);
-            self.b
-                .emit(OP_PHI, &[u32_ty, found_phi[k], miss, entry, found_next[k], next]);
-        }
+        let i = self.b.load(u32_ty, index);
+        let four = self.b.const_u32(4);
         let more = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[i, four]);
         self.b.loop_merge(done, next);
         self.b.branch_cond(more, body, done);
 
         self.b.label(body);
-        let child = self
-            .b
-            .emit_res(OP_VECTOR_EXTRACT_DYNAMIC, u32_ty, &[children_vec, i]);
-        let half_pairs: [u32; 3] = std::array::from_fn(|h| {
-            let hw = self
-                .b
-                .emit_res(OP_VECTOR_EXTRACT_DYNAMIC, u32_ty, &[half_cols[h], i]);
-            self.b.glsl(vec2_ty, GLSL_UNPACK_HALF_2X16, &[hw])
-        });
-        let corner = |ctx: &mut Self, high: usize, c: usize| -> u32 {
-            let wide_word = ctx.b.emit_res(
-                OP_VECTOR_EXTRACT_DYNAMIC,
-                u32_ty,
-                &[wide_cols[3 * high + c], i],
-            );
+        let child_ptr = word(self, i);
+        let child = self.b.load(u32_ty, child_ptr);
+        let strided = |ctx: &mut Self, step: u32, k: u32| -> u32 {
+            let step = ctx.b.const_u32(step);
+            let k = ctx.b.const_u32(k);
+            let at = ctx.b.emit_res(OP_I_MUL, u32_ty, &[i, step]);
+            let at = ctx.b.emit_res(OP_I_ADD, u32_ty, &[at, k]);
+            let ptr = word(ctx, at);
+            ctx.b.load(u32_ty, ptr)
+        };
+        let corner = |ctx: &mut Self, high: u32, c: u32| -> u32 {
+            let wide_word = strided(ctx, 6, 4 + 3 * high + c);
             let wide_value = ctx.b.bitcast(f32_ty, wide_word);
             let half_at = 6 * high + 2 * c;
-            let half_value = ctx.b.composite_extract(
-                f32_ty,
-                half_pairs[half_at / 4],
-                ((half_at % 4) / 2) as u32,
-            );
+            let half_word = strided(ctx, 3, 4 + half_at / 4);
+            let pair = ctx.b.glsl(vec2_ty, GLSL_UNPACK_HALF_2X16, &[half_word]);
+            let half_value = ctx.b.composite_extract(f32_ty, pair, (half_at % 4) / 2);
             ctx.b.select(f32_ty, wide, wide_value, half_value)
         };
-        let low_c = [corner(self, 0, 0), corner(self, 0, 1), corner(self, 0, 2)];
-        let high_c = [corner(self, 1, 0), corner(self, 1, 1), corner(self, 1, 2)];
-        let low = self.b.composite_construct(vec3_ty, &low_c);
-        let high = self.b.composite_construct(vec3_ty, &high_c);
-
-        let front_plane = self.b.select(vec3_ty, backs, high, low);
-        let back_plane = self.b.select(vec3_ty, backs, low, high);
-        let from_v = self.ray_slab_v3(front_plane, neg_origin, origin_inf, ray.inv, inv_exp0, inv_inf);
-        let to_v = self.ray_slab_v3(back_plane, neg_origin, origin_inf, ray.inv, inv_exp0, inv_inf);
-        let fx = self.b.composite_extract(f32_ty, from_v, 0);
-        let fy = self.b.composite_extract(f32_ty, from_v, 1);
-        let fz = self.b.composite_extract(f32_ty, from_v, 2);
-        let tx = self.b.composite_extract(f32_ty, to_v, 0);
-        let ty = self.b.composite_extract(f32_ty, to_v, 1);
-        let tz = self.b.composite_extract(f32_ty, to_v, 2);
-        let enter_xy = self.b.glsl(f32_ty, GLSL_N_MAX, &[fx, fy]);
-        let enter = self.b.glsl(f32_ty, GLSL_N_MAX, &[enter_xy, fz]);
-        let leave_xy = self.b.glsl(f32_ty, GLSL_N_MIN, &[tx, ty]);
-        let leave = self.b.glsl(f32_ty, GLSL_N_MIN, &[leave_xy, tz]);
-
+        let mut enter = 0;
+        let mut leave = 0;
+        for c in 0..3 {
+            let low = corner(self, 0, c as u32);
+            let high = corner(self, 1, c as u32);
+            let front_plane = self.b.select(f32_ty, backs[c], high, low);
+            let back_plane = self.b.select(f32_ty, backs[c], low, high);
+            let from = self.ray_slab(front_plane, ray.origin[c], ray.inv[c]);
+            let to = self.ray_slab(back_plane, ray.origin[c], ray.inv[c]);
+            enter = if c == 0 {
+                from
+            } else {
+                self.b.glsl(f32_ty, GLSL_N_MAX, &[enter, from])
+            };
+            leave = if c == 0 {
+                to
+            } else {
+                self.b.glsl(f32_ty, GLSL_N_MIN, &[leave, to])
+            };
+        }
         let entered = self.b.glsl(f32_ty, GLSL_N_MAX, &[enter, zero_f]);
         let real = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[child, miss]);
         let crossed = self
@@ -794,23 +697,29 @@ impl LoweringCtx<'_> {
         let hit = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[hit, within]);
         let near = self.b.select(f32_ty, hit, entered, inf);
         let found = self.b.select(u32_ty, hit, child, miss);
+        let near_ptr = self.b.access_chain(f32_ptr, near_var, &[i]);
+        self.b.store(near_ptr, near);
+        let found_ptr = self.b.access_chain(u32_ptr, found_var, &[i]);
+        self.b.store(found_ptr, found);
         self.b.branch(next);
 
         self.b.label(next);
-        for k in 0..4 {
-            let kc = self.b.const_u32(k as u32);
-            let is_k = self.b.emit_res(OP_I_EQUAL, bool_ty, &[i, kc]);
-            self.b
-                .emit(OP_SELECT, &[f32_ty, near_next[k], is_k, near, near_phi[k]]);
-            self.b
-                .emit(OP_SELECT, &[u32_ty, found_next[k], is_k, found, found_phi[k]]);
-        }
-        self.b.emit(OP_I_ADD, &[u32_ty, i_next, i, one]);
+        let one = self.b.const_u32(1);
+        let i = self.b.emit_res(OP_I_ADD, u32_ty, &[i, one]);
+        self.b.store(index, i);
         self.b.branch(header);
 
         self.b.label(done);
-        let mut near = near_phi;
-        let mut found = found_phi;
+        let mut near: [u32; 4] = std::array::from_fn(|k| {
+            let k = self.b.const_u32(k as u32);
+            let ptr = self.b.access_chain(f32_ptr, near_var, &[k]);
+            self.b.load(f32_ty, ptr)
+        });
+        let mut found: [u32; 4] = std::array::from_fn(|k| {
+            let k = self.b.const_u32(k as u32);
+            let ptr = self.b.access_chain(u32_ptr, found_var, &[k]);
+            self.b.load(u32_ty, ptr)
+        });
         for (a, b) in [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)] {
             let miss_a = self.b.emit_res(OP_I_EQUAL, bool_ty, &[found[a], miss]);
             let miss_b = self.b.emit_res(OP_I_EQUAL, bool_ty, &[found[b], miss]);
@@ -834,131 +743,95 @@ impl LoweringCtx<'_> {
         self.b.composite_construct(uvec4_ty, &found)
     }
 
-    fn splat_f32_v3(&mut self, c: u32) -> u32 {
-        let vec3_ty = self.b.ty_vec3_f32();
-        self.b.const_composite(vec3_ty, &[c, c, c])
+    fn ray_slab(&mut self, plane: u32, origin: u32, inv: u32) -> u32 {
+        let f32_ty = self.b.ty_f32();
+        let from = self.b.emit_res(OP_F_NEGATE, f32_ty, &[origin]);
+        let sum = self.b.emit_res(OP_F_ADD, f32_ty, &[plane, from]);
+        let part = self.b.emit_res(OP_F_SUB, f32_ty, &[sum, plane]);
+        let kept = self.b.emit_res(OP_F_SUB, f32_ty, &[sum, part]);
+        let lost_a = self.b.emit_res(OP_F_SUB, f32_ty, &[plane, kept]);
+        let lost_b = self.b.emit_res(OP_F_SUB, f32_ty, &[from, part]);
+        let lost = self.b.emit_res(OP_F_ADD, f32_ty, &[lost_a, lost_b]);
+        let from = self.ray_toward_zero(sum, lost, [plane, from]);
+
+        let product = self.b.emit_res(OP_F_MUL, f32_ty, &[from, inv]);
+        let a = self.ray_exponent_zero(from);
+        let b = self.ray_exponent_zero(inv);
+        let scaled = self.b.emit_res(OP_F_MUL, f32_ty, &[a, b]);
+        let unscaled = self.b.emit_res(OP_F_NEGATE, f32_ty, &[scaled]);
+        let lost = self.b.glsl(f32_ty, GLSL_FMA, &[a, b, unscaled]);
+        self.ray_toward_zero(product, lost, [from, inv])
     }
 
-    fn splat_u32_v3(&mut self, c: u32) -> u32 {
-        let uvec3_ty = self.b.ty_uvec3();
-        self.b.const_composite(uvec3_ty, &[c, c, c])
-    }
-
-    fn ray_slab_v3(
-        &mut self,
-        plane: u32,
-        neg_origin: u32,
-        origin_inf: u32,
-        inv: u32,
-        inv_exp0: u32,
-        inv_inf: u32,
-    ) -> u32 {
-        let vec3_ty = self.b.ty_vec3_f32();
+    fn ray_exponent_zero(&mut self, x: u32) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        let f32_ty = self.b.ty_f32();
         let bool_ty = self.b.ty_bool();
-        let bvec3_ty = self.b.ty_vec(bool_ty, 3);
-        let sum = self.b.emit_res(OP_F_ADD, vec3_ty, &[plane, neg_origin]);
-        let part = self.b.emit_res(OP_F_SUB, vec3_ty, &[sum, plane]);
-        let kept = self.b.emit_res(OP_F_SUB, vec3_ty, &[sum, part]);
-        let lost_a = self.b.emit_res(OP_F_SUB, vec3_ty, &[plane, kept]);
-        let lost_b = self.b.emit_res(OP_F_SUB, vec3_ty, &[neg_origin, part]);
-        let lost = self.b.emit_res(OP_F_ADD, vec3_ty, &[lost_a, lost_b]);
-        let plane_inf = self.b.emit_res(OP_IS_INF, bvec3_ty, &[plane]);
-        let any_inf_add = self
-            .b
-            .emit_res(OP_LOGICAL_OR, bvec3_ty, &[plane_inf, origin_inf]);
-        let from = self.ray_toward_zero_v3(sum, lost, any_inf_add);
-
-        let product = self.b.emit_res(OP_F_MUL, vec3_ty, &[from, inv]);
-        let a = self.ray_exponent_zero_v3(from);
-        let scaled = self.b.emit_res(OP_F_MUL, vec3_ty, &[a, inv_exp0]);
-        let unscaled = self.b.emit_res(OP_F_NEGATE, vec3_ty, &[scaled]);
-        let lost = self.b.glsl(vec3_ty, GLSL_FMA, &[a, inv_exp0, unscaled]);
-        let from_inf = self.b.emit_res(OP_IS_INF, bvec3_ty, &[from]);
-        let any_inf_mul = self
-            .b
-            .emit_res(OP_LOGICAL_OR, bvec3_ty, &[from_inf, inv_inf]);
-        self.ray_toward_zero_v3(product, lost, any_inf_mul)
-    }
-
-    fn ray_exponent_zero_v3(&mut self, x: u32) -> u32 {
-        let uvec3_ty = self.b.ty_uvec3();
-        let vec3_ty = self.b.ty_vec3_f32();
-        let bool_ty = self.b.ty_bool();
-        let bvec3_ty = self.b.ty_vec(bool_ty, 3);
-        let size = self.b.glsl(vec3_ty, GLSL_F_ABS, &[x]);
-        let smallest_s = self.b.const_f32(f32::MIN_POSITIVE);
-        let smallest = self.splat_f32_v3(smallest_s);
+        let size = self.b.glsl(f32_ty, GLSL_F_ABS, &[x]);
+        let smallest = self.b.const_f32(f32::MIN_POSITIVE);
         let tiny = self
             .b
-            .emit_res(OP_F_ORD_LESS_THAN, bvec3_ty, &[size, smallest]);
-        let up_s = self.b.const_f32(2f32.powi(64));
-        let up = self.splat_f32_v3(up_s);
-        let raised = self.b.emit_res(OP_F_MUL, vec3_ty, &[x, up]);
-        let x = self.b.select(vec3_ty, tiny, raised, x);
-        let bits = self.b.bitcast(uvec3_ty, x);
-        let keep_s = self.b.const_u32(0x807F_FFFF);
-        let keep = self.splat_u32_v3(keep_s);
-        let bits = self.b.emit_res(OP_BITWISE_AND, uvec3_ty, &[bits, keep]);
-        let one_s = self.b.const_u32(0x3F80_0000);
-        let one = self.splat_u32_v3(one_s);
-        let bits = self.b.emit_res(OP_BITWISE_OR, uvec3_ty, &[bits, one]);
-        self.b.bitcast(vec3_ty, bits)
+            .emit_res(OP_F_ORD_LESS_THAN, bool_ty, &[size, smallest]);
+        let up = self.b.const_f32(2f32.powi(64));
+        let raised = self.b.emit_res(OP_F_MUL, f32_ty, &[x, up]);
+        let x = self.b.select(f32_ty, tiny, raised, x);
+        let bits = self.b.bitcast(u32_ty, x);
+        let keep = self.b.const_u32(0x807F_FFFF);
+        let bits = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[bits, keep]);
+        let one = self.b.const_u32(0x3F80_0000);
+        let bits = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[bits, one]);
+        self.b.bitcast(f32_ty, bits)
     }
 
-    fn ray_toward_zero_v3(&mut self, rounded: u32, lost: u32, any_inf: u32) -> u32 {
-        let uvec3_ty = self.b.ty_uvec3();
-        let vec3_ty = self.b.ty_vec3_f32();
+    fn ray_toward_zero(&mut self, rounded: u32, lost: u32, inputs: [u32; 2]) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        let f32_ty = self.b.ty_f32();
         let bool_ty = self.b.ty_bool();
-        let bvec3_ty = self.b.ty_vec(bool_ty, 3);
-        let zero_s = self.b.const_f32(0.0);
-        let zero = self.splat_f32_v3(zero_s);
+        let zero = self.b.const_f32(0.0);
         let lost_up = self
             .b
-            .emit_res(OP_F_ORD_GREATER_THAN, bvec3_ty, &[lost, zero]);
-        let lost_down = self.b.emit_res(OP_F_ORD_LESS_THAN, bvec3_ty, &[lost, zero]);
+            .emit_res(OP_F_ORD_GREATER_THAN, bool_ty, &[lost, zero]);
+        let lost_down = self.b.emit_res(OP_F_ORD_LESS_THAN, bool_ty, &[lost, zero]);
         let up = self
             .b
-            .emit_res(OP_F_ORD_GREATER_THAN, bvec3_ty, &[rounded, zero]);
+            .emit_res(OP_F_ORD_GREATER_THAN, bool_ty, &[rounded, zero]);
         let down = self
             .b
-            .emit_res(OP_F_ORD_LESS_THAN, bvec3_ty, &[rounded, zero]);
-        let away_up = self.b.emit_res(OP_LOGICAL_AND, bvec3_ty, &[up, lost_down]);
-        let away_down = self.b.emit_res(OP_LOGICAL_AND, bvec3_ty, &[down, lost_up]);
+            .emit_res(OP_F_ORD_LESS_THAN, bool_ty, &[rounded, zero]);
+        let away_up = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[up, lost_down]);
+        let away_down = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[down, lost_up]);
         let away = self
             .b
-            .emit_res(OP_LOGICAL_OR, bvec3_ty, &[away_up, away_down]);
-        let huge = self.b.emit_res(OP_IS_INF, bvec3_ty, &[rounded]);
-        let bounded = self.b.emit_res(OP_LOGICAL_NOT, bvec3_ty, &[huge]);
-        let away = self.b.emit_res(OP_LOGICAL_AND, bvec3_ty, &[away, bounded]);
-        let bits = self.b.bitcast(uvec3_ty, rounded);
-        let one_s = self.b.const_u32(1);
-        let one = self.splat_u32_v3(one_s);
-        let closer = self.b.emit_res(OP_I_SUB, uvec3_ty, &[bits, one]);
-        let bits = self.b.select(uvec3_ty, away, closer, bits);
+            .emit_res(OP_LOGICAL_OR, bool_ty, &[away_up, away_down]);
+        let huge = self.b.emit_res(OP_IS_INF, bool_ty, &[rounded]);
+        let bounded = self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[huge]);
+        let away = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[away, bounded]);
+        let bits = self.b.bitcast(u32_ty, rounded);
+        let one = self.b.const_u32(1);
+        let closer = self.b.emit_res(OP_I_SUB, u32_ty, &[bits, one]);
+        let bits = self.b.select(u32_ty, away, closer, bits);
 
-        let finite = self.b.emit_res(OP_LOGICAL_NOT, bvec3_ty, &[any_inf]);
-        let overflow = self.b.emit_res(OP_LOGICAL_AND, bvec3_ty, &[huge, finite]);
-        let sign_s = self.b.const_u32(0x8000_0000);
-        let sign = self.splat_u32_v3(sign_s);
-        let sign = self.b.emit_res(OP_BITWISE_AND, uvec3_ty, &[bits, sign]);
-        let largest_s = self.b.const_u32(0x7F7F_FFFF);
-        let largest = self.splat_u32_v3(largest_s);
-        let largest = self.b.emit_res(OP_BITWISE_OR, uvec3_ty, &[sign, largest]);
-        let bits = self.b.select(uvec3_ty, overflow, largest, bits);
-        self.b.bitcast(vec3_ty, bits)
+        let a_inf = self.b.emit_res(OP_IS_INF, bool_ty, &[inputs[0]]);
+        let b_inf = self.b.emit_res(OP_IS_INF, bool_ty, &[inputs[1]]);
+        let any_inf = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[a_inf, b_inf]);
+        let finite = self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[any_inf]);
+        let overflow = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[huge, finite]);
+        let sign = self.b.const_u32(0x8000_0000);
+        let sign = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[bits, sign]);
+        let largest = self.b.const_u32(0x7F7F_FFFF);
+        let largest = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[sign, largest]);
+        let bits = self.b.select(u32_ty, overflow, largest, bits);
+        self.b.bitcast(f32_ty, bits)
     }
 
-    fn ray_sign_negative_v3(&mut self, x: u32) -> u32 {
-        let uvec3_ty = self.b.ty_uvec3();
+    fn ray_sign_negative(&mut self, x: u32) -> u32 {
+        let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
-        let bvec3_ty = self.b.ty_vec(bool_ty, 3);
-        let bits = self.b.bitcast(uvec3_ty, x);
-        let sign_s = self.b.const_u32(0x8000_0000);
-        let sign = self.splat_u32_v3(sign_s);
-        let sign = self.b.emit_res(OP_BITWISE_AND, uvec3_ty, &[bits, sign]);
-        let zero_s = self.b.const_u32(0);
-        let zero = self.splat_u32_v3(zero_s);
-        self.b.emit_res(OP_I_NOT_EQUAL, bvec3_ty, &[sign, zero])
+        let bits = self.b.bitcast(u32_ty, x);
+        let sign = self.b.const_u32(0x8000_0000);
+        let sign = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[bits, sign]);
+        let zero = self.b.const_u32(0);
+        self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[sign, zero])
     }
 
     fn ray_settled(&mut self, x: u32) -> u32 {
@@ -977,30 +850,27 @@ impl LoweringCtx<'_> {
     fn lowered_triangle(&mut self, at: u32, kind: u32, ray: &Ray) -> (u32, u32, u32) {
         let u32_ty = self.b.ty_u32();
         let f32_ty = self.b.ty_f32();
-        let vec3_ty = self.b.ty_vec3_f32();
         let bool_ty = self.b.ty_bool();
-        let bvec3_ty = self.b.ty_vec(bool_ty, 3);
         let uvec4_ty = self.b.ty_uvec4();
 
-        let uvec3_ty = self.b.ty_uvec3();
-        let raw = self.node_words(at, 0, 16);
-        let vertices: [u32; 5] = std::array::from_fn(|v| {
-            let u = self
-                .b
-                .composite_construct(uvec3_ty, &[raw[3 * v], raw[3 * v + 1], raw[3 * v + 2]]);
-            self.b.bitcast(vec3_ty, u)
-        });
-        let ids = raw[15];
+        let vertices: Vec<[u32; 3]> = (0..5)
+            .map(|v| std::array::from_fn(|c| self.node_float(at, (3 * v + c) as u64)))
+            .collect();
+        let ids = self.node_word(at, 15);
         let kinds: [u32; 4] = std::array::from_fn(|k| {
             let k = self.b.const_u32(k as u32);
             self.b.emit_res(OP_I_EQUAL, bool_ty, &[kind, k])
         });
-        let corners: [u32; 3] = std::array::from_fn(|j| {
-            let mut v = vertices[CORNERS[3][j]];
-            for k in (0..3).rev() {
-                v = self.b.select(vec3_ty, kinds[k], vertices[CORNERS[k][j]], v);
-            }
-            v
+        let corners: [[u32; 3]; 3] = std::array::from_fn(|j| {
+            std::array::from_fn(|c| {
+                let mut v = vertices[CORNERS[3][j]][c];
+                for k in (0..3).rev() {
+                    v = self
+                        .b
+                        .select(f32_ty, kinds[k], vertices[CORNERS[k][j]][c], v);
+                }
+                v
+            })
         });
         let eight = self.b.const_u32(8);
         let shift = self.b.emit_res(OP_I_MUL, u32_ty, &[kind, eight]);
@@ -1008,35 +878,28 @@ impl LoweringCtx<'_> {
             .b
             .emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[ids, shift]);
 
+        let fsub = |ctx: &mut Self, a: u32, b: u32| ctx.b.emit_res(OP_F_SUB, f32_ty, &[a, b]);
         let fmul = |ctx: &mut Self, a: u32, b: u32| ctx.b.emit_res(OP_F_MUL, f32_ty, &[a, b]);
         let fadd = |ctx: &mut Self, a: u32, b: u32| ctx.b.emit_res(OP_F_ADD, f32_ty, &[a, b]);
         let and = |ctx: &mut Self, a: u32, b: u32| ctx.b.emit_res(OP_LOGICAL_AND, bool_ty, &[a, b]);
         let or = |ctx: &mut Self, a: u32, b: u32| ctx.b.emit_res(OP_LOGICAL_OR, bool_ty, &[a, b]);
         let not = |ctx: &mut Self, a: u32| ctx.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[a]);
         let zero_f = self.b.const_f32(0.0);
-        let zero_v3 = self.splat_f32_v3(zero_f);
 
-        let orig_nan = self.b.emit_res(OP_IS_NAN, bvec3_ty, &[ray.origin]);
-        let orig_inf = self.b.emit_res(OP_IS_INF, bvec3_ty, &[ray.origin]);
-        let dir_nan = self.b.emit_res(OP_IS_NAN, bvec3_ty, &[ray.dir]);
-        let inv_nan = self.b.emit_res(OP_IS_NAN, bvec3_ty, &[ray.inv]);
-        let bad_v = self.b.emit_res(OP_LOGICAL_OR, bvec3_ty, &[orig_nan, orig_inf]);
-        let bad_v = self.b.emit_res(OP_LOGICAL_OR, bvec3_ty, &[bad_v, dir_nan]);
-        let bad_v = self.b.emit_res(OP_LOGICAL_OR, bvec3_ty, &[bad_v, inv_nan]);
-        let bad_x = self.b.composite_extract(bool_ty, bad_v, 0);
-        let bad_y = self.b.composite_extract(bool_ty, bad_v, 1);
-        let bad_z = self.b.composite_extract(bool_ty, bad_v, 2);
-        let tmax_nan = self.b.emit_res(OP_IS_NAN, bool_ty, &[ray.tmax]);
-        let unusable = or(self, tmax_nan, bad_x);
-        let unusable = or(self, unusable, bad_y);
-        let unusable = or(self, unusable, bad_z);
+        let mut unusable = self.b.emit_res(OP_IS_NAN, bool_ty, &[ray.tmax]);
+        for c in 0..3 {
+            let nan = self.b.emit_res(OP_IS_NAN, bool_ty, &[ray.origin[c]]);
+            let inf = self.b.emit_res(OP_IS_INF, bool_ty, &[ray.origin[c]]);
+            unusable = or(self, unusable, nan);
+            unusable = or(self, unusable, inf);
+            for x in [ray.dir[c], ray.inv[c]] {
+                let nan = self.b.emit_res(OP_IS_NAN, bool_ty, &[x]);
+                unusable = or(self, unusable, nan);
+            }
+        }
 
-        let split = |ctx: &mut Self, v: u32| -> [u32; 3] {
-            std::array::from_fn(|c| ctx.b.composite_extract(f32_ty, v, c as u32))
-        };
-        let d = split(self, ray.dir);
-        let wide_v = self.b.glsl(vec3_ty, GLSL_F_ABS, &[ray.dir]);
-        let wide = split(self, wide_v);
+        let d = ray.dir;
+        let wide: [u32; 3] = std::array::from_fn(|c| self.b.glsl(f32_ty, GLSL_F_ABS, &[d[c]]));
         let ge = |ctx: &mut Self, a: u32, b: u32| {
             ctx.b
                 .emit_res(OP_F_ORD_GREATER_THAN_EQUAL, bool_ty, &[a, b])
@@ -1053,109 +916,87 @@ impl LoweringCtx<'_> {
             ctx.b.select(f32_ty, kz_x, v[shift % 3], on_y)
         };
 
-        let from_v: [u32; 3] =
-            std::array::from_fn(|k| self.b.emit_res(OP_F_SUB, vec3_ty, &[corners[k], ray.origin]));
-        let from: [[u32; 3]; 3] = std::array::from_fn(|k| split(self, from_v[k]));
+        let from: [[u32; 3]; 3] = std::array::from_fn(|k| {
+            std::array::from_fn(|c| fsub(self, corners[k][c], ray.origin[c]))
+        });
         let dz = pick(self, d, 0);
         let dx = pick(self, d, 1);
         let dy = pick(self, d, 2);
         let fz: [u32; 3] = std::array::from_fn(|k| pick(self, from[k], 0));
         let fx: [u32; 3] = std::array::from_fn(|k| pick(self, from[k], 1));
         let fy: [u32; 3] = std::array::from_fn(|k| pick(self, from[k], 2));
-        let fz_v = self.b.composite_construct(vec3_ty, &fz);
-        let fx_v = self.b.composite_construct(vec3_ty, &fx);
-        let fy_v = self.b.composite_construct(vec3_ty, &fy);
-        let dz_v = self.b.composite_construct(vec3_ty, &[dz, dz, dz]);
-        let dx_v = self.b.composite_construct(vec3_ty, &[dx, dx, dx]);
-        let dy_v = self.b.composite_construct(vec3_ty, &[dy, dy, dy]);
-        let x_a = self.b.emit_res(OP_F_MUL, vec3_ty, &[fx_v, dz_v]);
-        let x_b = self.b.emit_res(OP_F_MUL, vec3_ty, &[dx_v, fz_v]);
-        let x_v = self.b.emit_res(OP_F_SUB, vec3_ty, &[x_a, x_b]);
-        let y_a = self.b.emit_res(OP_F_MUL, vec3_ty, &[fy_v, dz_v]);
-        let y_b = self.b.emit_res(OP_F_MUL, vec3_ty, &[dy_v, fz_v]);
-        let y_v = self.b.emit_res(OP_F_SUB, vec3_ty, &[y_a, y_b]);
-        let x = split(self, x_v);
-        let y = split(self, y_v);
-        // Lanes 0, 1, 2 compute u = cross(2, 1), v = cross(0, 2), w = cross(1, 0) in parallel.
-        let x_to = self.b.composite_construct(vec3_ty, &[x[2], x[0], x[1]]);
-        let x_from = self.b.composite_construct(vec3_ty, &[x[1], x[2], x[0]]);
-        let y_to = self.b.composite_construct(vec3_ty, &[y[2], y[0], y[1]]);
-        let y_from = self.b.composite_construct(vec3_ty, &[y[1], y[2], y[0]]);
-        let c_a = self.b.emit_res(OP_F_MUL, vec3_ty, &[x_to, y_from]);
-        let c_b = self.b.emit_res(OP_F_MUL, vec3_ty, &[y_to, x_from]);
-        let uvw_v = self.b.emit_res(OP_F_SUB, vec3_ty, &[c_a, c_b]);
-        let [u, v, w] = split(self, uvw_v);
+        let x: [u32; 3] = std::array::from_fn(|k| {
+            let a = fmul(self, fx[k], dz);
+            let b = fmul(self, dx, fz[k]);
+            fsub(self, a, b)
+        });
+        let y: [u32; 3] = std::array::from_fn(|k| {
+            let a = fmul(self, fy[k], dz);
+            let b = fmul(self, dy, fz[k]);
+            fsub(self, a, b)
+        });
+        let cross = |ctx: &mut Self, i: usize, j: usize| {
+            let a = fmul(ctx, x[i], y[j]);
+            let b = fmul(ctx, y[i], x[j]);
+            fsub(ctx, a, b)
+        };
+        let u = cross(self, 2, 1);
+        let v = cross(self, 0, 2);
+        let w = cross(self, 1, 0);
         let uv = fadd(self, u, v);
         let uvw = fadd(self, uv, w);
         let det = fmul(self, uvw, dz);
-        let t_v = self.b.emit_res(OP_F_MUL, vec3_ty, &[uvw_v, fz_v]);
-        let [t0, t1, t2] = split(self, t_v);
-        let t = fadd(self, t0, t1);
+        let t = fmul(self, u, fz[0]);
+        let t1 = fmul(self, v, fz[1]);
+        let t = fadd(self, t, t1);
+        let t2 = fmul(self, w, fz[2]);
         let t = fadd(self, t, t2);
 
-        let any_bvec3 = |ctx: &mut Self, bv: u32| {
-            let b0 = ctx.b.composite_extract(bool_ty, bv, 0);
-            let b1 = ctx.b.composite_extract(bool_ty, bv, 1);
-            let b2 = ctx.b.composite_extract(bool_ty, bv, 2);
-            let b01 = ctx.b.emit_res(OP_LOGICAL_OR, bool_ty, &[b0, b1]);
-            ctx.b.emit_res(OP_LOGICAL_OR, bool_ty, &[b01, b2])
-        };
-        let back_v = self
-            .b
-            .emit_res(OP_F_ORD_LESS_THAN, bvec3_ty, &[uvw_v, zero_v3]);
-        let front_v = self
-            .b
-            .emit_res(OP_F_ORD_GREATER_THAN, bvec3_ty, &[uvw_v, zero_v3]);
-        let back = any_bvec3(self, back_v);
-        let front = any_bvec3(self, front_v);
-
+        let lt = |ctx: &mut Self, a: u32| ctx.b.emit_res(OP_F_ORD_LESS_THAN, bool_ty, &[a, zero_f]);
+        let gt =
+            |ctx: &mut Self, a: u32| ctx.b.emit_res(OP_F_ORD_GREATER_THAN, bool_ty, &[a, zero_f]);
+        let (ul, vl, wl) = (lt(self, u), lt(self, v), lt(self, w));
+        let back = or(self, ul, vl);
+        let back = or(self, back, wl);
+        let (ug, vg, wg) = (gt(self, u), gt(self, v), gt(self, w));
+        let front = or(self, ug, vg);
+        let front = or(self, front, wg);
         let minus = self.b.const_f32(-1.0);
         let plus = self.b.const_f32(1.0);
-        let dz_down = self.b.emit_res(OP_F_ORD_LESS_THAN, bool_ty, &[dz, zero_f]);
+        let dz_down = lt(self, dz);
         let turn = self.b.select(f32_ty, dz_down, minus, plus);
-        let turn_v = self.b.composite_construct(vec3_ty, &[turn, turn, turn]);
-        // Vectorized top-left edge tie-breaker for edges (1->2, other=0), (2->0, other=1), (0->1, other=2).
-        let along = self.b.emit_res(OP_F_SUB, vec3_ty, &[x_to, x_from]);
-        let along = self.b.emit_res(OP_F_MUL, vec3_ty, &[along, turn_v]);
-        let up = self.b.emit_res(OP_F_SUB, vec3_ty, &[y_to, y_from]);
-        let ox = self.b.emit_res(OP_F_SUB, vec3_ty, &[x_v, x_from]);
-        let ox = self.b.emit_res(OP_F_MUL, vec3_ty, &[ox, turn_v]);
-        let ox = self.b.emit_res(OP_F_MUL, vec3_ty, &[ox, up]);
-        let oy = self.b.emit_res(OP_F_SUB, vec3_ty, &[y_v, y_from]);
-        let oy = self.b.emit_res(OP_F_MUL, vec3_ty, &[oy, along]);
-        let away = self.b.emit_res(OP_F_SUB, vec3_ty, &[ox, oy]);
-        let below = self
-            .b
-            .emit_res(OP_F_ORD_LESS_THAN, bvec3_ty, &[away, zero_v3]);
-        let neg_up = self.b.emit_res(OP_F_NEGATE, vec3_ty, &[up]);
-        let neg_along = self.b.emit_res(OP_F_NEGATE, vec3_ty, &[along]);
-        let out = self.b.select(vec3_ty, below, up, neg_up);
-        let rise = self.b.select(vec3_ty, below, neg_along, along);
-        let out_below = self
-            .b
-            .emit_res(OP_F_ORD_LESS_THAN, bvec3_ty, &[out, zero_v3]);
-        let out_zero = self.b.emit_res(OP_F_ORD_EQUAL, bvec3_ty, &[out, zero_v3]);
-        let rising = self
-            .b
-            .emit_res(OP_F_ORD_GREATER_THAN, bvec3_ty, &[rise, zero_v3]);
-        let flat = self.b.emit_res(OP_LOGICAL_AND, bvec3_ty, &[out_zero, rising]);
-        let edge_v = self.b.emit_res(OP_LOGICAL_OR, bvec3_ty, &[out_below, flat]);
-        let off_edge_v = self
-            .b
-            .emit_res(OP_F_UNORD_NOT_EQUAL, bvec3_ty, &[uvw_v, zero_v3]);
-        let ok_v = self.b.emit_res(OP_LOGICAL_OR, bvec3_ty, &[off_edge_v, edge_v]);
-        let ok0 = self.b.composite_extract(bool_ty, ok_v, 0);
-        let ok1 = self.b.composite_extract(bool_ty, ok_v, 1);
-        let ok2 = self.b.composite_extract(bool_ty, ok_v, 2);
-
+        let kept = |ctx: &mut Self, from: usize, to: usize, other: usize| {
+            let along = fsub(ctx, x[to], x[from]);
+            let along = fmul(ctx, along, turn);
+            let up = fsub(ctx, y[to], y[from]);
+            let ox = fsub(ctx, x[other], x[from]);
+            let ox = fmul(ctx, ox, turn);
+            let ox = fmul(ctx, ox, up);
+            let oy = fsub(ctx, y[other], y[from]);
+            let oy = fmul(ctx, oy, along);
+            let away = fsub(ctx, ox, oy);
+            let below = lt(ctx, away);
+            let neg_up = ctx.b.emit_res(OP_F_NEGATE, f32_ty, &[up]);
+            let neg_along = ctx.b.emit_res(OP_F_NEGATE, f32_ty, &[along]);
+            let out = ctx.b.select(f32_ty, below, up, neg_up);
+            let rise = ctx.b.select(f32_ty, below, neg_along, along);
+            let out_below = lt(ctx, out);
+            let out_zero = ctx.b.emit_res(OP_F_ORD_EQUAL, bool_ty, &[out, zero_f]);
+            let rising = gt(ctx, rise);
+            let flat = and(ctx, out_zero, rising);
+            or(ctx, out_below, flat)
+        };
+        let nonzero =
+            |ctx: &mut Self, a: u32| ctx.b.emit_res(OP_F_UNORD_NOT_EQUAL, bool_ty, &[a, zero_f]);
         let both = and(self, back, front);
-        let inside = not(self, both);
-        let inside = and(self, inside, ok0);
-        let inside = and(self, inside, ok1);
-        let inside = and(self, inside, ok2);
-        let det_nonzero = self
-            .b
-            .emit_res(OP_F_UNORD_NOT_EQUAL, bool_ty, &[det, zero_f]);
+        let mut inside = not(self, both);
+        for (value, (a, b, c)) in [(u, (1, 2, 0)), (v, (2, 0, 1)), (w, (0, 1, 2))] {
+            let off_edge = nonzero(self, value);
+            let edge = kept(self, a, b, c);
+            let ok = or(self, off_edge, edge);
+            inside = and(self, inside, ok);
+        }
+        let det_nonzero = nonzero(self, det);
         let td = fmul(self, t, det);
         let ahead = self
             .b
@@ -1175,8 +1016,7 @@ impl LoweringCtx<'_> {
         let t_bits = self.ray_settled(t);
         let distance = self.b.select(u32_ty, hit, t_bits, missed);
 
-        let scaled_v = self.b.emit_res(OP_F_MUL, vec3_ty, &[uvw_v, dz_v]);
-        let scaled = split(self, scaled_v);
+        let scaled = [fmul(self, u, dz), fmul(self, v, dz), fmul(self, w, dz)];
         let three = self.b.const_u32(3);
         let weight = |ctx: &mut Self, which: u32| {
             let which = ctx.b.emit_res(OP_BITWISE_AND, u32_ty, &[which, three]);
@@ -1208,7 +1048,7 @@ impl LoweringCtx<'_> {
 
 struct Ray {
     tmax: u32,
-    origin: u32,
-    dir: u32,
-    inv: u32,
+    origin: [u32; 3],
+    dir: [u32; 3],
+    inv: [u32; 3],
 }

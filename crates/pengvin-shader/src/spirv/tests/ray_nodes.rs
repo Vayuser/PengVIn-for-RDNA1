@@ -61,22 +61,24 @@ impl Host for Memory<'_> {
     }
 }
 
-fn on_the_console(program: &Program, mem: &HashMap<u64, u32>) -> Vec<[u32; 4]> {
+fn on_the_console(code: &[u8], mem: &HashMap<u64, u32>) -> Vec<[u32; 4]> {
+    let program = Program::new(code, false).unwrap();
     let mut start = Wave::new(0);
     start.s[usize::from(EXEC)] = u32::MAX;
-    for (lane, value) in start.v[0][..LANES].iter_mut().enumerate() {
-        *value = lane as u32;
+    for lane in 0..LANES {
+        start.v[0][lane] = lane as u32;
     }
     let mut host = Memory(mem);
-    let mut machine = Machine::new(program, start, &mut host);
+    let mut machine = Machine::new(&program, start, &mut host);
     machine.run().unwrap();
     (0..LANES)
         .map(|lane| std::array::from_fn(|k| machine.wave.v[k][lane]))
         .collect()
 }
 
-fn lowered(module: &simt::Module<'_>, mut mem: HashMap<u64, u32>) -> Vec<[u32; 4]> {
-    simt::execute(module, LANES, &mut mem);
+fn lowered(words: &[u32], mem: &HashMap<u64, u32>) -> Vec<[u32; 4]> {
+    let mut mem = mem.clone();
+    simt::run_workgroup(words, LANES, &mut mem);
     (0..LANES)
         .map(|lane| {
             let at = u64::from(RAYS) + 128 * lane as u64 + u64::from(OUT);
@@ -287,17 +289,19 @@ fn lane(rng: &mut Rng, mem: &mut HashMap<u64, u32>, lane: usize) -> u32 {
 fn lowered_ray_nodes_write_the_interpreters_words() {
     let code = program();
     let words = translate_gfx10_to_spirv(&code, &options()).unwrap().words;
-    let program = Program::new(&code, false).unwrap();
-    let module = simt::prepare(&words);
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut hits = HashMap::<u32, usize>::new();
     for round in 0..64 {
         let mut mem = HashMap::new();
         let kinds: Vec<u32> = (0..LANES).map(|l| lane(&mut rng, &mut mem, l)).collect();
-        let want = on_the_console(&program, &mem);
-        let got = lowered(&module, mem);
+        let want = on_the_console(&code, &mem);
+        let got = lowered(&words, &mem);
         for (l, kind) in kinds.into_iter().enumerate() {
-            assert_eq!(got[l], want[l], "round {round}, lane {l}, kind {kind}");
+            assert_eq!(
+                got[l].map(|w| format!("{w:08x}")),
+                want[l].map(|w| format!("{w:08x}")),
+                "round {round}, lane {l}, kind {kind}"
+            );
             if want[l][0] != MISS && want[l][0] >> 23 & 0xFF != 0xFF {
                 *hits.entry(kind).or_default() += 1;
             }
@@ -346,8 +350,8 @@ fn lowered_box32_hits_where_a_slab_product_rounds_down_to_tmax() {
             mem.insert(u64::from(node) + 4 * k as u64, w);
         }
     }
-    let want = on_the_console(&Program::new(&code, false).unwrap(), &mem);
-    let got = lowered(&simt::prepare(&words), mem);
+    let want = on_the_console(&code, &mem);
+    let got = lowered(&words, &mem);
     for (l, hit) in hit.into_iter().enumerate() {
         let first = if hit { CHILD } else { MISS };
         assert_eq!(want[l], [first, MISS, MISS, MISS], "lane {l}");
@@ -384,89 +388,4 @@ fn lowered_ray_nodes_validate_inline_in_the_harness() {
             assert_spirv_valid(&compiled.as_bytes());
         }
     }
-}
-
-#[test]
-fn lowered_ray_nodes_vectorizes_node_loads_into_aligned_uvec4() {
-    use super::{
-        MEM_ACCESS_ALIGNED, OP_FUNCTION_END, OP_LOAD, OP_NAME, OP_STORE, OP_TYPE_INT,
-        OP_TYPE_VECTOR, OP_VARIABLE, SC_FUNCTION,
-    };
-    let code = words_to_bytes(&[0xF19C_8F01, 0x0002_0004, S_ENDPGM]);
-    let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        target: Target {
-            ray_nodes: RayNodes::Lowered,
-            descriptors: Descriptors::Indexed,
-            addresses: Addresses::Rebased,
-            ..Target::default()
-        },
-        ..ShaderOptions::default()
-    };
-    let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
-    assert_spirv_valid(&compiled.as_bytes());
-    let insts = spirv_insts(&compiled.words);
-    let u32_ty = insts
-        .iter()
-        .find_map(|&(op, a)| (op == OP_TYPE_INT && a.len() == 3 && a[1] == 32 && a[2] == 0).then_some(a[0]))
-        .expect("u32 type present");
-    let uvec4_ty = insts
-        .iter()
-        .find_map(|&(op, a)| {
-            (op == OP_TYPE_VECTOR && a.len() == 3 && a[1] == u32_ty && a[2] == 4).then_some(a[0])
-        })
-        .expect("uvec4 type present");
-    let helper_id = insts
-        .iter()
-        .find_map(|&(op, a)| {
-            if op != OP_NAME || a.len() < 2 {
-                return None;
-            }
-            let bytes: Vec<u8> = a[1..]
-                .iter()
-                .flat_map(|w| w.to_le_bytes())
-                .take_while(|&b| b != 0)
-                .collect();
-            (bytes == b"ray_nodes_intersect").then_some(a[0])
-        })
-        .expect("ray_nodes_intersect helper present");
-    let mut in_fn = false;
-    let mut uvec4_aligned16_loads = 0usize;
-    let mut scalar_aligned_loads = 0usize;
-    let mut function_vars = 0usize;
-    let mut stores = 0usize;
-    for &(op, a) in &insts {
-        if op == OP_FUNCTION && a[1] == helper_id {
-            in_fn = true;
-        } else if in_fn && op == OP_FUNCTION_END {
-            break;
-        } else if in_fn && op == OP_VARIABLE && a.get(2) == Some(&SC_FUNCTION) {
-            function_vars += 1;
-        } else if in_fn && op == OP_STORE {
-            stores += 1;
-        } else if in_fn && op == OP_LOAD {
-            let aligned_16 = a.get(3) == Some(&MEM_ACCESS_ALIGNED) && a.get(4) == Some(&16);
-            if a[0] == uvec4_ty && aligned_16 {
-                uvec4_aligned16_loads += 1;
-            } else if a[0] == u32_ty && a.get(3) == Some(&MEM_ACCESS_ALIGNED) {
-                scalar_aligned_loads += 1;
-            }
-        }
-    }
-    assert_eq!(
-        uvec4_aligned16_loads, 11,
-        "expected 4+3+4 vectorized uvec4 Aligned 16 node loads"
-    );
-    assert_eq!(
-        scalar_aligned_loads, 0,
-        "expected zero scalar PhysicalStorageBuffer node loads inside ray_nodes_intersect"
-    );
-    assert_eq!(
-        function_vars, 0,
-        "expected zero Function OpVariables inside ray_nodes_intersect"
-    );
-    assert_eq!(
-        stores, 0,
-        "expected zero OpStores inside ray_nodes_intersect"
-    );
 }

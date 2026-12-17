@@ -10,13 +10,6 @@ impl LoweringCtx<'_> {
         }
     }
 
-    pub(crate) fn title_va_bytes(&mut self, address: u32, bytes_u64: u32) -> u32 {
-        match self.opts.target.addresses {
-            Addresses::Identity => address,
-            Addresses::Rebased => self.rebased_checked_bytes(address, bytes_u64).0,
-        }
-    }
-
     pub(crate) fn title_va_checked(&mut self, address: u32, bytes: u64) -> (u32, u32) {
         let bool_ty = self.b.ty_bool();
         let zero = self.b.const_u64(0);
@@ -39,31 +32,29 @@ impl LoweringCtx<'_> {
         if self.harness.is_some() { address } else { self.title_va(address, bytes) }
     }
 
+    /// Loaded at the access, not once at the entry: a function of its own lacks the entry's values.
     fn rebased(&mut self, address: u32, bytes: u64) -> u32 {
         self.rebased_checked(address, bytes).0
     }
 
     fn rebased_checked(&mut self, address: u32, bytes: u64) -> (u32, u32) {
-        let bytes_u64 = self.b.const_u64(bytes.max(1));
-        self.rebased_checked_bytes(address, bytes_u64)
-    }
-
-    fn rebased_checked_bytes(&mut self, address: u32, bytes: u32) -> (u32, u32) {
-        let u64_ty = self.b.ty_u64();
-        let (offset, inside) = self.arena_offset(address, bytes);
-        let (arena, _) = self.b.arena_and_size();
-        let addr = self.b.emit_res(OP_I_ADD, u64_ty, &[arena, offset]);
-        (addr, inside)
-    }
-
-    pub(super) fn arena_offset(&mut self, address: u32, bytes: u32) -> (u32, u32) {
         let u64_ty = self.b.ty_u64();
         let bool_ty = self.b.ty_bool();
-        let (_, size) = self.b.arena_and_size();
+        let globals = self.b.indexed_globals_var();
+        let member = self.b.ty_ptr(SC_UNIFORM, u64_ty);
+        let arena_at = self.b.const_u32(0);
+        let size_at = self.b.const_u32(1);
+        let arena = self.b.access_chain(member, globals, &[arena_at]);
+        let arena = self.b.load(u64_ty, arena);
+        let size = self.b.access_chain(member, globals, &[size_at]);
+        let size = self.b.load(u64_ty, size);
+        let bytes = self.b.const_u64(bytes.max(1));
         let last = self.b.emit_res(OP_I_SUB, u64_ty, &[size, bytes]);
         let inside = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[address, last]);
         let zero = self.b.const_u64(0);
-        (self.b.select(u64_ty, inside, address, zero), inside)
+        let offset = self.b.select(u64_ty, inside, address, zero);
+        let addr = self.b.emit_res(OP_I_ADD, u64_ty, &[arena, offset]);
+        (addr, inside)
     }
 
     pub(crate) fn title_ptr(&mut self, address: u32, ty: u32, bytes: u64, tag: u32) -> u32 {

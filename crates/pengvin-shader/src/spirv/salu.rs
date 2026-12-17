@@ -1,8 +1,7 @@
 use crate::gfx10::{Instruction, NULL, Operand};
 
 use super::SpirvError;
-use super::buffer_modes::KnownModes;
-use super::lower::{CachedSBufferVSharp, LoweringCtx, SaluBoolKind, classify_salu_bool};
+use super::lower::{CachedSBufferVSharp, LoweringCtx};
 use super::ops::*;
 
 impl<'a> LoweringCtx<'a> {
@@ -23,89 +22,6 @@ impl<'a> LoweringCtx<'a> {
         let dst_code = match dst {
             Some(Operand::Scalar { code, .. }) => code,
             _ => NULL,
-        };
-
-        // Propagate or elide SALU bitwise lane-mask ops when all operands resolve to per-lane
-        // booleans (`lane_bool_cache`, `EXEC`, or all-0 / all-1 constants).
-        let propagated_bool = if self.lane_bool_elision_enabled()
-            && self.lane_bool_pass_active
-            && (self.cur_elide_salu_bool || self.cur_cache_salu_bool)
-            && dst_code < 108
-            && (!self.wave64 || dst_code < 107)
-            && !self.in_region
-            && let Some(kind) = classify_salu_bool(name, self.wave64)
-        {
-            let can_use_exec_bit = self.can_use_exec_lane_bool();
-            let resolve = |ctx: &mut Self, op: &Operand| -> Option<(u32, bool)> {
-                match *op {
-                    Operand::Scalar { code, .. } if code == 126 && can_use_exec_bit => {
-                        Some((ctx.exec_active(), true))
-                    }
-                    Operand::Scalar { code, .. } if code < 108 && (!ctx.wave64 || code < 107) => {
-                        ctx.lane_bool_cache.get(&code).copied().map(|b| (b, true))
-                    }
-                    Operand::Const(128) | Operand::Literal(0) => {
-                        Some((ctx.b.const_bool(false), false))
-                    }
-                    Operand::Const(193) => Some((ctx.b.const_bool(true), false)),
-                    Operand::Literal(u32::MAX) if !ctx.wave64 => {
-                        Some((ctx.b.const_bool(true), false))
-                    }
-                    _ => None,
-                }
-            };
-            let s0 = src.first().and_then(|o| resolve(self, o));
-            let s1 = if kind.is_unary() {
-                Some((0, false))
-            } else {
-                src.get(1).and_then(|o| resolve(self, o))
-            };
-            if let (Some((b0, u0)), Some((b1, u1))) = (s0, s1)
-                && (u0 || u1)
-            {
-                let res_b = match kind {
-                    SaluBoolKind::Mov => b0,
-                    SaluBoolKind::Not => self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[b0]),
-                    SaluBoolKind::And => self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[b0, b1]),
-                    SaluBoolKind::Or => self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[b0, b1]),
-                    SaluBoolKind::Xor => self.b.emit_res(OP_LOGICAL_NOT_EQUAL, bool_ty, &[b0, b1]),
-                    SaluBoolKind::AndN2 => {
-                        let nb1 = self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[b1]);
-                        self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[b0, nb1])
-                    }
-                    SaluBoolKind::OrN2 => {
-                        let nb1 = self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[b1]);
-                        self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[b0, nb1])
-                    }
-                    SaluBoolKind::Nand => {
-                        let a = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[b0, b1]);
-                        self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[a])
-                    }
-                    SaluBoolKind::Nor => {
-                        let o = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[b0, b1]);
-                        self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[o])
-                    }
-                    SaluBoolKind::Xnor => self.b.emit_res(OP_LOGICAL_EQUAL, bool_ty, &[b0, b1]),
-                };
-                if self.cur_elide_salu_bool {
-                    if self.wave64 && dst_code > 0 {
-                        self.lane_bool_cache.remove(&(dst_code - 1));
-                    }
-                    if self.wave64 {
-                        self.lane_bool_cache.remove(&(dst_code + 1));
-                    }
-                    self.lane_bool_cache.insert(dst_code, res_b);
-                    return Ok(());
-                }
-                Some(res_b)
-            } else {
-                return Err(SpirvError::Lowering(format!(
-                    "planned lane-bool SALU op `{name}` at +{:#x} missed cached operand(s)",
-                    inst.offset
-                )));
-            }
-        } else {
-            None
         };
 
         let write32_nz = |ctx: &mut Self, res: u32| {
@@ -272,10 +188,7 @@ impl<'a> LoweringCtx<'a> {
             }
             "s_addk_i32" => {
                 let a = self.read_sgpr(dst_code);
-                let b = match self.selected_addend {
-                    Some((site, value)) if site == inst.offset => value,
-                    _ => self.b.const_u32(i32::from(imm.unwrap_or(0) as i16) as u32),
-                };
+                let b = self.b.const_u32(i32::from(imm.unwrap_or(0) as i16) as u32);
                 let sum = self.b.emit_res(OP_I_ADD, u32_ty, &[a, b]);
                 let x1 = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[a, sum]);
                 let x2 = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[b, sum]);
@@ -1054,9 +967,6 @@ impl<'a> LoweringCtx<'a> {
                 });
             }
         }
-        if let Some(res_b) = propagated_bool {
-            self.lane_bool_cache.insert(dst_code, res_b);
-        }
         Ok(())
     }
 
@@ -1240,75 +1150,6 @@ impl<'a> LoweringCtx<'a> {
             _ => {}
         }
         Ok(())
-    }
-
-    pub(super) fn arena_scalar_words(&mut self, base_va: u32, total: u32, limit: u32, dwords: u8) -> Vec<u32> {
-        let u32_ty = self.b.ty_u32();
-        let u64_ty = self.b.ty_u64();
-        let bool_ty = self.b.ty_bool();
-        let zero = self.b.const_u32(0);
-        let dword = self.b.const_u64(4);
-        let bytes = self.b.const_u64(4 * u64::from(dwords));
-        let first = self.b.emit_res(OP_I_ADD, u64_ty, &[base_va, total]);
-        let end = self.b.emit_res(OP_I_ADD, u64_ty, &[total, bytes]);
-        let whole = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[end, limit]);
-        let wide = self.b.alloc_id();
-        let tail = self.b.alloc_id();
-        let done = self.b.alloc_id();
-        let array_ty = self.b.ty_array(u32_ty, u32::from(dwords));
-        let empty = self.b.const_null(array_ty);
-        let results = self.b.local_var(array_ty);
-        self.b.selection_merge(done);
-        self.b.branch_cond(whole, wide, tail);
-
-        self.b.label(wide);
-        self.invalidate_cache();
-        let values = self.load_words(first, usize::from(dwords), true);
-        let values = self.b.composite_construct(array_ty, &values);
-        self.b.store(results, values);
-        self.b.branch(done);
-
-        self.b.label(tail);
-        self.invalidate_cache();
-        self.b.store(results, empty);
-        let index = self.b.temp_var(u32_ty, zero);
-        let header = self.b.alloc_id();
-        let read = self.b.alloc_id();
-        let next = self.b.alloc_id();
-        let tail_done = self.b.alloc_id();
-        self.b.branch(header);
-        self.b.label(header);
-        let k = self.b.load(u32_ty, index);
-        let k64 = self.b.emit_res(OP_U_CONVERT, u64_ty, &[k]);
-        let delta = self.b.emit_res(OP_I_MUL, u64_ty, &[k64, dword]);
-        let off = self.b.emit_res(OP_I_ADD, u64_ty, &[total, delta]);
-        let end = self.b.emit_res(OP_I_ADD, u64_ty, &[off, dword]);
-        let in_bounds = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[end, limit]);
-        self.b.loop_merge(tail_done, next);
-        self.b.branch_cond(in_bounds, read, tail_done);
-        self.b.label(read);
-        let addr = self.b.emit_res(OP_I_ADD, u64_ty, &[base_va, off]);
-        let value = self.scalar_load_u32(addr);
-        let word_ptr = self.b.ty_ptr(SC_FUNCTION, u32_ty);
-        let dest = self.b.access_chain(word_ptr, results, &[k]);
-        self.b.store(dest, value);
-        self.b.branch(next);
-        self.b.label(next);
-        let one = self.b.const_u32(1);
-        let k_next = self.b.emit_res(OP_I_ADD, u32_ty, &[k, one]);
-        self.b.store(index, k_next);
-        self.b.branch(header);
-        self.b.label(tail_done);
-        self.b.branch(done);
-        self.b.label(done);
-        self.invalidate_cache();
-        let mut vals = Vec::with_capacity(usize::from(dwords));
-        for k in 0..dwords {
-            let slot = self.b.const_u32(u32::from(k));
-            let source = self.b.access_chain(word_ptr, results, &[slot]);
-            vals.push(self.b.load(u32_ty, source));
-        }
-        vals
     }
 
     pub(crate) fn lower_smem(
@@ -1519,73 +1360,53 @@ impl<'a> LoweringCtx<'a> {
             };
 
             let zero = self.b.const_u32(0);
-            let full: Vec<u32> = if dwords >= 4 && self.reads_cannot_fault() {
-                self.arena_scalar_words(base_va, total, limit, dwords)
-            } else if self.code_space {
-                let (first_off, first) = offset_at(self, 0);
-                let nowhere = self.b.const_u64(0);
-                let mut vals = Vec::with_capacity(usize::from(dwords));
-                for k in 0..dwords {
-                    let (off, addr) = if k == 0 { (first_off, first) } else { offset_at(self, k) };
-                    let in_bounds = below(self, off);
-                    let at = self.b.select(u64_ty, in_bounds, addr, nowhere);
-                    let value = self.scalar_load_u32(at);
-                    vals.push(self.b.select(u32_ty, in_bounds, value, zero));
+            let tmps: Vec<u32> = (0..dwords)
+                .map(|_| self.b.temp_var(u32_ty, zero))
+                .collect();
+            let (first_off, first) = offset_at(self, 0);
+            let parts = if dwords > 1 {
+                let (last_off, _) = offset_at(self, dwords - 1);
+                let whole = below(self, last_off);
+                let wide_lbl = self.b.alloc_id();
+                let parts_lbl = self.b.alloc_id();
+                let done_lbl = self.b.alloc_id();
+                self.b.selection_merge(done_lbl);
+                self.b.branch_cond(whole, wide_lbl, parts_lbl);
+                self.b.label(wide_lbl);
+                self.invalidate_cache();
+                let words = self.load_words(first, usize::from(dwords), true);
+                for (k, (v, _)) in words.into_iter().enumerate() {
+                    self.b.store(tmps[k], v);
                 }
-                vals
+                self.b.branch(done_lbl);
+                self.b.label(parts_lbl);
+                self.invalidate_cache();
+                Some(done_lbl)
             } else {
-                let (first_off, first) = offset_at(self, 0);
-                let wide = if dwords > 1 {
-                    let (last_off, _) = offset_at(self, dwords - 1);
-                    let whole = below(self, last_off);
-                    let wide_lbl = self.b.alloc_id();
-                    let parts_lbl = self.b.alloc_id();
-                    let done_lbl = self.b.alloc_id();
-                    self.b.selection_merge(done_lbl);
-                    self.b.branch_cond(whole, wide_lbl, parts_lbl);
-                    self.b.label(wide_lbl);
-                    self.invalidate_cache();
-                    let wide_vals = self.load_words(first, usize::from(dwords), true);
-                    let wide_end = self.b.current_label();
-                    self.b.branch(done_lbl);
-                    self.b.label(parts_lbl);
-                    self.invalidate_cache();
-                    Some((done_lbl, wide_end, wide_vals))
-                } else {
-                    None
-                };
-                let mut part_vals = Vec::with_capacity(usize::from(dwords));
-                for k in 0..dwords {
-                    let (off, addr) = if k == 0 { (first_off, first) } else { offset_at(self, k) };
-                    let in_bounds = below(self, off);
-                    let before_lbl = self.b.current_label();
-                    let then_lbl = self.b.alloc_id();
-                    let next_lbl = self.b.alloc_id();
-                    self.b.selection_merge(next_lbl);
-                    self.b.branch_cond(in_bounds, then_lbl, next_lbl);
-                    self.b.label(then_lbl);
-                    let v = self.scalar_load_u32(addr);
-                    let then_end = self.b.current_label();
-                    self.b.branch(next_lbl);
-                    self.b.label(next_lbl);
-                    part_vals.push(self.b.phi(u32_ty, &[(v, then_end), (zero, before_lbl)]));
-                }
-                if let Some((done_lbl, wide_end, wide_vals)) = wide {
-                    let parts_end = self.b.current_label();
-                    self.b.branch(done_lbl);
-                    self.b.label(done_lbl);
-                    self.invalidate_cache();
-                    wide_vals
-                        .iter()
-                        .zip(&part_vals)
-                        .map(|(&wv, &pv)| self.b.phi(u32_ty, &[(wv, wide_end), (pv, parts_end)]))
-                        .collect()
-                } else {
-                    self.invalidate_cache();
-                    part_vals
-                }
+                None
             };
-            for (k, &res) in full.iter().enumerate() {
+            for k in 0..dwords {
+                let (off, addr) = if k == 0 { (first_off, first) } else { offset_at(self, k) };
+                let in_bounds = below(self, off);
+                let then_lbl = self.b.alloc_id();
+                let next_lbl = self.b.alloc_id();
+                self.b.selection_merge(next_lbl);
+                self.b.branch_cond(in_bounds, then_lbl, next_lbl);
+                self.b.label(then_lbl);
+                let v = self.scalar_load_u32(addr);
+                self.b.store(tmps[usize::from(k)], v);
+                self.b.branch(next_lbl);
+                self.b.label(next_lbl);
+            }
+            if let Some(done_lbl) = parts {
+                self.b.branch(done_lbl);
+                self.b.label(done_lbl);
+            }
+            self.invalidate_cache();
+            let mut full = Vec::with_capacity(tmps.len());
+            for (k, &t) in tmps.iter().enumerate() {
+                let res = self.b.load(u32_ty, t);
+                full.push(res);
                 self.write_sgpr(dst_code.saturating_add(k as u8), res);
             }
             if let Some(ring) = self.opts.card_check
@@ -1621,10 +1442,7 @@ impl<'a> LoweringCtx<'a> {
             (base_va, soff, offset)
         };
         let soff64 = self.b.emit_res(OP_U_CONVERT, u64_ty, &[soff]);
-        let imm64 = match self.selected_addend {
-            Some((site, value)) if site == inst.offset => self.b.emit_res(OP_U_CONVERT, u64_ty, &[value]),
-            _ => self.b.const_u64(i64::from(offset) as u64),
-        };
+        let imm64 = self.b.const_u64(i64::from(offset) as u64);
         let addr0 = self.b.emit_res(OP_I_ADD, u64_ty, &[base_va, soff64]);
         let addr_base = self.b.emit_res(OP_I_ADD, u64_ty, &[addr0, imm64]);
 
@@ -1635,10 +1453,9 @@ impl<'a> LoweringCtx<'a> {
             self.store_words(addr_base, &vals);
         } else {
             let words = self.load_words(addr_base, usize::from(dwords), true);
-            for (k, val) in words.iter().copied().enumerate() {
-                let reg = dst_code.saturating_add(k as u8);
-                self.write_sgpr(reg, val);
-                self.vertex_sgpr_loaded_word(reg, addr_base, k);
+            for (k, (val, addr)) in words.iter().copied().enumerate() {
+                self.write_sgpr(dst_code.saturating_add(k as u8), val);
+                self.vertex_sgpr_loaded(dst_code.saturating_add(k as u8), addr);
             }
             if let Some(&slot) = self.table_cbv.desc_loads.get(&inst.offset) {
                 self.store_table_cbv(slot, &words);
@@ -1684,9 +1501,8 @@ impl<'a> LoweringCtx<'a> {
     /// The title's first three V# words, stride included: the card bounds a scalar load by
     /// NUM_RECORDS strides as the console does.
     pub(crate) fn native_scalar_vsharp(&mut self, w0: u32, w1: u32, records: u32) -> u32 {
-        let known = KnownModes { oob_select: Some(3), ..KnownModes::default() };
         let raw = self.b.const_u32(3 << 28);
-        self.native_raw_vsharp([w0, w1, records, raw], false, known)
+        self.native_raw_vsharp([w0, w1, records, raw], false)
     }
 
     fn scalar_window_in_halves(&mut self, vsharp: CachedSBufferVSharp, soff: u32, imm: u32) -> (u32, u32, u32) {

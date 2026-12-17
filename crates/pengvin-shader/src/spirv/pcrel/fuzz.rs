@@ -7,6 +7,7 @@ use std::time::Instant;
 use super::{Root, Site, track};
 use crate::gfx10::exec::{EXEC, Host, Machine, Program, Trap, Wave};
 use crate::gfx10::{Encoding, Instruction, decode};
+use crate::spirv::SpirvError;
 use crate::spirv::cfg::Cfg;
 
 const BASE_A: u64 = 0;
@@ -176,8 +177,8 @@ impl Gen {
     fn wave(&mut self) -> Wave {
         let mut w = Wave::new(1 << 16);
         let mut init = Rng::new(self.rng.next());
-        for s in &mut w.s[..106] {
-            *s = if init.chance(30) { init.below(64) as u32 } else { 0x4000_0000 | init.word() >> 2 };
+        for r in 0..106 {
+            w.s[r] = if init.chance(30) { init.below(64) as u32 } else { 0x4000_0000 | init.word() >> 2 };
         }
         w.s[106] = init.word();
         w.s[107] = init.word();
@@ -185,10 +186,10 @@ impl Gen {
         w.s[usize::from(EXEC)] = u32::MAX;
         w.s[usize::from(EXEC) + 1] = if self.wave64 { u32::MAX } else { 0 };
         w.scc = init.chance(50);
-        for reg in &mut w.v[..64] {
+        for r in 0..64 {
             let small = init.chance(30);
-            for value in &mut reg[..64] {
-                *value = if small { init.below(64) as u32 } else { 0x4000_0000 | init.word() >> 2 };
+            for lane in 0..64 {
+                w.v[r][lane] = if small { init.below(64) as u32 } else { 0x4000_0000 | init.word() >> 2 };
             }
         }
         w
@@ -1401,15 +1402,13 @@ impl Gen {
 }
 
 pub(super) fn generate(seed: u64) -> Case {
-    if seed % 10 == 9 {
-        return float_guarded(seed);
-    }
     let wave64 = Rng::new(seed ^ 0x5555).chance(40);
     Gen::new(seed, wave64).program(seed)
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct Seen {
+    lds: u64,
     writes: Vec<(u64, u8)>,
     side: Vec<u32>,
     exports: Vec<(u8, u64, u8, bool, bool, Vec<[u32; 4]>)>,
@@ -1417,18 +1416,20 @@ struct Seen {
     code: Vec<(usize, u64)>,
 }
 
-type Loads = Vec<(usize, u64, Option<u64>)>;
-
-fn run(case: &Case, program: &Program, base: u64) -> Result<(Seen, Loads, Vec<u8>), Trap> {
+fn run(case: &Case, base: u64) -> Result<(Seen, Vec<(usize, u64, Option<u64>)>), Trap> {
+    let program = Program::new(&case.code, case.wave64)
+        .map_err(|e| Trap::Unsupported { offset: 0, what: e.to_string() })?
+        .with_vgprs(case.vgprs);
     let mut g = Gen::new(case.seed ^ 0xA5A5, case.wave64);
     let mut wave = g.wave();
     wave.s[usize::from(EXEC)] = case.exec as u32;
     wave.s[usize::from(EXEC) + 1] = if case.wave64 { (case.exec >> 32) as u32 } else { 0 };
     let mut host = Hashed;
-    let mut m = Machine::new(program, wave, &mut host);
+    let mut m = Machine::new(&program, wave, &mut host);
     m.code_base = base;
     m.limit = LIMIT;
     m.run()?;
+    let lds = m.wave.lds.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
     let lanes = if case.wave64 { 64 } else { 32 };
     let exports = m
         .fx
@@ -1440,13 +1441,14 @@ fn run(case: &Case, program: &Program, base: u64) -> Result<(Seen, Loads, Vec<u8
         })
         .collect();
     let seen = Seen {
+        lds,
         writes: m.fx.writes.iter().map(|(a, (b, _, _))| (*a, *b)).collect(),
         side: m.fx.side[..lanes].to_vec(),
         exports,
-        messages: m.fx.messages,
+        messages: m.fx.messages.clone(),
         code: m.fx.loads.iter().filter_map(|&(at, _, c)| c.map(|c| (at, c))).collect(),
     };
-    Ok((seen, m.fx.loads, m.wave.lds))
+    Ok((seen, std::mem::take(&mut m.fx.loads)))
 }
 
 #[derive(Debug)]
@@ -1474,15 +1476,14 @@ pub(super) fn check_case(case: &Case) -> Outcome {
         return Outcome::Undecodable;
     };
     let valu = [Encoding::Vop1, Encoding::Vop2, Encoding::Vopc, Encoding::Vop3, Encoding::Vop3p];
-    let Ok(program) = Program::new(&case.code, case.wave64) else {
-        return Outcome::Undecodable;
-    };
-    if program.insts.iter().any(|i| valu.contains(&i.encoding) && !opcodes()[&i.encoding].contains(&i.opcode)) {
+    let unmodelled = decode(&case.code).map_or(true, |list| {
+        list.iter().any(|i| valu.contains(&i.encoding) && !opcodes()[&i.encoding].contains(&i.opcode))
+    });
+    if unmodelled {
         return Outcome::Skipped("a vector instruction the interpreter does not model");
     }
-    let program = program.with_vgprs(case.vgprs);
-    let runs = (run(case, &program, BASE_A), run(case, &program, BASE));
-    let ((a, la, lds_a), (b, lb, lds_b)) = match runs {
+    let runs = (run(case, BASE_A), run(case, BASE));
+    let ((a, la), (b, lb)) = match runs {
         (Ok(a), Ok(b)) => (a, b),
         (Err(t), _) | (_, Err(t)) => {
             return Outcome::Skipped(match t {
@@ -1503,7 +1504,7 @@ pub(super) fn check_case(case: &Case) -> Outcome {
     let shared_from = if case.wave64 { case.vgprs } else { 256 };
     let roots = [(Root::ProgramCounter, Some(case.code.len()))];
     let analysis = track(&cfg, &case.code, case.wave64, case.full, shared_from, &[], &roots);
-    let differs = a != b || lds_a != lds_b;
+    let differs = a != b;
     let report = |why: &str, analysis: &str| {
         format!(
             "seed {} ({why}): wave64={} full={} vgprs={} exec={:#x}\nanalysis: {analysis}\n{}\nbase {BASE_A:#x}: {a:x?}\nbase {BASE:#x}: {b:x?}",
@@ -1516,22 +1517,18 @@ pub(super) fn check_case(case: &Case) -> Outcome {
         )
     };
     let sites: HashMap<usize, Site> = match analysis {
-        Err(_) => return Outcome::Passed { refused: true, differs, ran: Ran::default() },
+        Err(SpirvError::CodeAddress { .. }) | Err(_) => return Outcome::Passed { refused: true, differs, ran: Ran::default() },
         Ok(s) => s,
     };
-    let accepted = || format!("accepted, sites {:?}", sites.iter().map(|(at, s)| (*at, s.lowest)).collect::<BTreeMap<_, _>>());
+    let accepted = format!("accepted, sites {:?}", sites.iter().map(|(at, s)| (*at, s.lowest)).collect::<BTreeMap<_, _>>());
     if differs {
-        let why = match lds_a.iter().zip(&lds_b).position(|(a, b)| a != b) {
-            Some(i) => format!("LDS at {i:#x}: {:#x} vs {:#x}", lds_a[i], lds_b[i]),
-            None => "what is seen differs between the code bases".into(),
-        };
-        return Outcome::Violation(report(&why, &accepted()));
+        return Outcome::Violation(report("accepted, and what is seen differs between the code bases", &accepted));
     }
     for (base, loads) in [(BASE_A, &la), (BASE, &lb)] {
         if let Some(&(at, addr, _)) = loads.iter().find(|&&(at, _, c)| c.is_none() && sites.contains_key(&at)) {
             return Outcome::Violation(report(
                 &format!("accepted, and the load at {at:#x} kept as a load of the code reads {addr:#x} (base {base:#x}), outside the code"),
-                &accepted(),
+                &accepted,
             ));
         }
     }
@@ -1541,13 +1538,13 @@ pub(super) fn check_case(case: &Case) -> Outcome {
                 None => {
                     return Outcome::Violation(report(
                         &format!("accepted, and the load at {at:#x} reads the code at {offset:#x} (base {base:#x}), at no site the analysis keeps"),
-                        &accepted(),
+                        &accepted,
                     ));
                 }
                 Some(s) if (offset as usize) < s.lowest & !3 => {
                     return Outcome::Violation(report(
                         &format!("accepted, and the load at {at:#x} reads the code at {offset:#x} (base {base:#x}), below the floor {:#x}", s.lowest & !3),
-                        &accepted(),
+                        &accepted,
                     ));
                 }
                 _ => {}
@@ -2214,57 +2211,3 @@ fn a_global_load_with_saddr_exec_hi_is_refused() {
     assert_eq!(analysis_of(&flat), Ok(BTreeMap::from([(12, 4)])));
     assert!(kept(&flat) && kept(&wave64_of(flat)));
 }
-
-/// A code load at the pc plus 4 * j, j = cvt_i32(0.5 * x + c), with x's range set only by float
-/// compares on k * x that narrow EXEC, at times on the else side of them.
-fn float_guarded(seed: u64) -> Case {
-    use crate::harness::asm::Arg::{Code, Lit, S, V};
-    use crate::harness::asm::{Mods, assemble};
-    let mut rng = Rng::new(seed);
-    let f = |x: f32| Lit(x.to_bits());
-    let compare = |name: &str, dst: Option<crate::harness::asm::Arg>, c: f32| {
-        assemble(name, dst, &[f(c), V(14)], Mods::default()).unwrap()
-    };
-    let k = rng.pick(&[0.5f32, 2.0, -0.5]);
-    let (lo, hi, top) = (rng.pick(&[-3.0f32, -1.0, 0.0]), rng.pick(&[3.0f32, 5.0]), rng.pick(&[6.0f32, 9.0]));
-    let written = rng.below(8);
-    let write = |w: &mut Vec<u32>, v: u8| w.extend(Gen::asm("v_mov_b32", Some(V(v)), &[V(1)]));
-    let mut w = vec![GETPC_S0];
-    for i in [
-        Gen::asm("s_mov_b32", Some(S(20)), &[S(126)]),
-        Gen::asm("v_and_b32", Some(V(13)), &[Code(128 + 31), V(13)]),
-        Gen::asm("v_cvt_f32_u32", Some(V(13)), &[V(13)]),
-        Gen::asm("v_fma_f32", Some(V(13)), &[V(13), Code(240), f(-8.0)]),
-        Gen::asm(rng.pick(&["v_mul_f32", "v_mul_legacy_f32"]), Some(V(14)), &[f(k), V(13)]),
-    ] {
-        w.extend(i);
-    }
-    if written == 0 {
-        write(&mut w, 13);
-    }
-    w.extend(compare(rng.pick(&["v_cmpx_lt_f32", "v_cmpx_le_f32"]), None, lo * k.abs()));
-    w.extend(compare("v_cmp_gt_f32", Some(S(106)), hi * k.abs()));
-    if written == 1 {
-        write(&mut w, 14);
-    }
-    w.extend(Gen::asm("s_and_saveexec_b32", Some(S(22)), &[S(106)]));
-    if rng.chance(50) {
-        w.extend(Gen::asm("v_mov_b32", Some(V(13)), &[V(0)]));
-        w.extend(Gen::asm("s_andn2_b32", Some(S(126)), &[S(rng.pick(&[22, 22, 20])), S(rng.pick(&[126, 126, 106]))]));
-        w.extend(compare("v_cmpx_gt_f32", None, top * k.abs()));
-    }
-    for i in [
-        Gen::asm("v_fma_f32", Some(V(12)), &[V(13), Code(240), f(rng.pick(&[0.0f32, 1.0, 2.0]))]),
-        Gen::asm("v_cvt_i32_f32", Some(V(12)), &[V(12)]),
-        Gen::asm("v_ashrrev_i32", Some(V(13)), &[Code(128 + 31), V(12)]),
-        Gen::asm("v_lshlrev_b64", Some(V(16)), &[Code(130), V(12)]),
-        vec![0xD70F_6A10, 0x0000_0110], // v_add_co_u32 v16, vcc_lo, v16, s0
-        Gen::asm("v_add_co_ci_u32", Some(V(17)), &[S(1), V(17)]),
-        vec![0xDC30_8000, 0x017D_0010], // global_load_dword v1, v[16:17], off
-    ] {
-        w.extend(i);
-    }
-    seen_vector(&mut w, 1);
-    Case { seed, ..case_of(&w) }
-}
-

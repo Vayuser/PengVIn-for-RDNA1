@@ -1434,9 +1434,6 @@ impl ObsState {
     }
 }
 
-/// The live-out values, the raw accumulators and the two value sets they come with.
-type LiveOuts = (Vec<(Value, LiveOutKind)>, Vec<RawAccumulator>, HashSet<Value>, HashSet<Value>);
-
 fn compute_live_outside(
     ir: &SsaProg,
     ex: &ExecInfo,
@@ -1684,7 +1681,15 @@ pub(super) fn classify_live_outs(
     tmax_phi: Option<Value>,
     tri: &TriHitInfo,
     meets: &mut Meets,
-) -> Result<LiveOuts, String> {
+) -> Result<
+    (
+        Vec<(Value, LiveOutKind)>,
+        Vec<RawAccumulator>,
+        HashSet<Value>,
+        HashSet<Value>,
+    ),
+    String,
+> {
     let live_outside = compute_live_outside(
         ir,
         ex,
