@@ -4,9 +4,11 @@ pub mod arena;
 pub mod compose;
 pub mod context;
 pub mod descriptors;
+pub mod dlssg;
 pub(crate) mod directory;
 pub mod feed;
 pub mod ffi;
+pub(crate) mod frame_pacer;
 pub mod framegen;
 pub mod harness;
 pub mod hdr_surface;
@@ -26,6 +28,8 @@ pub mod texture_heap;
 
 #[cfg(test)]
 mod instructions;
+#[cfg(test)]
+mod merged;
 #[cfg(test)]
 mod ngx;
 #[cfg(test)]
@@ -48,6 +52,21 @@ pub use retile::{
 };
 pub use compose::{Composer, Plane};
 pub use swapchain::SwapchainPresenter;
+
+use std::sync::OnceLock;
+
+static PHYSICAL_DEVICE: OnceLock<fn(u32, u32, &str)> = OnceLock::new();
+
+/// Reports the physical device the backend opens, for the benchmark to name the card the title ran on.
+pub fn on_physical_device_selected(report: fn(u32, u32, &str)) {
+    let _ = PHYSICAL_DEVICE.set(report);
+}
+
+pub(crate) fn report_physical_device(vendor: u32, device: u32, name: &str) {
+    if let Some(report) = PHYSICAL_DEVICE.get() {
+        report(vendor, device, name);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VkError {

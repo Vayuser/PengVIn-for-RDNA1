@@ -16,5 +16,8 @@ serde.workspace = true
 pengvin-win32.workspace = true
 pengvin-linux.workspace = true
 
+[features]
+diagnostics = []
+
 [lints]
 workspace = true

@@ -14,15 +14,25 @@ impl<'a> LoweringCtx<'a> {
         let u64_ty = self.b.ty_u64();
         let bool_ty = self.b.ty_bool();
         let lo = self.read_sgpr(126);
-        let lo = self.b.emit_res(OP_U_CONVERT, u64_ty, &[lo]);
-        let mask = if self.wave64 {
+        let mask = if self.wave64
+            && self.opts.stage == super::ShaderStage::Pixel
+            && self.opts.target.gfx == HostGfx::Gfx12
+            && self.opts.probe.is_none()
+            && self.opts.card_check.is_none()
+            && self.opts.card_range.is_none()
+            && self.opts.target.native_lanes()
+        {
+            let hi = self.read_sgpr(127);
+            self.pack_u64(lo, hi)
+        } else if self.wave64 {
+            let lo = self.b.emit_res(OP_U_CONVERT, u64_ty, &[lo]);
             let hi = self.read_sgpr(127);
             let hi = self.b.emit_res(OP_U_CONVERT, u64_ty, &[hi]);
             let c32 = self.b.const_u64(32);
             let hi = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u64_ty, &[hi, c32]);
             self.b.emit_res(OP_BITWISE_OR, u64_ty, &[lo, hi])
         } else {
-            lo
+            self.b.emit_res(OP_U_CONVERT, u64_ty, &[lo])
         };
         let lane = self.subgroup_local_id();
         let first = self.b.const_u32(!3);
@@ -95,7 +105,14 @@ impl<'a> LoweringCtx<'a> {
         for (i, &w) in t_words.iter().take(8).enumerate() {
             t8[i] = w;
         }
-        let host8 = self.title_tsharp_to_host(t8);
+        let host8 = match self.loop_images.and_then(|pair| pair.into_iter().find(|&(at, _)| at == inst.offset)) {
+            Some((_, [w1, w3])) => {
+                t8[1] = w1;
+                t8[3] = w3;
+                t8
+            }
+            None => self.title_tsharp_to_host(t8),
+        };
 
         let (s_words, samp_is_vgpr) = match sampler {
             Some(s_op) => self.read_desc_words(&s_op, 4),
@@ -155,7 +172,8 @@ impl<'a> LoweringCtx<'a> {
             let mut ddx_arr = [zero_f; 4];
             let mut ddy_arr = [zero_f; 4];
             if has_grad {
-                if a16 {
+                // `_g16` packs the derivatives as halves even without a16.
+                if a16 || tokens.contains(&"g16") {
                     let g_x = self.unpack_a16_floats(&mut cursor, grad_cnt);
                     let g_y = self.unpack_a16_floats(&mut cursor, grad_cnt);
                     ddx_arr[..grad_cnt].copy_from_slice(&g_x[..grad_cnt]);
@@ -782,9 +800,59 @@ impl<'a> LoweringCtx<'a> {
         Ok(())
     }
 
+    pub(super) fn invariant_images(&mut self, body: &super::cfg::Region) -> Option<[(usize, [u32; 2]); 2]> {
+        if !self.pack_tsharp_late
+            || self.opts.target.descriptors != super::Descriptors::Raw
+            || self.opts.strip_custom_ext_for_validation
+            || self.opts.card_check.is_some()
+            || self.opts.card_range.is_some()
+        {
+            return None;
+        }
+        let (id, "s_cbranch_scc1" | "s_cbranch_scc0", _) = super::wave64::extract_single_block_loop(body)? else {
+            return None;
+        };
+        let mut pair = [(0, 0u8); 2];
+        let mut count = 0;
+        let mut writes = [false; 128];
+        for inst in &self.cfg.blocks[id].insts {
+            let name = inst.name()?;
+            let fields = inst.fields(false);
+            super::cfg::collect_sgpr_rw(&fields, name, &mut [false; 128], &mut writes);
+            match name {
+                "image_store" => {
+                    let crate::gfx10::Fields::Image {
+                        rsrc: Operand::Scalar { code: code @ 0..=96, dwords: 8 }, r128: false, tfe: false, lwe: false, ..
+                    } = fields else {
+                        return None;
+                    };
+                    *pair.get_mut(count)? = (inst.offset, code);
+                    count += 1;
+                }
+                "v_mov_b32" | "v_add_nc_u32" | "v_cmpx_eq_i32" | "v_cmp_ge_i32" | "v_cndmask_b32"
+                | "s_waitcnt" | "s_andn2_wrexec_b32" | "s_cbranch_scc1" | "s_cbranch_scc0" => {}
+                _ => return None,
+            }
+        }
+        if count != 2 || pair.iter().any(|&(_, s)| writes[s as usize..s as usize + 8].contains(&true)) {
+            return None;
+        }
+        Some(pair.map(|(at, s)| {
+            let mut words = [self.b.const_u32(0); 8];
+            words[1] = self.read_sgpr(s + 1);
+            words[3] = self.read_sgpr(s + 3);
+            let host = self.title_tsharp_to_host(words);
+            (at, [host[1], host[3]])
+        }))
+    }
+
     fn title_tsharp_to_host(&mut self, t: [u32; 8]) -> [u32; 8] {
         if self.opts.target.gfx != HostGfx::Gfx12 {
             return t;
+        }
+        let key = [self.b.current_label(), t[1], t[3]];
+        if let Some(&[w1, w3]) = self.tsharp_cache.get(&key) {
+            return [t[0], w1, t[2], w3, t[4], t[5], t[6], t[7]];
         }
         let u32_ty = self.b.ty_u32();
         let mask = |ctx: &mut Self, v: u32, m: u32| {
@@ -795,67 +863,55 @@ impl<'a> LoweringCtx<'a> {
             let sc = ctx.b.const_u32(s);
             ctx.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[v, sc])
         };
-        let shr = |ctx: &mut Self, v: u32, s: u32| {
-            let sc = ctx.b.const_u32(s);
-            ctx.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[v, sc])
+        let field = |ctx: &mut Self, v: u32, offset: u32, bits: u32| {
+            let offset = ctx.b.const_u32(offset);
+            let shifted = ctx.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[v, offset]);
+            mask(ctx, shifted, (1 << bits) - 1)
         };
+        let add = |ctx: &mut Self, a: u32, b: u32| ctx.b.emit_res(OP_I_ADD, u32_ty, &[a, b]);
         let or = |ctx: &mut Self, a: u32, b: u32| ctx.b.emit_res(OP_BITWISE_OR, u32_ty, &[a, b]);
 
         // GFX10 -> GFX12 T# bit shuffle:
         //   w1[25..29] <- t[3][12..15] | (t[1][28] << 4)
         //   w3[12..19] <- t[1][25..27] | (t[3][16..19] << 3) | (t[1][29] << 7)
-        let w1_keep = mask(self, t[1], 0xC1FF_FFFF);
-        let base_lo = mask(self, t[3], 0x0000_F000);
-        let base_lo = shl(self, base_lo, 13);
-        let base_hi = mask(self, t[1], 0x1000_0000);
-        let base_hi = shl(self, base_hi, 1);
-        let w1 = or(self, w1_keep, base_lo);
-        let w1 = or(self, w1, base_hi);
-
+        let early_w1 = if self.pack_tsharp_late {
+            None
+        } else {
+            let w1_keep = mask(self, t[1], 0xC1FF_FFFF);
+            let base_lo = mask(self, t[3], 0x0000_F000);
+            let base_lo = shl(self, base_lo, 13);
+            let base_hi = mask(self, t[1], 0x1000_0000);
+            let base_hi = shl(self, base_hi, 1);
+            let w1 = or(self, w1_keep, base_lo);
+            let w1 = add(self, w1, base_hi);
+            Some(w1)
+        };
         let w3_keep = mask(self, t[3], 0xFFF0_0FFF);
-        let moved_lo = mask(self, t[1], 0x0E00_0000);
-        let moved_lo = shr(self, moved_lo, 13);
-        let last_lo = mask(self, t[3], 0x000F_0000);
-        let last_lo = shr(self, last_lo, 1);
-        let last_hi = mask(self, t[1], 0x2000_0000);
-        let last_hi = shr(self, last_hi, 10);
-        let w3 = or(self, w3_keep, moved_lo);
-        let w3 = or(self, w3, last_lo);
-        let w3 = or(self, w3, last_hi);
+        let moved_lo = field(self, t[1], 25, 3);
+        let last_lo = field(self, t[3], 16, 4);
+        let last_hi = field(self, t[1], 29, 1);
+        let last_hi = shl(self, last_hi, 4);
+        let last = add(self, last_hi, last_lo);
+        let last = shl(self, last, 3);
+        let packed = add(self, last, moved_lo);
+        let w1 = early_w1.unwrap_or_else(|| {
+            let base_hi = field(self, t[1], 28, 1);
+            let base_lo = field(self, t[3], 12, 4);
+            let base_hi = shl(self, base_hi, 4);
+            let base = add(self, base_hi, base_lo);
+            let packed_base = shl(self, base, 25);
+            let w1_keep = mask(self, t[1], 0xC1FF_FFFF);
+            or(self, w1_keep, packed_base)
+        });
+        let placed = shl(self, packed, 12);
+        let w3 = or(self, w3_keep, placed);
 
-        let mut host = t;
-        host[1] = w1;
-        host[3] = w3;
-        host
+        self.tsharp_cache.insert(key, [w1, w3]);
+        [t[0], w1, t[2], w3, t[4], t[5], t[6], t[7]]
     }
 
     fn gfx10_ssharp_to_host(&mut self, s: [u32; 4]) -> [u32; 4] {
         let u32_ty = self.b.ty_u32();
-        let k = |ctx: &mut Self, v: u32| ctx.b.const_u32(v);
-        let field = |ctx: &mut Self, w: u32, at: u32, n: u32| {
-            let a = ctx.b.const_u32(at);
-            let c = ctx.b.const_u32(n);
-            ctx.b.emit_res(OP_BITFIELD_U_EXTRACT, u32_ty, &[w, a, c])
-        };
-        let place = |ctx: &mut Self, base: u32, v: u32, at: u32, n: u32| {
-            let a = ctx.b.const_u32(at);
-            let c = ctx.b.const_u32(n);
-            ctx.b.emit_res(OP_BITFIELD_INSERT, u32_ty, &[base, v, a, c])
-        };
-        match self.opts.target.gfx {
-            HostGfx::Gfx10_3 => return s,
-            HostGfx::Gfx11 => {
-                let keep2 = k(self, 0xEFFF_FFFF);
-                let w2 = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[s[2], keep2]);
-                let border_ptr = field(self, s[3], 0, 12);
-                let border_type = field(self, s[3], 30, 2);
-                let zero = k(self, 0);
-                let w3 = place(self, zero, border_ptr, 18, 12);
-                let w3 = place(self, w3, border_type, 30, 2);
-                return [s[0], s[1], w2, w3];
-            }
-            HostGfx::Gfx12 => {}
-        }
         let mask = |ctx: &mut Self, v: u32, m: u32| {
             let mc = ctx.b.const_u32(m);
             ctx.b.emit_res(OP_BITWISE_AND, u32_ty, &[v, mc])
@@ -870,6 +926,17 @@ impl<'a> LoweringCtx<'a> {
         };
         let or = |ctx: &mut Self, a: u32, b: u32| ctx.b.emit_res(OP_BITWISE_OR, u32_ty, &[a, b]);
 
+        if self.opts.target.gfx == HostGfx::Gfx10_3 {
+            return s;
+        }
+        let border_ptr = mask(self, s[3], 0x0000_0FFF);
+        let border_ptr = shl(self, border_ptr, 18);
+        let border_type = mask(self, s[3], 0xC000_0000);
+        let border = or(self, border_ptr, border_type);
+        if self.opts.target.gfx == HostGfx::Gfx11 {
+            let w2 = mask(self, s[2], 0xEFFF_FFFF);
+            return [s[0], s[1], w2, border];
+        }
         let w1_keep = mask(self, s[1], 0xF000_0FFF);
         let max_lod = mask(self, s[1], 0x00FF_F000);
         let max_lod = shl(self, max_lod, 1);
@@ -882,11 +949,7 @@ impl<'a> LoweringCtx<'a> {
 
         let mip_hi = mask(self, s[1], 0x0C00_0000);
         let mip_hi = shr(self, mip_hi, 26);
-        let border_ptr = mask(self, s[3], 0x0000_0FFF);
-        let border_ptr = shl(self, border_ptr, 18);
-        let border_type = mask(self, s[3], 0xC000_0000);
-        let w3 = or(self, mip_hi, border_ptr);
-        let w3 = or(self, w3, border_type);
+        let w3 = or(self, mip_hi, border);
         [s[0], w1, w2, w3]
     }
 

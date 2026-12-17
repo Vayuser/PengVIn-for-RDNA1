@@ -133,9 +133,12 @@ fn top(threads: &HashMap<u32, u64>, total: u64, name: &dyn Fn(u32) -> String, mo
     parts.join(", ")
 }
 
-fn filter<'a>(recording: &'a Recording, ask: &'a Ask<'_>) -> Result<impl Fn(u32, &dyn Fn(&str) -> Option<String>) -> Result<bool, String> + 'a, String> {
+/// Reads an event's field by name.
+type Field<'a> = dyn Fn(&str) -> Option<String> + 'a;
+
+fn filter<'a>(recording: &'a Recording, ask: &'a Ask<'_>) -> Result<impl Fn(u32, &Field<'_>) -> Result<bool, String> + 'a, String> {
     let mask = recording.streams(ask.thread)?;
-    Ok(move |stream: u32, get: &dyn Fn(&str) -> Option<String>| {
+    Ok(move |stream: u32, get: &Field<'_>| {
         if !mask.as_ref().is_none_or(|mask| mask.get(stream as usize).copied().unwrap_or(false)) {
             return Ok(false);
         }
@@ -276,23 +279,19 @@ struct Waited {
     wakers: HashMap<String, u64>,
 }
 
-const WAKE_SLACK: u64 = 50_000;
-
-fn woken(wakes: &[(u64, u32)], began: u64, ended: u64) -> Option<u32> {
-    let at = wakes.partition_point(|&(t, _)| t <= ended + WAKE_SLACK);
-    let (t, waker) = *wakes.get(at.checked_sub(1)?)?;
-    (t >= began).then_some(waker)
-}
+const CALL_SLACK: u64 = 50_000;
 
 pub fn waits(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> {
     let (from, to) = recording.window(ask.frames)?;
     let keep = filter(recording, ask)?;
+    /// A wait: its stream, start, end and what it was on.
+    type WaitSpan = (u32, u64, u64, (Option<pengvin_probe::Wait>, u32, u64));
     let (held, wakes_rows, slow, switched, found) = std::thread::scope(|scope| {
         let held = scope.spawn(|| super::holds::holds(recording, from, to).ok());
         let wakes = scope.spawn(|| recording.rows_between("wakes", from.saturating_sub(1_000_000_000), to));
         let slow = scope.spawn(|| recording.rows_between("syscalls", from.saturating_sub(1_000_000_000), to));
         let switched = scope.spawn(|| recording.switched(from.saturating_sub(1_000_000_000), to));
-        let found: Vec<Vec<(u32, u64, u64, (Option<pengvin_probe::Wait>, u32, u64))>> = recording.scan(from, to, None, |all: &mut Vec<(u32, u64, u64, (Option<pengvin_probe::Wait>, u32, u64))>, stream, events| {
+        let found: Vec<Vec<WaitSpan>> = recording.scan(from, to, None, |all: &mut Vec<WaitSpan>, stream, events| {
             for event in events {
                 if let What::Wait { place, took, kind, object, .. } = event.what
                     && event.at >= from
@@ -323,9 +322,13 @@ pub fn waits(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> {
     let on_path = |stream: u32, began: u64, ended: u64| held.as_ref().and_then(|held| held.on_path.get(stream as usize)).map_or(0, |spans| super::path::overlap(spans, began, ended));
     let mut rows: HashMap<String, Waited> = HashMap::new();
     let mut covered: HashMap<u32, Vec<(u64, u64)>> = HashMap::new();
-    let mut add = |stream: u32, label: String, began: u64, ended: u64| -> Result<(), String> {
+    let waker = |stream: u32, began: u64, ended: u64| {
+        let list = wakes.get(&stream)?;
+        let switches = switched.get(stream as usize).map_or(&[][..], Vec::as_slice);
+        super::path::wake_for(list, switches, began, ended).map(|(tid, _)| tid)
+    };
+    let mut add = |stream: u32, label: String, began: u64, ended: u64, waker: Option<u32>| -> Result<(), String> {
         let took = ended.saturating_sub(began);
-        let waker = wakes.get(&stream).and_then(|list| woken(list, began, ended));
         let who = waker.map_or_else(|| "nobody seen".to_owned(), |tid| recording.waker(tid));
         let get = |field: &str| -> Option<String> {
             Some(match field {
@@ -349,17 +352,16 @@ pub fn waits(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> {
     let mut labels: HashMap<(Option<pengvin_probe::Wait>, u32, u64), String> = HashMap::new();
     for (stream, began, ended, what) in found.into_iter().flatten() {
         let label = labels.entry(what).or_insert_with(|| recording.waited(what.0, what.1, what.2)).clone();
-        add(stream, label, began, ended)?;
+        add(stream, label, began, ended, waker(stream, began, ended))?;
         covered.entry(stream).or_default().push((began, ended));
     }
     for list in covered.values_mut() {
         list.sort_unstable();
     }
-    for (stream, mut list) in switched.into_iter().enumerate() {
+    for (stream, list) in switched.iter().enumerate() {
         let stream = stream as u32;
-        list.sort_unstable();
         let mut left: Option<(u64, bool)> = None;
-        for (t, how) in list {
+        for &(t, how) in list {
             if how != SWITCH_IN {
                 left = Some((t, how == SWITCH_PREEMPTED));
                 continue;
@@ -382,13 +384,14 @@ pub fn waits(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> {
             } else {
                 match calls.get(&stream).and_then(|list| {
                     let at = list.partition_point(|call| call.0 <= out);
-                    list[..at].last().filter(|call| call.1 + WAKE_SLACK >= t)
+                    list[..at].last().filter(|call| call.1 + CALL_SLACK >= t)
                 }) {
                     Some((.., name)) => format!("off cpu: blocked in {name}"),
                     None => "off cpu: blocked in the kernel".to_owned(),
                 }
             };
-            add(stream, label, out, t)?;
+            let who = if preempted { None } else { waker(stream, out, t) };
+            add(stream, label, out, t, who)?;
         }
     }
     if rows.is_empty() {

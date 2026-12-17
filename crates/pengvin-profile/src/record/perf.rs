@@ -1,4 +1,5 @@
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::{Arc, Condvar, Mutex};
 
 const SOFTWARE: u32 = 1;
 const CPU_CLOCK: u64 = 0;
@@ -86,7 +87,12 @@ struct Ring {
     base: *mut u8,
     pages: usize,
     _events: Vec<OwnedFd>,
+}
+
+struct Layout {
+    cpu: i32,
     fault_id: u64,
+    counters: Vec<usize>,
     ops: Vec<u64>,
 }
 
@@ -105,14 +111,14 @@ fn map(fd: &OwnedFd, mut pages: usize, least: usize) -> Option<(*mut u8, usize)>
     }
 }
 
-// SAFETY: `base` is a shared mapping only this `Ring` reaches, unmapped by the `Sampler` that
-// holds it, and valid from any thread.
+// SAFETY: `base` is a shared mapping only this `Ring` reaches.
 unsafe impl Send for Ring {}
 
 pub struct Sampler {
     rings: Vec<Ring>,
-    scratch: Vec<u8>,
-    read: bool,
+    layouts: Vec<Layout>,
+    batch: Batch,
+    inbox: Option<Arc<Inbox>>,
     callchain: bool,
     pub lost: u64,
 }
@@ -124,18 +130,18 @@ pub struct Opened {
     pub said: String,
 }
 
-pub const COUNTERS: usize = 4;
-const COUNTERS_LEAST: usize = 3;
+pub const COUNTERS: usize = 5;
 
 pub enum Record<'a> {
+    Lost { time: u64, cpu: i32, count: u64 },
     Named { tid: u32, name: &'a str },
-    Sample { tid: u32, time: u64, cpu: u32, gpr: [u64; 16], rip: u64, sp: u64, stack: &'a [u8], kernel: &'a [u64], counts: Option<[u64; COUNTERS]> },
+    Sample { tid: u32, time: u64, cpu: u32, gpr: [u64; 16], rip: u64, sp: u64, stack: &'a [u8], kernel: &'a [u64], pmu: u8, counts: Option<[u64; COUNTERS]> },
     Fault { tid: u32, time: u64, address: u64, ip: u64 },
     Op { pid: u32, tid: u32, time: u64, ip: u64, regs: [u64; 7] },
     Switch { tid: u32, time: u64, cpu: u32, out: bool, preempted: bool },
 }
 
-fn cpus() -> Vec<i32> {
+pub fn cpus() -> Vec<i32> {
     let online = std::fs::read_to_string("/sys/devices/system/cpu/online").unwrap_or_default();
     let mut cpus = Vec::new();
     for part in online.trim().split(',').filter(|part| !part.is_empty()) {
@@ -152,7 +158,7 @@ enum Role {
     Scheduling,
     Samples,
     Fault,
-    Counter,
+    Counter(usize),
     Op,
 }
 
@@ -178,6 +184,7 @@ const HARDWARE: u32 = 0;
 const INSTRUCTIONS: u64 = 1;
 const CYCLES: u64 = 0;
 const CACHE_MISSES: u64 = 3;
+const BRANCH_MISSES: u64 = 5;
 const HARDWARE_CACHE: u32 = 3;
 const DATA_TLB_READ_MISSES: u64 = 3 | 1 << 16;
 const SAMPLE_READ: u64 = 1 << 4;
@@ -205,7 +212,7 @@ impl Plan {
             read_format: FORMAT_GROUP | FORMAT_ID,
             flags: flags | if kernel { EXCLUDE_CALLCHAIN_USER } else { 0 },
             sample_regs_user: REGS,
-            sample_stack_user: stack.clamp(512, 65528) & !7,
+            sample_stack_user: stack.clamp(512, 61440) & !7,
             clockid: libc::CLOCK_MONOTONIC_RAW,
             ..Attr::default()
         };
@@ -255,8 +262,9 @@ impl Plan {
             };
             ask(&scheduling, pid, -1, Role::Scheduling);
             let leader = ask(&samples, pid, -1, Role::Samples);
-            for counted in [(HARDWARE, INSTRUCTIONS), (HARDWARE, CYCLES), (HARDWARE, CACHE_MISSES), (HARDWARE_CACHE, DATA_TLB_READ_MISSES)] {
-                ask(&counter(counted), pid, leader, Role::Counter);
+            let events = [(HARDWARE, INSTRUCTIONS), (HARDWARE, CYCLES), (HARDWARE, CACHE_MISSES), (HARDWARE_CACHE, DATA_TLB_READ_MISSES), (HARDWARE, BRANCH_MISSES)];
+            for (index, event) in events.into_iter().enumerate() {
+                ask(&counter(event), pid, leader, Role::Counter(index));
             }
             ask(&faults, pid, -1, Role::Fault);
             if let Some(op) = &op {
@@ -301,7 +309,7 @@ impl Plan {
         };
         fds.resize_with(self.asks.len(), || None);
         let mut side = Vec::new();
-        let mut rings: Vec<Vec<Ring>> = (0..readers.max(1)).map(|_| Vec::new()).collect();
+        let mut rings: Vec<Vec<(Ring, Layout)>> = (0..readers.max(1)).map(|_| Vec::new()).collect();
         let mut pages = 128;
         let (mut counted, mut ops) = (0usize, 0usize);
         let mut at = 0;
@@ -318,7 +326,7 @@ impl Plan {
             let mut take = |role: Role| taken.iter().position(|(had, _)| *had == role).map(|index| taken.remove(index).1);
             let scheduled = take(Role::Scheduling).ok_or_else(|| refused("scheduling events"))?;
             let (base, got) = map(&scheduled, 16, 2).ok_or_else(|| format!("mapping the scheduling buffer: {}", std::io::Error::last_os_error()))?;
-            side.push(Ring { base, pages: got, _events: vec![scheduled], fault_id: u64::MAX, ops: Vec::new() });
+            side.push((Ring { base, pages: got, _events: vec![scheduled] }, Layout { cpu, fault_id: u64::MAX, counters: Vec::new(), ops: Vec::new() }));
             let fd = take(Role::Samples).ok_or_else(|| refused("samples"))?;
             let (base, got) = map(&fd, pages, 8).ok_or_else(|| format!("mapping the sample buffer: {}", std::io::Error::last_os_error()))?;
             pages = got;
@@ -337,12 +345,16 @@ impl Plan {
                     ops += 1;
                 }
             }
-            while let Some(counter) = take(Role::Counter) {
-                events.push(counter);
-                counted += 1;
+            let mut counters = Vec::new();
+            for index in 0..COUNTERS {
+                if let Some(counter) = take(Role::Counter(index)) {
+                    counters.push(index);
+                    events.push(counter);
+                    counted += 1;
+                }
             }
             let reader = side.len() % rings.len();
-            rings[reader].push(Ring { base, pages, _events: events, fault_id, ops: ring_ops });
+            rings[reader].push((Ring { base, pages, _events: events }, Layout { cpu, fault_id, counters, ops: ring_ops }));
         }
         if side.is_empty() {
             return Err("no cpu to sample on".to_owned());
@@ -354,8 +366,7 @@ impl Plan {
             if counted == cpus * COUNTERS { ", counters" } else if counted > 0 { ", some counters" } else { ", no counters" },
             if ops > 0 { ", ops" } else { "" }
         );
-        let reader = |rings, callchain| Sampler::reader(rings, callchain);
-        Ok(Opened { scheduling: reader(side, false), samples: rings.into_iter().map(|rings| reader(rings, self.kernel)).collect(), period: self.period, said })
+        Ok(Opened { scheduling: Sampler::reader(side, false), samples: rings.into_iter().filter(|rings| !rings.is_empty()).map(|rings| Sampler::reader(rings, self.kernel)).collect(), period: self.period, said })
     }
 }
 
@@ -369,14 +380,19 @@ fn open_in(attr: &Attr, pid: i32, cpu: i32, group: i32) -> std::io::Result<Owned
     Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 }
 
-impl Sampler {
-    fn reader(rings: Vec<Ring>, callchain: bool) -> Self {
-        Self { rings, scratch: Vec::new(), read: true, callchain, lost: 0 }
+#[derive(Default)]
+struct Batch {
+    data: Vec<u8>,
+    parts: Vec<(usize, usize)>,
+}
+
+impl Batch {
+    fn len(&self) -> usize {
+        self.parts.last().map_or(0, |&(_, end)| end)
     }
 
-    pub fn drain(&mut self, mut each: impl FnMut(Record<'_>)) {
-        let mut scratch = std::mem::take(&mut self.scratch);
-        for ring in &self.rings {
+    fn collect(&mut self, rings: &[Ring]) {
+        for (index, ring) in rings.iter().enumerate() {
             let size = ring.pages * PAGE;
             // SAFETY: the mapping is a header page and then `size` data bytes.
             let data = unsafe { ring.base.add(PAGE) };
@@ -387,33 +403,107 @@ impl Sampler {
             // SAFETY: `data_tail`, likewise.
             let tail_word = unsafe { ring.base.add(TAIL_AT).cast::<std::sync::atomic::AtomicU64>().as_ref() }
                 .expect("the ring's page");
-            let mut tail = tail_word.load(std::sync::atomic::Ordering::Relaxed);
-            while tail < head {
-                let at = tail as usize & (size - 1);
-                let mut header = [0u8; 8];
-                for (i, byte) in header.iter_mut().enumerate() {
-                    // SAFETY: the offset is masked into the `size` data bytes; the kernel
-                    // leaves what is below `head` alone until `data_tail` passes it.
-                    *byte = unsafe { data.add((at + i) & (size - 1)).read() };
-                }
+            let tail = tail_word.load(std::sync::atomic::Ordering::Relaxed);
+            let len = head.wrapping_sub(tail) as usize;
+            if len == 0 || len > size {
+                continue;
+            }
+            let at = tail as usize & (size - 1);
+            let first = (size - at).min(len);
+            let offset = self.len();
+            let end = offset + len;
+            if end > self.data.len() {
+                self.data.resize(end, 0);
+            }
+            let into = self.data[offset..end].as_mut_ptr();
+            // SAFETY: the offset is masked into the `size` data bytes; the kernel
+            // leaves what is below `head` alone until `data_tail` passes it.
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.add(at), into, first);
+                std::ptr::copy_nonoverlapping(data, into.add(first), len - first);
+            }
+            tail_word.store(head, std::sync::atomic::Ordering::Release);
+            self.parts.push((index, end));
+        }
+    }
+}
+
+#[derive(Default)]
+struct Inbox {
+    pending: Mutex<(Batch, bool)>,
+    ready: Condvar,
+}
+
+pub struct Pump {
+    rings: Vec<Ring>,
+    inbox: Arc<Inbox>,
+    limit: usize,
+}
+
+impl Pump {
+    pub fn collect(&self, last: bool) {
+        let mut pending = self.inbox.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let batch = &mut pending.0;
+        if batch.len() >= self.limit && !last {
+            return;
+        }
+        let empty = batch.parts.is_empty();
+        batch.collect(&self.rings);
+        if empty && !batch.parts.is_empty() {
+            self.inbox.ready.notify_one();
+        }
+    }
+}
+
+impl Drop for Pump {
+    fn drop(&mut self) {
+        self.inbox.pending.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+        self.inbox.ready.notify_one();
+    }
+}
+
+impl Sampler {
+    fn reader(sources: Vec<(Ring, Layout)>, callchain: bool) -> Self {
+        let (rings, layouts) = sources.into_iter().unzip();
+        Self { rings, layouts, batch: Batch::default(), inbox: None, callchain, lost: 0 }
+    }
+
+    pub fn pump(&mut self) -> Pump {
+        let rings = std::mem::take(&mut self.rings);
+        let limit = rings.iter().map(|ring| ring.pages * PAGE).sum();
+        let inbox = Arc::new(Inbox::default());
+        self.inbox = Some(Arc::clone(&inbox));
+        Pump { rings, inbox, limit }
+    }
+
+    pub fn receive(&mut self) -> bool {
+        self.batch.parts.clear();
+        let Some(inbox) = &self.inbox else {
+            self.batch.collect(&self.rings);
+            return true;
+        };
+        let pending = inbox.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = inbox.ready.wait_while(pending, |(batch, closed)| !*closed && batch.parts.is_empty())
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::swap(&mut pending.0, &mut self.batch);
+        !self.batch.parts.is_empty()
+    }
+
+    pub fn drain(&mut self, mut each: impl FnMut(Record<'_>)) {
+        let mut start = 0;
+        for &(index, end) in &self.batch.parts {
+            let ring = &self.layouts[index];
+            let mut bytes = &self.batch.data[start..end];
+            start = end;
+            while let Some(header) = bytes.get(..8) {
                 let kind = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
                 let misc = u16::from_le_bytes([header[4], header[5]]);
                 let len = u16::from_le_bytes([header[6], header[7]]) as usize;
-                if len < 8 {
-                    tail = head;
+                if len < 8 || len > bytes.len() {
                     break;
                 }
-                scratch.resize(len, 0);
-                let first = (size - at).min(len);
-                // SAFETY: the kernel publishes only whole records that fit the ring, so `len` is at
-                // most `size`: `first` bytes lie from `at` and the rest from the start. `scratch`
-                // holds `len`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(data.add(at), scratch.as_mut_ptr(), first);
-                    std::ptr::copy_nonoverlapping(data, scratch.as_mut_ptr().add(first), len - first);
-                }
-                tail += len as u64;
-                let body = &scratch[8..];
+                let body = &bytes[8..len];
+                bytes = &bytes[len..];
                 let word = |i: usize| body.get(i * 8..i * 8 + 8).map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")));
                 match kind {
                     RECORD_SAMPLE => {
@@ -440,17 +530,17 @@ impl Sampler {
                             };
                             let mut next = 5;
                             let mut counts = None;
-                            if self.read {
-                                let nr = word(next).unwrap_or(0) as usize;
-                                if (1 + COUNTERS_LEAST..=1 + COUNTERS).contains(&nr) {
-                                    let mut values = [0u64; COUNTERS];
-                                    for (at, value) in values.iter_mut().enumerate().take(nr - 1) {
-                                        *value = word(next + 3 + at * 2).unwrap_or(0);
-                                    }
-                                    counts = Some(values);
+                            let mut pmu = 0u8;
+                            let nr = word(next).unwrap_or(0) as usize;
+                            if nr == 1 + ring.counters.len() && nr > 1 {
+                                let mut values = [0u64; COUNTERS];
+                                for (at, &index) in ring.counters.iter().enumerate() {
+                                    pmu |= 1 << index;
+                                    values[index] = word(next + 3 + at * 2).unwrap_or(0);
                                 }
-                                next += 1 + nr * 2;
+                                counts = Some(values);
                             }
+                            next += 1 + nr * 2;
                             let mut kernel: &[u64] = &[];
                             if self.callchain {
                                 let nr = word(next).unwrap_or(0) as usize;
@@ -497,7 +587,7 @@ impl Sampler {
                                 Some(first) => &kernel[first..],
                                 None => &[],
                             };
-                            each(Record::Sample { tid, time, cpu: cpu as u32, gpr, rip, sp: gpr[4], stack: &bytes[..used], kernel, counts });
+                            each(Record::Sample { tid, time, cpu: cpu as u32, gpr, rip, sp: gpr[4], stack: &bytes[..used], kernel, pmu, counts });
                         }
                     }
                     RECORD_SWITCH => {
@@ -525,22 +615,21 @@ impl Sampler {
                             each(Record::Named { tid: (who >> 32) as u32, name });
                         }
                     }
-                    RECORD_LOST => self.lost += word(1).unwrap_or(0),
+                    RECORD_LOST => {
+                        let count = word(1).unwrap_or(0);
+                        self.lost += count;
+                        each(Record::Lost { time: word(3).unwrap_or(0), cpu: ring.cpu, count });
+                    }
                     _ => {}
                 }
             }
-            tail_word.store(tail, std::sync::atomic::Ordering::Release);
         }
-        self.scratch = scratch;
     }
 }
 
-impl Drop for Sampler {
+impl Drop for Ring {
     fn drop(&mut self) {
-        for ring in &self.rings {
-            // SAFETY: `map` made this mapping of `1 + pages` pages, and the ring goes with
-            // the sampler.
-            unsafe { libc::munmap(ring.base.cast(), (1 + ring.pages) * PAGE) };
-        }
+        // SAFETY: `map` made this mapping of `1 + pages` pages.
+        unsafe { libc::munmap(self.base.cast(), (1 + self.pages) * PAGE) };
     }
 }

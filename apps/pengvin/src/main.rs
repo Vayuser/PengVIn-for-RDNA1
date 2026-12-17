@@ -1,8 +1,12 @@
 mod arena;
+mod benchmark;
 mod census;
+mod frame_trace;
 mod gui;
+mod heat_haze;
 mod input;
 mod inspect;
+mod light;
 mod install;
 mod mips;
 mod pengvin_menu;
@@ -12,7 +16,10 @@ mod run;
 mod settings;
 mod setup;
 mod shaders;
+mod slot2;
+mod stream_pager;
 mod title;
+mod vignette;
 
 use std::os::fd::RawFd;
 use std::path::PathBuf;
@@ -39,8 +46,9 @@ enum Command {
 Settings come from ~/.config/PengVIn/config.toml, then its [profile.NAME], then the flags.
 Exit codes: the title's own; 2 config, 10 a tool failed, 11 driver, 13 game files, 14 another run holds the lock, 15 the bench's route did not finish, 130 interrupted.")]
     Run(run::Args),
-    /// Fetch and build what the title runs on: the patched Mesa driver and AMD's FSR 4 files.
-    #[command(after_help = "\
+    /// Run the scripted benchmark and export its evidence.
+    Benchmark(benchmark::cli::Cli),
+    #[command(about = "Install the graphics driver, upscalers and frame generation.", after_help = "\
 Exit codes: 2 config, 10 a tool failed, 12 something to install first, 14 another setup holds the lock, 20 fetch, 30 the Mesa checkout, 40 build.")]
     Setup(setup::Args),
     /// Open the launcher: play, the settings of each profile, the logs, setup and updates in a window.
@@ -48,13 +56,14 @@ Exit codes: 2 config, 10 a tool failed, 12 something to install first, 14 anothe
     /// Make this build the installed one: a copy under ~/.local/share/PengVIn/versions, the
     /// `current` link to it, and the application shortcut that starts `pengvin gui` from there.
     Install,
-    /// Bring the installed copy to the newest commit: fetch into ~/.local/share/PengVIn/src, build
-    /// there, and switch `current` over once the build has passed.
+    #[command(about = "Build and install the latest signed source from Radicle.")]
     #[command(after_help = "\
-Exit codes: 10 a tool failed, 12 no source to update from, 14 another update holds the lock, 20 fetch, 30 the source checkout, 40 build.")]
+Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds the lock, 20 fetch, 30 the source checkout, 40 build.")]
     Update,
     /// What a run recorded with --profiling: with no command, the recordings there are.
     Profiling(profiling::Cli),
+    #[command(about = "Read a .pvlight capture, or list local captures.")]
+    Light(light::Cli),
     /// Compile shaders without running the title, or look into them.
     Shaders {
         #[command(flatten)]
@@ -158,6 +167,12 @@ enum ShadersCommand {
         #[arg(long)]
         translate: Option<String>,
     },
+    /// The near-identical compute programs a compile builds as one, translated for a target
+    /// (native or nvidia) alone and merged, as a TSV: indices, their words, the merged words.
+    Merges {
+        #[arg(long, default_value = "nvidia")]
+        translate: String,
+    },
 }
 
 fn maps_the_title() -> bool {
@@ -253,6 +268,7 @@ fn installed(done: Result<(), run::failure::Failure>) -> ExitCode {
 fn dispatch(command: Command) -> Result<ExitCode> {
     match command {
         Command::Run(args) => return Ok(run::run(args)),
+        Command::Benchmark(cli) => return benchmark::cli::run(cli),
         Command::Setup(args) => return Ok(setup::run(args)),
         Command::Gui(args) => return Ok(gui::run(args)),
         Command::Ask(args) => return Ok(gui::ask::run(&args)),
@@ -260,13 +276,16 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             println!("installed commit {} as {}", installed.commit, install::current().join("pengvin").display());
         }))),
         Command::Update => {
-            let updated = install::update(&run::Reporter::new(false)).map(|updated| match updated {
-                install::Updated::To(commit) => println!("update: commit {commit} is installed"),
-                install::Updated::Already(commit) => println!("update: commit {commit} is the newest, and it is installed"),
-            });
+            let updated = gui::preferences::Preferences::load()
+                .and_then(|prefs| install::update(&run::Reporter::new(false), prefs.update_channel()))
+                .map(|updated| match updated {
+                    install::Updated::To(commit) => println!("update: commit {commit} is installed"),
+                    install::Updated::Already(commit) => println!("update: commit {commit} is the newest, and it is installed"),
+                });
             return Ok(installed(updated));
         }
         Command::Profiling(cli) => return profiling::run(cli),
+        Command::Light(cli) => light::read(cli)?,
         Command::Shaders { config, command } => {
             let command = match command {
                 ShadersCommand::Compile { first_uses } => run::Shaders::Compile { first_uses },
@@ -276,6 +295,15 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                     let game = game(&resolved)?;
                     settings::install(&resolved.settings);
                     shaders::rank(game.path(), translate.as_deref())?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                ShadersCommand::Merges { translate } => {
+                    let resolved = resolved(&config)?;
+                    let game = game(&resolved)?;
+                    settings::install(&resolved.settings);
+                    for line in pengvin_gpu::d3d12x::precompile::merges(game.path(), &translate, |n| eprintln!("{n}")).map_err(|why| anyhow::anyhow!(why))? {
+                        println!("{line}");
+                    }
                     return Ok(ExitCode::SUCCESS);
                 }
             };
@@ -307,6 +335,23 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             pengvin_gpu::d3d12x::on_device_lost(device_lost);
             pengvin_loader::route::on_end(route_ended);
             settings::install(&handoff.settings);
+            settings::install_written(handoff.written.clone());
+            let play = handoff.benchmark.as_ref().is_none_or(|bench| bench.interactive);
+            if let Some(benchmark) = handoff.benchmark {
+                let installed = run::channel::install_benchmark(
+                    benchmark.origin_ns,
+                    benchmark.ack_fd,
+                    benchmark.presentation,
+                    benchmark.interactive,
+                    CHANNEL.get().expect("title channel"),
+                );
+                if let Err(error) = installed {
+                    if !benchmark.interactive {
+                        return Err(error);
+                    }
+                    tracing::warn!(%error, "in-game benchmarking unavailable");
+                }
+            }
             if let Some(fd) = handoff.probes {
                 profiling::attach(fd)?;
             }
@@ -315,7 +360,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 pengvin_linux::thread::log_to(path);
             }
             pengvin_gpu::splash::set_commit(revision::SHORT.to_owned());
-            title::run(&handoff.exe, title::Mode::Execute)?;
+            title::run(&handoff.exe, title::Mode::Execute { auto_pager: handoff.auto_pager, play })?;
         }
         Command::Step { handoff_fd, channel_fd } => {
             let handoff: run::precompile::StepHandoff = run::channel::handoff(handoff_fd).map_err(anyhow::Error::msg)?;

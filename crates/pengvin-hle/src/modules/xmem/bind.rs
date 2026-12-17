@@ -88,8 +88,10 @@ fn run(ops: &[Op], modes: &[Mode], by: Hider) -> bool {
         return false;
     }
     shown(ops);
-    let replacements = modes.iter().filter(|&&m| m == Mode::Replace).count();
-    counted(ops.len(), 1, replacements, 1);
+    if cfg!(feature = "diagnostics") {
+        let replacements = modes.iter().filter(|&&m| m == Mode::Replace).count();
+        counted(ops.len(), 1, replacements, 1);
+    }
     true
 }
 
@@ -186,8 +188,10 @@ fn show_span(ops: &[Op], modes: &[Mode], by: Hider) -> Vec<(usize, usize)> {
         failed.push((starts[done], ends[done] - starts[done]));
         k = done + 1;
     }
-    let replacements = modes.iter().filter(|&&m| m == Mode::Replace).count();
-    counted(ops.len(), pieces.len(), replacements, calls);
+    if cfg!(feature = "diagnostics") {
+        let replacements = modes.iter().filter(|&&m| m == Mode::Replace).count();
+        counted(ops.len(), pieces.len(), replacements, calls);
+    }
     failed
 }
 

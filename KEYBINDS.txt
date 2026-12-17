@@ -1,6 +1,6 @@
 RICO (Responsive Input Controls Overhaul) - keyboard and mouse bindings, RDR2-style
 
-On by default with pengvin run (input.keyboard_mouse = false in config.toml turns RICO off).
+On by default with pengvin run (input.keyboard_mouse = false in config.toml turns RICO off and keeps host keys, buttons, wheel and look from the title).
 Change them in config/key-binds.rdr2.txt (ACTION = Key), or input.key_binds = "<file>" in config.toml for another file;
 restart the game after editing. Mouse tuning: config/mouse-tune.txt (read again while playing).
 A controller works alongside: prompts and bindings follow the device used last.
@@ -59,7 +59,7 @@ KEYS
 
 MENUS (also)
   Arrow keys        Move in menus (Up also opens the phone)
-  Esc               Pause menu (in play) | Menus and map: back / close
+  Esc               Pause menu (in play) | Menus, map and phone: back / close | Phone: decline / hang up
   Number pad 8 4 5 6  Right stick (8 up, 5 or 2 down, 4 left, 6 right), everywhere: wheels, menus, hotwiring. NumLock on.
 
 HOTWIRING A CAR

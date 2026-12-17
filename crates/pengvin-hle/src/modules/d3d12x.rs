@@ -22,7 +22,10 @@ impl EventResolver for Win32EventResolver {
     }
 }
 
-extern "win64" fn create_device(
+/// # Safety
+///
+/// The pointers are as [`device::create_with_event_resolver`] asks.
+unsafe extern "win64" fn create_device(
     adapter: *const c_void,
     parameters: *const u32,
     iid: *const Iid,
@@ -32,12 +35,14 @@ extern "win64" fn create_device(
     pengvin_gpu::resource::use_page_planner(super::xmem::plan_aliases);
     pengvin_gpu::object::use_title_callers(pengvin_loader::title_callers);
     pengvin_gpu::on_failure(host_gpu_failed);
-    device::create_with_event_resolver(Arc::new(Win32EventResolver), adapter, parameters, iid, out)
+    let resolver = Arc::new(Win32EventResolver);
+    // SAFETY: the title's pointers, passed on unchanged.
+    unsafe { device::create_with_event_resolver(resolver, adapter, parameters, iid, out) }
 }
 
 fn host_gpu_failed(what: &str) -> ! {
     pengvin_loader::log_crash(&format!("PengVIn: host GPU failure: {what}"));
-    std::process::exit(1);
+    pengvin_linux::sys::exit_now(1);
 }
 
 pub(crate) fn module() -> HleModule {

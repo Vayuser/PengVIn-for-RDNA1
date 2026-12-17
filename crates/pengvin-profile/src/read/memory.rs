@@ -240,6 +240,7 @@ pub struct View {
     pub mapped: bool,
     pub period: u64,
     instrs: HashMap<u32, std::collections::BTreeMap<u64, Instr>>,
+    decoded: super::Quick<(u32, u64), super::limits::cpu::Instruction>,
 }
 
 struct Map {
@@ -390,6 +391,11 @@ pub fn view(recording: &Recording, inside: &[FrameTime]) -> View {
         let function = symbols.frame_function.get(frame as usize).copied().filter(|&function| function != u32::MAX)?;
         Some((function, symbols.frame_rva.get(frame as usize).copied().unwrap_or(0)))
     };
+    for (id, instruction) in super::limits::cpu::instructions(recording) {
+        if let Some(site) = place_of(id.into()) {
+            out.decoded.insert(site, instruction);
+        }
+    }
     for (frame, samples) in recording.sampled_at(from, to) {
         if let Some((function, rva)) = place_of(u64::from(frame)) {
             instrs.entry(function).or_default().entry(rva).or_default().samples += samples;
@@ -451,7 +457,9 @@ pub fn view(recording: &Recording, inside: &[FrameTime]) -> View {
         for rva in rvas {
             let (samples, ops) = list.get(&rva).map_or((0, 0), |instr| (instr.samples, instr.ops));
             if samples > 0 {
-                let onto = before.filter(|&before| rva - before <= LONGEST).or((ops > 0).then_some(rva));
+                let onto = before.filter(|&before| {
+                    out.decoded.get(&(function, before)).map_or(rva - before <= LONGEST, |code| code.linear && rva - before == code.bytes)
+                }).or((ops > 0).then_some(rva));
                 if let Some(instr) = onto.and_then(|onto| list.get_mut(&onto)) {
                     instr.held += samples;
                 }
@@ -631,7 +639,7 @@ impl View {
                 );
             }
         }
-        let _ = writeln!(out, "  held: a sample lands on the instruction after the one the processor waits on, so its time goes to the instruction before it, and to what the followed instructions at that address were");
+        let _ = writeln!(out, "  held: time attributed to a nearby tagged instruction; sampling skid makes this an estimate");
         let _ = writeln!(out, "  locked: an instruction with the lock prefix, which first drains every write before it, the write-combined ones to card memory included · ram misses: loads that left the L2");
         out
     }
@@ -737,11 +745,17 @@ pub fn instructions(recording: &Recording, inside: &[FrameTime], name: &str, lim
                 ms(instr.held * view.period / frames),
                 if instr.ops == 0 { "none followed".to_owned() } else { format!("{} followed: {}", instr.ops, if did.is_empty() { "no memory touched".to_owned() } else { did.join(" · ") }) }
             );
-            rows.push(json!({"offset": rva.saturating_sub(start), "sampled": instr.samples, "held": instr.held, "followed": instr.ops, "locked": instr.locked, "loads": instr.loads, "stores": instr.stores, "card_loads": instr.card_loads, "card_stores": instr.card_stores, "ram_misses": instr.ram_misses}));
+            let code = view.decoded.get(&(function, rva));
+            let feeds = code.and_then(|op| view.decoded.get(&(function, rva.checked_add(op.bytes)?)).map(|next| op.feeds(next)));
+            if let Some(op) = code {
+                let note = if feeds == Some(true) { " · writes a register read by the next instruction" } else { "" };
+                let _ = writeln!(out, "  {:>35}  {}{note}", "", op.text);
+            }
+            rows.push(json!({"offset": rva.saturating_sub(start), "asm":code.map(|op| &op.text), "memory_operand_bytes":code.map(|op| op.access), "vector_source_bits":code.map(|op| op.vector), "feeds_next":feeds, "sampled": instr.samples, "held": instr.held, "followed": instr.ops, "locked": instr.locked, "loads": instr.loads, "stores": instr.stores, "card_loads": instr.card_loads, "card_stores": instr.card_stores, "ram_misses": instr.ram_misses}));
         }
         values.push(json!({"function": symbols.short(function), "cpu_ms_a_frame": (samples * view.period) as f64 / frames as f64 / 1e6, "instructions": rows}));
     }
-    let _ = writeln!(out, "sampled: where the samples landed · held: the same time moved to the instruction before, the one the processor was waiting on");
+    let _ = writeln!(out, "sampled: where the samples landed · held: estimate using nearby tagged instructions, not measured stalls");
     if found.len() > limit.max(1) {
         let _ = writeln!(out, "{} more functions match: -n shows them", found.len() - limit.max(1));
     }

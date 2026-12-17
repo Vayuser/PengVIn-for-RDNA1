@@ -167,6 +167,8 @@ fn token_for_vk(vk: u32) -> Option<&'static str> {
         0x7c => "<LMB>",
         0x7d => "<RMB>",
         0x7e => "<MMB>",
+        0x7f => "Mouse4",
+        0x80 => "Mouse5",
         0x26 => "<UP>",
         0x28 => "<DOWN>",
         0x25 => "<LEFT>",
@@ -225,6 +227,9 @@ pub(crate) fn built_as(number: i32) -> i32 {
 
 const PLAYSTATION_BASE: u32 = 400;
 static PLAYSTATION_DRAWN: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new());
+/// The Nintendo Switch pictures of the title's pad pictures: their letters at the buttons' places.
+const NINTENDO_BASE: u32 = 500;
+static NINTENDO_DRAWN: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new());
 pub(crate) const LIVE_BASE: u32 = 1000;
 
 static LIVE_ICONS: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new());
@@ -297,9 +302,20 @@ pub(crate) fn live_key_cap(code: u32, a: u8, b: u8) -> Option<i32> {
     // the source's first active action that has one, which may drive another action.
     let vk = action::source_action(code, a, b)
         .and_then(crate::keyboard_events::own_key_of)
-        .or_else(|| crate::keyboard_events::key_for_pad_source(code, negative))?;
+        .or_else(|| crate::keyboard_events::key_for_pad_source(code, negative));
+    let Some(vk) = vk else {
+        // The mouse is the right stick: a right-stick prompt no key drives shows the mouse.
+        return mouse_cap_for(code);
+    };
     let cap = cap_token_for_vk(vk).map(key_cap_number)?;
     (cap >= 0).then_some(cap)
+}
+
+/// The mouse's cap for a right-stick source (0x3012, 0x3013), when it is drawn.
+fn mouse_cap_for(code: u32) -> Option<i32> {
+    matches!(code, 0x3012 | 0x3013)
+        .then(|| key_cap_number("<MOUSE>"))
+        .filter(|&cap| cap >= 0)
 }
 
 /// picture `number` stands for, as its icon function takes them: the inverse of its tables
@@ -324,7 +340,16 @@ pub(crate) fn controller_picture(number: i32) -> Option<i32> {
     }
     let sony = crate::keyboard_events::playstation()
         && PLAYSTATION_DRAWN.read().is_ok_and(|drawn| drawn.contains(&n));
-    Some((if sony { PLAYSTATION_BASE } else { CONTROLLER_BASE } + n) as i32)
+    let nintendo = crate::keyboard_events::nintendo()
+        && NINTENDO_DRAWN.read().is_ok_and(|drawn| drawn.contains(&n));
+    let base = if sony {
+        PLAYSTATION_BASE
+    } else if nintendo {
+        NINTENDO_BASE
+    } else {
+        CONTROLLER_BASE
+    };
+    Some((base + n) as i32)
 }
 pub(crate) const KEY_CAPS: &[&str] = &[
     "<SPACE>",
@@ -339,6 +364,8 @@ pub(crate) const KEY_CAPS: &[&str] = &[
     "<LMB>",
     "<RMB>",
     "<MMB>",
+    "Mouse4",
+    "Mouse5",
     "<MOUSE>",
     "WASD",
     "<UP>",
@@ -445,7 +472,9 @@ fn cap_token_for_vk(vk: u32) -> Option<&'static str> {
     Some(match vk {
         0x41..=0x5a => LETTERS[(vk - 0x41) as usize],
         0x30..=0x39 => DIGITS[(vk - 0x30) as usize],
-        // F13–F15 (0x7c–0x7e) are the mouse buttons in the native input, not keys.
+        // F13–F17 (0x7c–0x80) are the mouse buttons in the native input, not keys.
+        0x7f => "Mouse4",
+        0x80 => "Mouse5",
         0x70..=0x7b => FKEYS[(vk - 0x70) as usize],
         0x60..=0x69 => NUMPAD[(vk - 0x60) as usize],
         0x6a => "Num *",
@@ -528,6 +557,11 @@ fn meaning(number: u32) -> Option<Meaning> {
 static ART_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static ART_KEYS: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new());
 
+/// The cap picture key `vk` is shown with, when one is drawn.
+pub(crate) fn key_cap_for_vk(vk: u32) -> Option<i32> {
+    cap_token_for_vk(vk).map(key_cap_number).filter(|&n| n >= 0)
+}
+
 pub(crate) fn key_cap_number(token: &str) -> i32 {
     let Some(at) = KEY_CAPS.iter().position(|t| *t == token) else {
         return -1;
@@ -540,7 +574,10 @@ pub(crate) fn key_cap_number(token: &str) -> i32 {
 /// direction as the title picks it (tables 0x14619d170 / 0x14619d150, Series 1.0.2.1).
 pub(crate) fn icon_number_for(code: u32, a: u8, b: u8) -> i32 {
     let number = icon_number_inner(code, a, b);
-    log_prompt_picture(code, a, b, number);
+    note_asked_action(code, a, b, number);
+    if cfg!(feature = "diagnostics") {
+        log_prompt_picture(code, a, b, number);
+    }
     number
 }
 
@@ -548,7 +585,9 @@ pub(crate) fn icon_number_for(code: u32, a: u8, b: u8) -> i32 {
 /// with the keyboard in use, so the cap shows that action's button on a controller.
 fn note_asked_action(code: u32, a: u8, b: u8, number: i32) {
     let asked = action::asking();
-    action::log_asked(code, a, b, number, asked);
+    if cfg!(feature = "diagnostics") {
+        action::log_asked(code, a, b, number, asked);
+    }
     if let Some((id, object)) = asked
         && code >> 16 != 0
         && code & 0xffff == 0x30ff
@@ -567,7 +606,6 @@ fn note_asked_action(code: u32, a: u8, b: u8, number: i32) {
 }
 
 fn log_prompt_picture(code: u32, a: u8, b: u8, number: i32) {
-    note_asked_action(code, a, b, number);
     static SEEN: pengvin_probe::Mutex<Vec<(u32, u8, u8, i32)>> = pengvin_probe::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
     if seen.len() >= 256 || seen.contains(&(code, a, b, number)) {
@@ -1182,6 +1220,28 @@ fn icon_art(bytes: &[u8], text: &dyn art::TextFonts) -> Result<Vec<u8>, &'static
         });
         sony.push(number);
     }
+    let mut switch = Vec::new();
+    for number in playstation::PICTURES {
+        let has_class = classes
+            .iter()
+            .any(|(_, name)| icon_number(name) == Some(number));
+        let Some(layers) = playstation::nintendo_art(number, text).filter(|_| has_class) else {
+            continue;
+        };
+        let mut ids = Vec::new();
+        for (colour, contours) in layers {
+            let id = alloc()?;
+            shapes.push(gfx::shape(id, colour, &contours).ok_or("a shape could not be written")?);
+            ids.push(id);
+        }
+        add.push(gfx::NewIcon {
+            class: format!("{prefix}{}", NINTENDO_BASE + number),
+            sprite: alloc()?,
+            shapes: ids,
+            live: false,
+        });
+        switch.push(number);
+    }
     let mut live = Vec::new();
     if live_on {
         live.extend(
@@ -1220,6 +1280,9 @@ fn icon_art(bytes: &[u8], text: &dyn art::TextFonts) -> Result<Vec<u8>, &'static
     }
     if let Ok(mut held) = PLAYSTATION_DRAWN.write() {
         *held = sony;
+    }
+    if let Ok(mut held) = NINTENDO_DRAWN.write() {
+        *held = switch;
     }
     key_art.sort_unstable();
     if let Ok(mut held) = KEY_ART.write() {

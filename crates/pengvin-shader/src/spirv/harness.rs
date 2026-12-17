@@ -660,12 +660,12 @@ impl LoweringCtx<'_> {
         h = self.hx_fold(h, a);
         let mut value = self.hx_unit(h);
         if half.is_some() && kind == 2 {
-            let f32_ty = self.b.ty_f32();
-            let vec2_ty = self.b.ty_vec2_f32();
+            // In the program's half rounding mode, as the reference rounds: RADV's packHalf2x16 always rounds toward zero.
+            let (f32_ty, u16_ty) = (self.b.ty_f32(), self.b.ty_u16());
             let f = self.b.bitcast(f32_ty, value);
-            let zf = self.b.const_f32(0.0);
-            let pair = self.b.composite_construct(vec2_ty, &[f, zf]);
-            let packed = self.b.glsl(u32_ty, GLSL_PACK_HALF_2X16, &[pair]);
+            let h = self.half_of_f32(f);
+            let bits = self.b.bitcast(u16_ty, h);
+            let packed = self.b.emit_res(OP_U_CONVERT, u32_ty, &[bits]);
             let old = self.read_vgpr(d);
             value = if high_dst {
                 let low = self.b.const_u32(0xFFFF);

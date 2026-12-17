@@ -53,7 +53,7 @@ const USAGE: &str = "shader ID|PSO_DIR|CODE_FILE|census|wholewave|barriers|parti
   --plain     with --spirv: without RADV's own instructions, for spirv-val
   --counted   with --spirv: as a compute program the title dispatches by thread count
   --full-buffers  with --spirv: translate every buffer access in full, off the card's native buffer instructions
-  --quad-mask         with --spirv: a pixel program as drawn under a sample mask that leaves pixels of the 2x2 quad out
+  --quad-mask         with --spirv: a pixel program as translated for a host without the card's per-pixel sample mask (it reads QUAD_HIDDEN)
   --ray-nodes native|lowered|structures  with --spirv: how the program walks the BVH (default native); a run where the host's
               structures do not stand in (no host ray tracing) walks the console's nodes,
               native where RADV.bvh64 is there and lowered where it is not";
@@ -1330,7 +1330,7 @@ fn main() {
                 options.table_cbvs = pengvin_shader::spirv::table_cbv_resources(&used_resources(&dir, stage.label)).into();
             }
             options.dispatch_threads |= counted;
-            options.ps_quad_mask = quad_mask;
+            options.target.quad_mask_word |= quad_mask;
             let made = pengvin_shader::translate_gfx10_to_spirv(&stage.code, &options).unwrap_or_else(|e| fail(&format!("{}: {e}", stage.pso)));
             let bytes: Vec<u8> = made.words.iter().flat_map(|w| w.to_le_bytes()).collect();
             std::fs::write(&file, bytes).unwrap_or_else(|e| fail(&format!("{}: {e}", file.display())));

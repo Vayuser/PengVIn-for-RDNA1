@@ -105,8 +105,8 @@ fn work(recording: &Recording, from: u64, to: u64, wanted: &dyn Fn(u32) -> bool)
         let def = recording.facts.get("cpu counters");
         let get = |name: &str| def.and_then(|def| def.field(name)).and_then(|at| rows.columns.get(at)).map_or(&[][..], Vec::as_slice);
         let (instructions, cycles) = (get("instructions"), get("cycles"));
-        for i in 0..rows.len() {
-            if wanted(rows.stream[i]) {
+        for (i, &stream) in rows.stream.iter().enumerate() {
+            if wanted(stream) {
                 out.instructions += instructions.get(i).copied().unwrap_or(0);
                 out.cycles += cycles.get(i).copied().unwrap_or(0);
             }
@@ -127,7 +127,10 @@ fn work(recording: &Recording, from: u64, to: u64, wanted: &dyn Fn(u32) -> bool)
     out
 }
 
-fn segment_stats(recording: &Recording, from: u64, to: u64, wanted: &dyn Fn(u32) -> bool) -> (u64, u64, u64, f64) {
+/// A segment's frames, two frame times and its rate.
+type Segment = (u64, u64, u64, f64);
+
+fn segment_stats(recording: &Recording, from: u64, to: u64, wanted: &dyn Fn(u32) -> bool) -> Segment {
     let inside = recording.frames_in(from, to);
     let mut took: Vec<u64> = inside.iter().map(|frame| frame.took).collect();
     took.sort_unstable();
@@ -234,7 +237,7 @@ fn side(recording: &Recording, frames: Option<(u64, u64)>, thread: Option<&str>,
         length,
         times,
         per,
-        lost: recording.lost_samples(),
+        lost: recording.sample_loss_ceiling(),
         cpu: cpu.total() * cpu.period,
         modules,
         functions,
@@ -350,7 +353,7 @@ pub fn diff(before: &Recording, after: &Recording, ask: &Ask<'_>) -> Result<Stri
         (first.join().unwrap_or_else(|_| Err("reading the first recording failed".to_owned())), second)
     });
     let (a, b) = (a?, b?);
-    let mut checkpoints: Vec<(String, (u64, u64, u64, f64), (u64, u64, u64, f64))> = Vec::new();
+    let mut checkpoints: Vec<(String, Segment, Segment)> = Vec::new();
     if ask.frames.is_none() && !matched.is_empty() {
         let (mask_a, mask_b) = (before.streams(thread)?, after.streams(thread)?);
         let wanted = |mask: &Option<Vec<bool>>, stream: u32| mask.as_ref().is_none_or(|mask| mask.get(stream as usize).copied().unwrap_or(false));
@@ -380,7 +383,7 @@ pub fn diff(before: &Recording, after: &Recording, ask: &Ask<'_>) -> Result<Stri
     }
     for (which, side) in [("before", &a), ("after", &b)] {
         if let Some(lost) = side.lost {
-            let _ = writeln!(out, "! {which} lost {:.0}% of its samples: its cpu times are short by about that much", lost * 100.0);
+            let _ = writeln!(out, "! {which} lost up to {:.1}% of its cpu samples; the ring also carries faults and tagged ops", lost * 100.0);
         }
     }
     if !framed {
@@ -408,7 +411,8 @@ pub fn diff(before: &Recording, after: &Recording, ask: &Ask<'_>) -> Result<Stri
         let _ = writeln!(out, "\nframes");
         let _ = writeln!(out, "{:>9} {:>9} {:>7}", "before", "after", "change");
         let ns = |nanos: u64| ms(nanos);
-        let rows: [(&str, u64, u64, fn(u64) -> String); 7] = [
+        type Show = fn(u64) -> String;
+        let rows: [(&str, u64, u64, Show); 7] = [
             ("count", a.times.count as u64, b.times.count as u64, |count| count.to_string()),
             ("mean ms", a.times.mean, b.times.mean, ns),
             ("p50 ms", a.times.p50, b.times.p50, ns),
@@ -537,8 +541,8 @@ pub fn diff(before: &Recording, after: &Recording, ask: &Ask<'_>) -> Result<Stri
     table(&mut out, &format!("counted, {unit}"), &moved(&a.counted, &b.counted, limit, 0.01), count, &mut rows, "count");
     if json {
         let value = json!({
-            "before": {"run": a.run, "commit": a.commit, "seconds": a.length as f64 / 1e9, "lost_samples_share": a.lost, "frames": frames_a},
-            "after": {"run": b.run, "commit": b.commit, "seconds": b.length as f64 / 1e9, "lost_samples_share": b.lost, "frames": frames_b},
+            "before": {"run": a.run, "commit": a.commit, "seconds": a.length as f64 / 1e9, "sample_loss_ceiling": a.lost, "frames": frames_a},
+            "after": {"run": b.run, "commit": b.commit, "seconds": b.length as f64 / 1e9, "sample_loss_ceiling": b.lost, "frames": frames_b},
             "per": unit,
             "frames": frame_rows,
             "checkpoints": checkpoint_rows,

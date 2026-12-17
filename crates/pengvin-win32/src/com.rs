@@ -1,5 +1,4 @@
 #![allow(non_snake_case)]
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -36,9 +35,9 @@ pub const CLASS_E_NOAGGREGATION: HResult = 0x8004_0110_u32 as i32;
 pub const REGDB_E_CLASSNOTREG: HResult = 0x8004_0154_u32 as i32;
 
 pub type ComClassFactory =
-    extern "win64" fn(rclsid: *const Guid, riid: *const Guid, ppv: *mut *mut c_void) -> HResult;
+    unsafe extern "win64" fn(rclsid: *const Guid, riid: *const Guid, ppv: *mut *mut c_void) -> HResult;
 
-pub type ActivateAudioInterfaceAsyncFn = extern "win64" fn(
+pub type ActivateAudioInterfaceAsyncFn = unsafe extern "win64" fn(
     device_interface_path: *const u16,
     riid: *const Guid,
     activation_params: *mut c_void,
@@ -51,12 +50,20 @@ static FACTORIES: LazyLock<RwLock<HashMap<Guid, ComClassFactory>>> =
 
 static ACTIVATE_AUDIO_ASYNC: Mutex<Option<ActivateAudioInterfaceAsyncFn>> = Mutex::new(None);
 
-pub fn register_class_factory(clsid: Guid, factory: ComClassFactory) {
+/// # Safety
+///
+/// `factory` must accept every call allowed by [`create_registered_instance`] for `clsid`,
+/// including concurrent calls. It cannot require initialized output storage.
+pub unsafe fn register_class_factory(clsid: Guid, factory: ComClassFactory) {
     let mut map = FACTORIES.write().unwrap_or_else(|e| e.into_inner());
     map.insert(clsid, factory);
 }
 
-pub fn create_registered_instance(
+/// # Safety
+///
+/// `rclsid`, `riid` and `ppv` are each null or valid: the first two to read a [`Guid`], `ppv` to
+/// write a pointer.
+pub unsafe fn create_registered_instance(
     rclsid: *const Guid,
     riid: *const Guid,
     ppv: *mut *mut c_void,
@@ -64,23 +71,32 @@ pub fn create_registered_instance(
     if rclsid.is_null() || riid.is_null() || ppv.is_null() {
         return Some(E_POINTER);
     }
-    // SAFETY: checked non-null; caller passes a valid `GUID` pointer.
+    // SAFETY: checked non-null; the caller passes a readable `Guid`.
     let clsid = unsafe { *rclsid };
     let factory = {
         let map = FACTORIES.read().unwrap_or_else(|e| e.into_inner());
         map.get(&clsid).copied()
     }?;
-    Some(factory(rclsid, riid, ppv))
+    // SAFETY: the caller's pointers, as a factory takes them.
+    Some(unsafe { factory(rclsid, riid, ppv) })
 }
 
-pub fn register_activate_audio_interface_async(handler: ActivateAudioInterfaceAsyncFn) {
+/// # Safety
+///
+/// `handler` must accept every call allowed by [`ActivateAudioInterfaceAsync`], including
+/// concurrent calls and a null operation slot.
+pub unsafe fn register_activate_audio_interface_async(handler: ActivateAudioInterfaceAsyncFn) {
     let mut slot = ACTIVATE_AUDIO_ASYNC
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     *slot = Some(handler);
 }
 
-pub extern "win64" fn CoCreateInstance(
+/// # Safety
+///
+/// `rclsid`, `riid` and `ppv` are each null or valid: the first two to read a [`Guid`], `ppv` to
+/// write a pointer.
+pub unsafe extern "win64" fn CoCreateInstance(
     rclsid: *const Guid,
     punk_outer: *mut c_void,
     _dw_cls_context: u32,
@@ -98,10 +114,16 @@ pub extern "win64" fn CoCreateInstance(
     if !punk_outer.is_null() {
         return CLASS_E_NOAGGREGATION;
     }
-    create_registered_instance(rclsid, riid, ppv).unwrap_or(REGDB_E_CLASSNOTREG)
+    // SAFETY: all three checked non-null; the caller vouches for them.
+    unsafe { create_registered_instance(rclsid, riid, ppv) }.unwrap_or(REGDB_E_CLASSNOTREG)
 }
 
-pub extern "win64" fn ActivateAudioInterfaceAsync(
+/// # Safety
+///
+/// `activation_operation` is null or valid to write a pointer. All five arguments are what the
+/// registered [`ActivateAudioInterfaceAsyncFn`] takes: Windows' `ActivateAudioInterfaceAsync`
+/// contract.
+pub unsafe extern "win64" fn ActivateAudioInterfaceAsync(
     device_interface_path: *const u16,
     riid: *const Guid,
     activation_params: *mut c_void,
@@ -116,13 +138,16 @@ pub extern "win64" fn ActivateAudioInterfaceAsync(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     match handler {
-        Some(f) => f(
-            device_interface_path,
-            riid,
-            activation_params,
-            completion_handler,
-            activation_operation,
-        ),
+        // SAFETY: the caller's arguments, passed on unchanged.
+        Some(f) => unsafe {
+            f(
+                device_interface_path,
+                riid,
+                activation_params,
+                completion_handler,
+                activation_operation,
+            )
+        },
         None => E_NOTIMPL,
     }
 }

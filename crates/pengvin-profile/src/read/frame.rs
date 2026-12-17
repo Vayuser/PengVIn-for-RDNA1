@@ -50,7 +50,8 @@ pub struct GpuSpan {
 pub struct Present {
     pub id: u64,
     pub handed: u64,
-    pub settled: Option<(u64, u64)>,
+    pub settled: Option<(u64, PresentStep)>,
+    pub first_pixel: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -306,11 +307,29 @@ impl Recording {
         report.gpu_busy = sum;
         report.gpu = gpu.into_iter().map(|(name, (count, took))| GpuSpan { name, count, took }).collect();
         report.gpu.sort_by_key(|span| std::cmp::Reverse(span.took));
-        if let (Some(rows), Some(def)) = (self.table("presents", from, to + AFTER), self.facts.get("presents")) {
-            let (ids, steps) = (def.field("id").map_or(&[][..], |at| &rows.columns[at][..]), def.field("step").map_or(&[][..], |at| &rows.columns[at][..]));
-            let shown: HashMap<u64, u64> = (0..rows.len()).filter(|&i| steps[i] == PresentStep::Shown as u64).map(|i| (ids[i], rows.t[i])).collect();
+        if let (Some(rows), Some(def)) = (self.table("presents", from, to + AFTER), self.facts.get("presents"))
+            && let (Some(id), Some(step)) = (def.field("id"), def.field("step"))
+        {
+            let (ids, steps) = (&rows.columns[id], &rows.columns[step]);
+            let at = def.field("at");
+            let mut outcomes = HashMap::new();
+            for i in 0..rows.len() {
+                if let Some(step) = PresentStep::from_value(steps[i])
+                    && step.outcome().is_some()
+                    && ids[i] != 0
+                {
+                    let pixel = at.map(|col| rows.columns[col][i]).filter(|&t| step == PresentStep::Shown && t != 0);
+                    outcomes.insert(ids[i], ((rows.t[i], step), pixel));
+                }
+            }
             for i in (0..rows.len()).filter(|&i| steps[i] == PresentStep::Handed as u64 && rows.t[i] < to) {
-                report.presents.push(Present { id: ids[i], handed: rows.t[i], settled: shown.get(&ids[i]).map(|&at| (at, 0)) });
+                let outcome = outcomes.get(&ids[i]);
+                report.presents.push(Present {
+                    id: ids[i],
+                    handed: rows.t[i],
+                    settled: outcome.map(|&(result, _)| result),
+                    first_pixel: outcome.and_then(|&(_, pixel)| pixel),
+                });
             }
             for i in (0..rows.len()).filter(|&i| steps[i] == PresentStep::Asked as u64 && rows.t[i] < to) {
                 report.marks.push((rows.t[i], "present: asked by the title".to_owned()));

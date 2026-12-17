@@ -209,7 +209,7 @@ pub fn family(card: &super::card::Card, command: &super::card::Command) -> &'sta
     }
 }
 
-fn runs(frames: &[FrameTime]) -> Vec<(u64, u64)> {
+pub(super) fn runs(frames: &[FrameTime]) -> Vec<(u64, u64)> {
     let mut out: Vec<(u64, u64)> = Vec::new();
     for frame in frames {
         match out.last_mut() {
@@ -224,7 +224,12 @@ pub fn holds(recording: &Recording, from: u64, to: u64) -> Result<Holds, String>
     over(recording, recording.frames_in(from, to))
 }
 
-pub fn over(recording: &Recording, inside: &[FrameTime]) -> Result<Holds, String> {
+pub fn over(recording: &Recording, frames: &[FrameTime]) -> Result<Holds, String> {
+    let steady: Vec<_> = frames.iter().copied().filter(|frame| recording.steady_stamps(frame.frame).is_some()).collect();
+    if steady.is_empty() && !frames.is_empty() {
+        return Err("only isolated or settling frames here; use limits to inspect them".to_owned());
+    }
+    let inside = steady.as_slice();
     let (Some(first), Some(last)) = (inside.first(), inside.last()) else {
         return Err("no frame here to follow: the title never began one".to_owned());
     };
@@ -303,12 +308,12 @@ pub fn over(recording: &Recording, inside: &[FrameTime]) -> Result<Holds, String
         let mut segs = Vec::new();
         let all = runs(inside);
         let busy: u64 = all.iter().map(|&(from, to)| timeline.idle(recording, index, from, to, &mut segs, &mut waited)).sum();
-        let stamped: Vec<FrameTime> = inside.iter().filter(|frame| recording.stamped(frame.frame) == Some(true)).copied().collect();
+        let stamped: Vec<FrameTime> = inside.iter().filter(|frame| recording.steady_stamps(frame.frame) == Some(true)).copied().collect();
         let stamped_runs = runs(&stamped);
         let stamped_busy: u64 = stamped_runs.iter().map(|&(from, to)| timeline.ring_busy(index, from, to)).sum();
         let causes = Causes::new(recording);
         let folded = card.fold(recording, from, to, HashMap::<cause::Owner, u64>::new, |all, command| {
-            if family(card, command) == "graphics" {
+            if !command.isolated && family(card, command) == "graphics" {
                 let took = path::overlap(&stamped_runs, command.began, command.ended);
                 if took > 0 {
                     *all.entry(causes.owner(command)).or_default() += took;
@@ -363,7 +368,7 @@ pub fn over(recording: &Recording, inside: &[FrameTime]) -> Result<Holds, String
         }
     }
     let on_path = on_path.into_iter().map(path::merged).collect();
-    Ok(Holds { on_path, inside: inside.to_vec(), frames: inside.len(), length, stages: stages.into_iter().map(|(_, stage)| stage).collect(), card: card_stage, roles, timeline })
+    Ok(Holds { on_path, frames: inside.len(), inside: steady, length, stages: stages.into_iter().map(|(_, stage)| stage).collect(), card: card_stage, roles, timeline })
 }
 
 fn parts(list: &[(String, u64)], whole: u64, frames: u64, most: usize, least: u64) -> String {
@@ -401,7 +406,7 @@ pub fn floors(holds: &Holds) -> Vec<(String, u64)> {
 
 pub fn text(holds: &Holds, out: &mut String) {
     let frames = holds.frames.max(1) as u64;
-    let _ = writeln!(out, "{:>9} {:>6}  stage: the time it is busy a frame is the least the frame can take", "ms/frame", "frame");
+    let _ = writeln!(out, "{:>9} {:>6}  stage: observed busy time, including work that could be eliminated", "ms/frame", "frame");
     let mut rows: Vec<(u64, String)> = Vec::new();
     for stage in &holds.stages {
         let mut text = String::new();
@@ -435,7 +440,7 @@ pub fn text(holds: &Holds, out: &mut String) {
         let next = rest.first().map_or_else(String::new, |(name, busy)| format!("; {name} comes next at {}", ms(busy / frames)));
         let _ = writeln!(
             out,
-            "held by {first}: busy {} of the frame's {} ms{next}",
+            "busiest stage: {first}, {} of the frame's {} ms{next}",
             ms(most / frames),
             ms(holds.length / frames),
         );

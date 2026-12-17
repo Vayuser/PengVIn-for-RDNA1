@@ -1,11 +1,12 @@
 //! An update writes a complete new `v<N>.new/` (unchanged blobs hard-linked), flushed, and one directory rename commits it to `v<N>`; the newest complete version is the container.
 //! A container's folder is its name made safe plus a hash of the exact name, and its manifest holds the exact names, so no name reaches a file name.
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::VecDeque;
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use pengvin_probe::Mutex;
+use std::sync::Arc;
+use pengvin_probe::{Condvar, Mutex};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -46,10 +47,65 @@ const MANIFEST: &str = "manifest";
 const READABLE: usize = 100;
 
 /// Every save operation, so none sees another's half-made version.
-static SAVES: Mutex<()> = Mutex::new(());
+static SAVES: Mutex<SaveQueue> = Mutex::new(SaveQueue {
+    busy: false,
+    pending: VecDeque::new(),
+});
+static AVAILABLE: Condvar = Condvar::new();
 
-fn saves_lock() -> pengvin_probe::MutexGuard<'static, ()> {
-    SAVES.lock().unwrap_or_else(|e| e.into_inner())
+struct SaveQueue {
+    busy: bool,
+    pending: VecDeque<PendingSave>,
+}
+
+struct PendingSave {
+    call: xasync::PendingCommit,
+    update: Update,
+    deferral: pengvin_win32::psm::ExitDeferral,
+}
+
+impl PendingSave {
+    fn enqueue(self) {
+        let mut queue = SAVES.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.busy {
+            queue.pending.push_back(self);
+            return;
+        }
+        queue.busy = true;
+        drop(queue);
+        self.start(SaveGuard);
+    }
+
+    fn start(self, guard: SaveGuard) {
+        self.call.start(move || {
+            let _deferral = self.deferral;
+            self.update.commit(guard)
+        });
+    }
+}
+
+struct SaveGuard;
+
+fn saves_lock() -> SaveGuard {
+    let queue = SAVES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queue = AVAILABLE
+        .wait_while(queue, |q| q.busy)
+        .unwrap_or_else(|e| e.into_inner());
+    queue.busy = true;
+    SaveGuard
+}
+
+impl Drop for SaveGuard {
+    fn drop(&mut self) {
+        let mut queue = SAVES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(next) = queue.pending.pop_front() {
+            drop(queue);
+            next.start(SaveGuard);
+        } else {
+            queue.busy = false;
+            AVAILABLE.notify_one();
+        }
+    }
 }
 
 /// Letters, digits, `-` and `_` stay, every other byte becomes `%XX`; never contains a dot.
@@ -371,11 +427,12 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
     display: Option<String>,
-    changes: Vec<(String, Option<Vec<u8>>)>,
+    changes: Vec<(String, Option<Arc<[u8]>>)>,
 }
 
 fn get<'a, T>(handle: *const T) -> Option<&'a T> {
@@ -448,8 +505,7 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 }
 
 impl Update {
-    fn submit(&self) -> HRESULT {
-        let _saves = saves_lock();
+    fn commit(&self, _saves: SaveGuard) -> HRESULT {
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -902,10 +958,10 @@ extern "win64" fn write_blob(
         return UPDATE_TOO_BIG;
     }
     let data = if size == 0 {
-        Vec::new()
+        Arc::default()
     } else {
         // SAFETY: the title passes `size` bytes.
-        unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
+        Arc::from(unsafe { std::slice::from_raw_parts(data, size) })
     };
     update.changes.push((name, Some(data)));
     S_OK
@@ -923,8 +979,24 @@ extern "win64" fn delete_blob(_: This, update: *mut Update, name: *const c_char)
 }
 
 extern "win64" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let identity = (&raw const SUBMIT).cast();
+    let Some(update) = get(update).cloned() else {
+        return xasync::finished(block, identity, E_INVALIDARG);
+    };
+    let Some(deferral) = pengvin_win32::psm::defer_exit() else {
+        return xasync::E_ABORT;
+    };
+    let call = match xasync::PendingCommit::begin(block, identity) {
+        Ok(call) => call,
+        Err(hr) => return hr,
+    };
+    PendingSave {
+        call,
+        update,
+        deferral,
+    }
+    .enqueue();
+    S_OK
 }
 extern "win64" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -1024,10 +1096,10 @@ mod tests {
             display: Some(display.into()),
             changes: changes
                 .iter()
-                .map(|(n, d)| (n.to_string(), d.map(|d| d.as_bytes().to_vec())))
+                .map(|(n, d)| (n.to_string(), d.map(|d| Arc::from(d.as_bytes()))))
                 .collect(),
         }
-        .submit()
+        .commit(saves_lock())
     }
 
     fn state(root: &Path) -> Option<(String, Vec<(String, String)>)> {
@@ -1174,10 +1246,10 @@ mod tests {
                 display: None,
                 changes: blobs
                     .iter()
-                    .map(|b| (b.to_string(), Some(format!("{container}:{b}").into_bytes())))
+                    .map(|b| (b.to_string(), Some(Arc::from(format!("{container}:{b}").as_bytes()))))
                     .collect(),
             };
-            assert_eq!(u.submit(), S_OK, "{container}");
+            assert_eq!(u.commit(saves_lock()), S_OK, "{container}");
         }
         let _saves = saves_lock();
         let names: Vec<String> = containers(dir.path()).into_iter().map(|c| c.0).collect();

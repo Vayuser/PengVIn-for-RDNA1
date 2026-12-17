@@ -1,11 +1,10 @@
 //! Completion stays in order: a status entry is written once every earlier request on its queue has finished, with the first failure since the previous entry.
 #![allow(non_snake_case)]
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::unix::fs::FileExt;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 
@@ -345,43 +344,6 @@ struct Lanes {
     clock: [u64; 3],
     now: u64,
     lane_now: [u64; 3],
-    done: (u64, u64, std::time::Duration),
-    refused: u64,
-    bcpack: (u64, std::time::Duration),
-    since: Option<std::time::Instant>,
-    batches: BatchStats,
-}
-
-#[derive(Default)]
-struct BatchStats {
-    submitted: u64,
-    completed: u64,
-    latency: [u64; 32],
-    oldest_max: std::time::Duration,
-    ahead: u64,
-    wakes: u64,
-    wakes_taken: u64,
-}
-
-fn latency_bucket(d: std::time::Duration) -> usize {
-    let us = d.as_micros().max(1) as u64;
-    (64 - us.leading_zeros() as usize).min(31)
-}
-
-fn latency_quantile(buckets: &[u64; 32], p: f64) -> u64 {
-    let total: u64 = buckets.iter().sum();
-    if total == 0 {
-        return 0;
-    }
-    let want = ((total as f64 * p).ceil() as u64).max(1);
-    let mut seen = 0;
-    for (i, &n) in buckets.iter().enumerate() {
-        seen += n;
-        if seen >= want {
-            return 1 << i;
-        }
-    }
-    1 << 31
 }
 
 struct Lane {
@@ -391,10 +353,10 @@ struct Lane {
     unsubmitted: Vec<Command>,
     reads: VecDeque<(u64, Read)>,
     statuses: VecDeque<(u64, Status)>,
-    status_submitted: VecDeque<std::time::Instant>,
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
+    waiting: bool,
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -409,6 +371,8 @@ struct Job {
     file: Option<FileRef>,
     staging: u64,
     into: Destination,
+    /// Prevents pager reuse of a title-memory address destination through lane completion.
+    destination: Option<destinations::Lease>,
 }
 
 // SAFETY: as for `Lane`.
@@ -463,11 +427,6 @@ fn scheduler() -> Option<&'static Scheduler> {
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
-                    done: Default::default(),
-                    refused: 0,
-                    bcpack: Default::default(),
-                    since: None,
-                    batches: BatchStats::default(),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -503,6 +462,25 @@ impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    fn wait_for_lane<'a>(
+        &self,
+        mut lanes: MutexGuard<'a, Lanes>,
+        id: u64,
+    ) -> MutexGuard<'a, Lanes> {
+        if let Some(lane) = lanes.lanes.get_mut(&id) {
+            lane.waiting = true;
+        }
+        self.finished.wait(lanes).unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn submit(&self, lanes: &mut Lanes, id: u64) {
+        match lanes.submit(id) {
+            0 => {}
+            1 => self.work.notify_one(),
+            _ => self.work.notify_all(),
+        }
+    }
 }
 
 static OPENED_FILES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
@@ -510,23 +488,15 @@ static OPENED_FILES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
 fn work(scheduler: &'static Scheduler) {
     pengvin_gpu::topology::pin_background_worker();
     let mut lanes = scheduler.lock();
-    let mut woken = false;
     loop {
-        let job = lanes.start();
-        if std::mem::take(&mut woken) {
-            lanes.batches.wakes_taken += u64::from(job.is_some());
-        }
-        let Some(mut job) = job else {
+        let Some(mut job) = lanes.start() else {
             lanes = scheduler
                 .work
                 .wait(lanes)
                 .unwrap_or_else(|e| e.into_inner());
-            lanes.batches.wakes += 1;
-            woken = true;
             continue;
         };
         drop(lanes);
-        let started = std::time::Instant::now();
         let asked = pengvin_probe::now();
         let reading = pengvin_probe::span!("streaming: a request");
         let result = run(&job.request, &job.into);
@@ -542,96 +512,46 @@ fn work(scheduler: &'static Scheduler) {
             }
         }
         drop(job.file.take());
+        pengvin_gpu::splash::loaded(u64::from(job.request.destination_size));
         // Before the status entry is written: a title that sees the status finds the buffer's consumer told.
         if let Destination::Buffer(held) = std::mem::replace(&mut job.into, Destination::Title) {
             held.landed(result.is_ok());
         }
         lanes = scheduler.lock();
-        lanes.finish(&job, result);
-        lanes.count(&job, started);
+        if lanes.finish(&job, result) {
+            scheduler.finished.notify_all();
+        }
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
-        scheduler.finished.notify_all();
+        if let Some(destination) = job.destination.take() {
+            drop(lanes);
+            drop(destination);
+            lanes = scheduler.lock();
+        }
     }
 }
 
 impl Lanes {
-    fn count(&mut self, job: &Job, started: std::time::Instant) {
-        let (requests, bytes, busy) = &mut self.done;
-        *requests += 1;
-        *bytes += u64::from(job.request.destination_size);
-        pengvin_gpu::splash::loaded(u64::from(job.request.destination_size));
-        *busy += started.elapsed();
-        if job.request.options & BCPACK != 0 {
-            self.bcpack.0 += u64::from(job.request.destination_size);
-            self.bcpack.1 += started.elapsed();
-        }
-        let oldest = self
-            .lanes
-            .values()
-            .filter_map(|l| l.status_submitted.front())
-            .map(|at| at.elapsed())
-            .max()
-            .unwrap_or_default();
-        self.batches.oldest_max = self.batches.oldest_max.max(oldest);
-        let since = *self.since.get_or_insert(started);
-        let elapsed = since.elapsed();
-        if elapsed.as_secs() >= 5 {
-            let b = std::mem::take(&mut self.batches);
-            let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
-            let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
-            let staging_allocs = STAGING_ALLOCS.swap(0, Ordering::Relaxed);
-            let staging_bytes = STAGING_BYTES.swap(0, Ordering::Relaxed);
-            let staging_ns = STAGING_NS.swap(0, Ordering::Relaxed);
-            let stage_s = stages::totals();
-            tracing::info!(
-                requests = *requests,
-                mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
-                busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
-                reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
-                zlib_workers = format_args!("{:.2}", stage_s[stages::ZLIB] / elapsed.as_secs_f64()),
-                bcpack_decode_workers = format_args!("{:.2}", stage_s[stages::BCPACK] / elapsed.as_secs_f64()),
-                landing_workers = format_args!("{:.2}", stage_s[stages::LAND] / elapsed.as_secs_f64()),
-                staging_allocations = staging_allocs,
-                staging_bytes,
-                staging_allocation_ns = staging_ns,
-                staging_waits = std::mem::take(&mut self.refused),
-                bcpack_mb = self.bcpack.0 / 1_000_000,
-                bcpack_workers =
-                    format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
-                waiting,
-                batches_submitted = b.submitted,
-                batches_completed = b.completed,
-                batch_p50_bucket_upper_us = latency_quantile(&b.latency, 0.5),
-                batch_p95_bucket_upper_us = latency_quantile(&b.latency, 0.95),
-                batch_max_bucket_upper_us = latency_quantile(&b.latency, 1.0),
-                oldest_batch_ms = oldest.as_millis() as u64,
-                oldest_batch_max_ms = b.oldest_max.as_millis() as u64,
-                reads_ahead_of_earlier = b.ahead,
-                worker_wakes = b.wakes,
-                worker_wakes_taken = b.wakes_taken,
-                "dstorage: last {:.1} s",
-                elapsed.as_secs_f64()
-            );
-            self.done = Default::default();
-            self.bcpack = Default::default();
-            self.since = None;
-        }
-    }
-
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
+        let (_, class, _, _, id) = self
+            .lanes
+            .iter()
+            .filter_map(|(&id, l)| {
+                Some((
+                    self.clock[l.class],
+                    l.class,
+                    l.clock,
+                    l.reads.front()?.0,
+                    id,
+                ))
+            })
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
         let staging = staging_bytes(&lane.reads.front()?.1.request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
-            self.refused += 1;
+            pengvin_probe::tally!("streaming: a request waits for staging room", staging);
             return None;
         }
         let (
@@ -640,6 +560,7 @@ impl Lanes {
                 request,
                 file,
                 into,
+                destination,
             },
         ) = lane.reads.pop_front()?;
         lane.running.insert(seq);
@@ -656,26 +577,26 @@ impl Lanes {
             file,
             staging,
             into,
+            destination,
         })
     }
 
-    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) -> bool {
         self.staged -= job.staging;
-        if let Some(lane) = self.lanes.get_mut(&job.lane) {
-            lane.running.remove(&job.seq);
-            let earlier_waiting = lane.reads.front().is_some_and(|r| r.0 < job.seq)
-                || lane.running.first().is_some_and(|&s| s < job.seq);
-            self.batches.ahead += u64::from(earlier_waiting);
-            if let Err(hr) = result {
-                lane.failures.insert(job.seq, hr);
-            }
-            lane.flush(&mut self.batches);
+        let Some(lane) = self.lanes.get_mut(&job.lane) else {
+            return false;
+        };
+        lane.running.remove(&job.seq);
+        if let Err(hr) = result {
+            lane.failures.insert(job.seq, hr);
         }
+        lane.flush();
+        std::mem::take(&mut lane.waiting)
     }
 
-    fn submit(&mut self, id: u64) {
+    fn submit(&mut self, id: u64) -> usize {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return 0;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -687,24 +608,22 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return 0;
         };
-        if lane.reads.is_empty() {
+        let before = lane.reads.len();
+        if before == 0 {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
                 Command::Read(read) => lane.reads.push_back((seq, read)),
-                Command::Status(status) => {
-                    lane.statuses.push_back((seq, status));
-                    lane.status_submitted.push_back(std::time::Instant::now());
-                    self.batches.submitted += 1;
-                }
+                Command::Status(status) => lane.statuses.push_back((seq, status)),
             }
         }
-        lane.flush(&mut self.batches);
+        lane.flush();
+        lane.reads.len() - before
     }
 }
 
@@ -717,10 +636,10 @@ impl Lane {
             unsubmitted: Vec::new(),
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
-            status_submitted: VecDeque::new(),
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
             closed: false,
+            waiting: false,
         }
     }
 
@@ -728,7 +647,7 @@ impl Lane {
         self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.running.len()
     }
 
-    fn flush(&mut self, batches: &mut BatchStats) {
+    fn flush(&mut self) {
         while let Some(&(seq, _)) = self.statuses.front() {
             let waiting = self.reads.front().map(|r| r.0);
             if waiting
@@ -741,10 +660,6 @@ impl Lane {
             let Some((_, status)) = self.statuses.pop_front() else {
                 return;
             };
-            if let Some(at) = self.status_submitted.pop_front() {
-                batches.completed += 1;
-                batches.latency[latency_bucket(at.elapsed())] += 1;
-            }
             let later = self.failures.split_off(&seq);
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
@@ -783,12 +698,8 @@ fn close_lane(id: u64) {
         std::mem::take(&mut lane.reads),
         std::mem::take(&mut lane.statuses),
     );
-    lane.status_submitted.clear();
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = scheduler.wait_for_lane(lanes, id);
     }
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
@@ -838,6 +749,8 @@ struct Read {
     request: Request,
     file: Option<FileRef>,
     into: Destination,
+    /// A title-memory address lease; read buffers use `into` and page lists need a separate contract.
+    destination: Option<destinations::Lease>,
 }
 
 /// A reference on a request's file held until the request ends: the console's last release waits for outstanding I/O, so a title may release a file it just enqueued reads of.
@@ -905,21 +818,57 @@ impl Status {
 
 extern "win64" fn enqueue_request(this: QueueRef, request: *const Request) {
     // SAFETY: the title passes its request (null tolerated).
-    let Some(&request) = (unsafe { request.as_ref() }) else {
+    let Some(&(mut request)) = (unsafe { request.as_ref() }) else {
         return;
     };
+    // NV05: a destination in the pager's window B is written at its window-A twin (the CPU view of
+    // the same pages), where its lease holds the hand-out.
+    if request.options & PAGE_DESTINATION == 0
+        && !request.destination.is_null()
+        && let Some(at) = destinations::pager_cpu_view(
+            request.destination as usize,
+            request.destination_size as usize,
+        )
+    {
+        request.destination = at as *mut c_void;
+    }
     let file = FileRef::of(&request);
-    let into = destination_of(&request);
+    let mut into = destination_of(&request);
+    let destination = match destination_lease(&request, &into) {
+        Ok(lease) => lease,
+        Err(()) => {
+            into = Destination::Refused;
+            None
+        }
+    };
     queue(
         this,
         Command::Read(Read {
             request,
             file,
             into,
+            destination,
         }),
     );
 }
 
+fn destination_lease(
+    request: &Request,
+    into: &Destination,
+) -> Result<Option<destinations::Lease>, ()> {
+    if request.options & PAGE_DESTINATION != 0
+        || request.destination.is_null()
+        || !matches!(into, Destination::Title)
+    {
+        return Ok(None);
+    }
+    destinations::Lease::address(
+        request.destination as usize,
+        request.destination_size as usize,
+    )
+}
+
+/// Where a request's destination lies: page destinations are title memory, without asking.
 fn destination_of(request: &Request) -> Destination {
     if request.options & PAGE_DESTINATION != 0 {
         return Destination::Title;
@@ -971,14 +920,10 @@ fn queue(this: QueueRef, command: Command) {
                 commands = lane.unsubmitted.len(),
                 "dstorage: a queue full of commands that are not submitted submits itself"
             );
-            lanes.submit(id);
-            scheduler.work.notify_all();
+            scheduler.submit(&mut lanes, id);
             continue;
         }
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = scheduler.wait_for_lane(lanes, id);
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
@@ -995,10 +940,11 @@ extern "win64" fn submit(this: QueueRef) {
         return;
     };
     let mut lanes = scheduler.lock();
-    let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
-    tracing::debug!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
-    scheduler.work.notify_all();
+    tracing::debug!(
+        commands = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len()),
+        "dstorage: submit"
+    );
+    scheduler.submit(&mut lanes, id);
 }
 
 /// Ends the queue whatever its reference count: unstarted work never completes. The title calls this, not `Release`.
@@ -1102,11 +1048,12 @@ fn execute_into(request: &Request, target: Target) -> Result<(), HRESULT> {
             };
             into_target(request, target, size, |out| {
                 let n = match tables {
-                    Some(tables) => stages::timed(stages::BCPACK, || {
+                    Some(tables) => {
+                        let _decoding = pengvin_probe::tally!("streaming: BCPack decodes");
                         bcpack::decode(bc, source, out, tables)
-                    })
-                    .map(|()| out.len())
-                        .map_err(|e| fail(INVALID_DATA, &e.to_string()))?,
+                            .map(|()| out.len())
+                            .map_err(|e| fail(INVALID_DATA, &e.to_string()))?
+                    }
                     None => {
                         let n = inflate(source, out).map_err(|hr| fail(hr, "zlib"))?;
                         // It did not give the title the bytes it asked for: the rest of the destination would be whatever was there.
@@ -1277,38 +1224,6 @@ fn read_source<'a>(request: &Request, read: &'a mut [u8]) -> Result<&'a [u8], HR
     Ok(read)
 }
 
-static READING: AtomicU64 = AtomicU64::new(0);
-
-mod stages {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    pub(super) const READ: usize = 0;
-    pub(super) const ZLIB: usize = 1;
-    pub(super) const BCPACK: usize = 2;
-    pub(super) const LAND: usize = 3;
-
-    static TOTAL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-
-    pub(super) fn add(stage: usize, ns: u64) {
-        TOTAL[stage].fetch_add(ns, Ordering::Relaxed);
-    }
-
-    pub(super) fn timed<T>(stage: usize, f: impl FnOnce() -> T) -> T {
-        let started = std::time::Instant::now();
-        let out = f();
-        add(stage, started.elapsed().as_nanos() as u64);
-        out
-    }
-
-    pub(super) fn totals() -> [f64; 4] {
-        TOTAL.each_ref().map(|t| t.swap(0, Ordering::Relaxed) as f64 / 1e9)
-    }
-}
-
-static STAGING_ALLOCS: AtomicU64 = AtomicU64::new(0);
-static STAGING_BYTES: AtomicU64 = AtomicU64::new(0);
-static STAGING_NS: AtomicU64 = AtomicU64::new(0);
-
 /// Each worker's buffers are kept from one request to the next and not zeroed again: bytes past what a request writes are an earlier request's, and nothing lands them.
 /// Over `CAP` they are allocated per request: the knee of the faults left against what the kept buffers hold (8 workers × 3 × `CAP`).
 mod buffers {
@@ -1341,12 +1256,8 @@ mod buffers {
 }
 
 fn zeroed_staging(len: usize) -> Vec<u8> {
-    let started = std::time::Instant::now();
-    let data = vec![0; len];
-    STAGING_ALLOCS.fetch_add(1, Ordering::Relaxed);
-    STAGING_BYTES.fetch_add(len as u64, Ordering::Relaxed);
-    STAGING_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    data
+    let _zeroing = pengvin_probe::tally!("streaming: a staging buffer is zeroed");
+    vec![0; len]
 }
 
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
@@ -1367,9 +1278,9 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let files = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .files;
-    let started = std::time::Instant::now();
+    let _reading = pengvin_probe::tally!("streaming: a file is read");
     let mut done = 0;
-    let result = loop {
+    loop {
         if done == out.len() {
             break Ok(());
         }
@@ -1387,10 +1298,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
                 break Err(from_win32(&error));
             }
         }
-    };
-    READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    stages::add(stages::READ, started.elapsed().as_nanos() as u64);
-    result
+    }
 }
 
 fn into_target(
@@ -1417,11 +1325,12 @@ fn into_buffer(
     }
     // SAFETY: the request's hold keeps `room` bytes at `at` writable, and written by nothing
     // else, until it has landed or is dropped (`read_buffers::Held`); `len <= room`.
-    let out = unsafe { std::slice::from_raw_parts_mut(at, len) };
-    let n = fill(out)?;
+    let hold = unsafe { std::slice::from_raw_parts_mut(at, room) };
+    let n = fill(&mut hold[..len])?;
     if n > len {
         return Err(E_INVALIDARG);
     }
+    hold[n..].fill(0);
     Ok(())
 }
 
@@ -1445,14 +1354,16 @@ fn land(
         if n > len {
             return Err(E_INVALIDARG);
         }
-        let landed = stages::timed(stages::LAND, || {
-            let landed = pengvin_gpu::texture_write(at as u64, &data[..n]);
+        let landed = {
+            let _landing = pengvin_probe::tally!("streaming: a request lands");
+            pengvin_gpu::texture_write(at as u64, &data[..n])
+        };
+        if landed {
+            // NV05: our images of the title's textures are at window B, the twin of A.
+            destinations::landed(at, n);
             #[cfg(test)]
-            if landed {
-                tests::landed_in_title(at, n);
-            }
-            landed
-        });
+            tests::landed_in_title(at, n);
+        }
         if !landed {
             tracing::warn!(at = format_args!("{at:#x}"), len, "dstorage: a destination's pages were unmapped during the write; its request fails");
             return Err(E_INVALIDARG);
@@ -1469,7 +1380,10 @@ fn land(
     // The list may change. Keep every backing we wrote until the last possible landing.
     let mut backing = Vec::new();
     for _ in 0..3 {
-        stages::timed(stages::LAND, || into_pages(&pages, offset, &data[..n], &mut backing))?;
+        {
+            let _landing = pengvin_probe::tally!("streaming: a request lands");
+            into_pages(&pages, offset, &data[..n], &mut backing)?;
+        }
         let now = read_list(list, offset, len);
         if now == pages || !super::xmem::pages_known(&now, offset, len) {
             break;
@@ -1946,11 +1860,6 @@ mod tests {
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
-            done: Default::default(),
-            refused: 0,
-            bcpack: Default::default(),
-            since: None,
-            batches: BatchStats::default(),
         }
     }
 
@@ -1963,7 +1872,89 @@ mod tests {
                 request: r,
                 file: None,
                 into: Destination::Title,
+                destination: None,
             }));
+    }
+
+    #[test]
+    fn only_title_memory_address_destinations_get_an_interval_lease() {
+        let at = 0x7ffe_0000_0000usize as *mut c_void;
+        let address = request(0, at, 4096, std::ptr::null(), 0, 0);
+        assert!(
+            destination_lease(&address, &Destination::Title)
+                .unwrap()
+                .is_some()
+        );
+        let pages = request(PAGE_DESTINATION, at, 4096, std::ptr::null(), 0, 0);
+        assert!(
+            destination_lease(&pages, &Destination::Title)
+                .unwrap()
+                .is_none()
+        );
+        let null = request(0, std::ptr::null_mut(), 4096, std::ptr::null(), 0, 0);
+        assert!(
+            destination_lease(&null, &Destination::Title)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            destination_lease(&address, &Destination::Refused)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_registered_pager_destination_holds_its_incarnation() {
+        let at = 0x7ffc_0000_0000usize;
+        let arena = std::sync::Arc::new(
+            super::pager_allocations::PagerAllocations::new(at..at + 65536).unwrap(),
+        );
+        let allocation = arena.publish(at..at + 4096).unwrap();
+        assert!(destinations::register_pager_allocations(arena.clone()));
+
+        let request = request(0, at as *mut c_void, 4096, std::ptr::null(), 0, 0);
+        let writer = destination_lease(&request, &Destination::Title)
+            .unwrap()
+            .unwrap();
+        assert!(!arena.retire(allocation, || panic!("an accepted request can still write")));
+        assert!(destination_lease(&request, &Destination::Title).is_err());
+        assert!(destinations::recycle_destination(at, 4096, || panic!("legacy gate")).is_none());
+
+        drop(writer);
+        assert!(arena.retire(allocation, || true));
+        assert!(destination_lease(&request, &Destination::Title).is_err());
+        let next = arena.publish(at..at + 4096).unwrap();
+        assert_ne!(allocation, next);
+        assert!(destination_lease(&request, &Destination::Title).unwrap().is_some());
+    }
+
+    #[test]
+    fn an_address_destination_stays_held_until_the_worker_releases_the_job() {
+        for (at, result) in [
+            (0x7fff_0000_0000usize, Ok(())),
+            (0x7fff_0000_1000usize, Err(E_INVALIDARG)),
+        ] {
+            let mut lanes = lanes(STAGING);
+            let mut lane = Lane::new(0, 64);
+            let request = request(0, at as *mut c_void, 4096, std::ptr::null(), 0, 0);
+            let destination = destination_lease(&request, &Destination::Title).unwrap();
+            lane.unsubmitted.push(Command::Read(Read {
+                request,
+                file: None,
+                into: Destination::Title,
+                destination,
+            }));
+            lanes.lanes.insert(0, lane);
+            lanes.submit(0);
+
+            let job = lanes.start().unwrap();
+            assert!(destinations::destination_in_flight(at, 4096));
+            lanes.finish(&job, result);
+            assert!(destinations::destination_in_flight(at, 4096), "{result:?}");
+            drop(job);
+            assert!(!destinations::destination_in_flight(at, 4096), "{result:?}");
+        }
     }
 
     #[test]
@@ -1998,37 +1989,26 @@ mod tests {
     }
 
     #[test]
-    fn zlib_then_bcpack() {
+    fn zlib_then_bcpack_decodes_both_block_formats() {
         with_test_tables();
-        let packed = compress_zlib(&BC4_STREAM);
-        let (_dir, file) = file_with(&packed);
-        let (queue, array) = (new_queue(0), status_array(1));
-        let mut out = [0u8; 16];
-        let options = ZLIB | 4 << 1;
-        let mut r = request(options, out.as_mut_ptr().cast(), 16, file, 0, packed.len());
-        r.intermediate_size = BC4_STREAM.len() as u32;
-        enqueue(queue, &r);
-        enqueue_status(queue, array, 0);
-        void(queue, 0x30);
-        assert_eq!(wait(array, 0), S_OK);
-        assert_eq!(out, bc4_blocks());
-    }
-
-    #[test]
-    fn zlib_then_bcpack_bc2() {
-        with_test_tables();
-        let packed = compress_zlib(&BC2_STREAM);
-        let (_dir, file) = file_with(&packed);
-        let (queue, array) = (new_queue(0), status_array(1));
-        let mut out = [0u8; 32];
-        let options = ZLIB | 2 << 1;
-        let mut r = request(options, out.as_mut_ptr().cast(), 32, file, 0, packed.len());
-        r.intermediate_size = BC2_STREAM.len() as u32;
-        enqueue(queue, &r);
-        enqueue_status(queue, array, 0);
-        void(queue, 0x30);
-        assert_eq!(wait(array, 0), S_OK);
-        assert_eq!(out, BC2_BLOCKS);
+        let bc4 = bc4_blocks();
+        for (format, stream, expected) in [
+            (4, BC4_STREAM.as_slice(), bc4.as_slice()),
+            (2, BC2_STREAM.as_slice(), BC2_BLOCKS.as_slice()),
+        ] {
+            let packed = compress_zlib(stream);
+            let (_dir, file) = file_with(&packed);
+            let (queue, array) = (new_queue(0), status_array(1));
+            let mut out = vec![0u8; expected.len()];
+            let options = ZLIB | format << 1;
+            let mut r = request(options, out.as_mut_ptr().cast(), out.len(), file, 0, packed.len());
+            r.intermediate_size = stream.len() as u32;
+            enqueue(queue, &r);
+            enqueue_status(queue, array, 0);
+            void(queue, 0x30);
+            assert_eq!(wait(array, 0), S_OK, "BC{format}");
+            assert_eq!(out, expected, "BC{format}");
+        }
     }
 
     const BC2_STREAM: [u8; 125] = [

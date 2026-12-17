@@ -94,7 +94,8 @@ pub(crate) fn slice_export(dll: &str, function: &str) -> Option<*const c_void> {
 
 fn resolve_via_slice(slice: pengvin_win32::Slice, dll: &str, function: &str) -> Option<(&'static str, *const c_void)> {
     use pengvin_win32::Slice;
-    let modules: &[(&'static str, fn(&str, &str) -> Option<usize>)] = match slice {
+    type Resolve = fn(&str, &str) -> Option<usize>;
+    let modules: &[(&'static str, Resolve)] = match slice {
         Slice::N02 => return resolve_n02(dll, function).map(|a| ("loader", a)),
         Slice::N03 => &[("winmem", pengvin_win32::winmem::resolve)],
         Slice::N04 => &[

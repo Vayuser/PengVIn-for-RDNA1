@@ -47,6 +47,21 @@ weather IDs and an airport waypoint documented by [Kerosene](https://github.com/
 and the story wallet inventory layout documented by
 [gta6-mod-sdk](https://github.com/KillianG/gta6-mod-sdk) and VISE.
 
+## Vignette and depth of field
+
+`apps/pengvin/src/vignette.rs` follows `crates/larp-hle/src/screenfx.rs` of
+freaky-larp (<https://gitlab.com/freaky-larp-group/freaky-larp>, GPL-3.0-or-later,
+commits `cf2a9b1` by `DrinkYourKoolAid` and `52af8ad` by `gamingwithhomie`):
+the call that builds the title's post-processing settings, the time-of-day
+values of the vignette and the screen gradient that are made to do nothing
+around it, and the requested vignettes that are dropped and put back. The
+addresses and indices were read again in build 1.0.2.1 before use.
+
+The depth of field's code patch (`depth_of_field` in
+`crates/pengvin-game/src/hooks/table.rs`) follows research on build 1.0.2.1
+shared by the `larp` community: the store of the mode in use that is left out
+so every reader of the mode treats depth of field as absent.
+
 ## Vesuvite and larp
 
 Parts of `crates/pengvin-gpu/src/vk/ngx.rs` (NGX constants, `repr(C)` Vulkan
@@ -64,6 +79,14 @@ note that the driver answers the per-feature extension queries with
 `FAIL_NotImplemented`, so `NVSDK_NGX_VULKAN_RequiredExtensions` supplies them.
 No NVIDIA SDK header, library, or snippet is
 included in this repository.
+
+`crates/pengvin-game/src/pager.rs` and `pager/` (the allocator of streamed memory
+that takes the title's pager's place) are adapted from `UMCEKO/vesuvite`
+`crates/larp-gpu/src/pager.rs` at `896443e`: the buddy allocator, the small
+pages, the budget counters and the release checks. The title's counters, the
+system and the storage queue sit behind the `Counters` and `Host` traits, the
+map is read into plain sizes by the caller, and the counters, breach reports
+and tests are rewritten.
 
 `crates/pengvin-win32/src/winsock.rs` is adapted in part from the same
 repository's `crates/larp-win32-linux/src/net_stub/winsock.rs` (revision
@@ -247,6 +270,35 @@ from the first vertex instead of computing them, and keeps a triangle with no co
 (the second triangle empty); integer and non-`vec4` outputs and merged clip and cull rows, which
 our translator never writes, are not taken.
 
+The retail render-phase hook in `crates/pengvin-game/src/hooks/render_phases.rs`,
+`crates/pengvin-game/src/hooks/table.rs` (`render_phases`), and
+`crates/pengvin-loader/src/render_phases.rs` (`frame_render_phase_invoke` at RVA `0x43C_3890` with
+its 7-byte prologue, the 32-bit phase id at offset `0x1C`, the 49 phase labels, and the
+thread-local active-phase detour) is adapted from upstream `larpcity/larp` (formerly
+`gamingwithhomie/larp`, <https://github.com/larpcity/larp>, GPL-3.0-or-later,
+`crates/larp-game/src/hooks.rs` and `apps/larp/src/hooks.rs` at revision `f7a5e70`, which builds on
+the initial import `85b5b41` / `1c2a608` and adds phase labels 36, 67, and 78 by
+`laranjeirajulianoo`).
+
+Modified for PengVIn (2026-12-12): enabled only under `dev.marks` rather than `larp_tracy::ON` or
+`LARP_CARD_TIMES`; verified through `RenderPhases::verify` apart from `Hooks::verify`; uses
+`extern "win64"`, an RAII `Scope` drop guard so nested scopes and unwinds restore the previous
+phase, binary search over the static label table instead of leaking 256 formatted strings, and an
+explicit `InstallError::WrittenButUnprotected` error when page reprotection fails after the write.
+
+## larp-villain
+
+`crates/pengvin-loader/src/first_person.rs` (first person as the View button's fourth step, by the
+title's own toggle, with its tests) is adapted from larp-villain
+(<https://github.com/Villain-GH/larp-villain>, author `villain`,
+`crates/larp-loader/src/first_person.rs` at revision `48d3a71`), licensed under GPL-3.0-or-later,
+the same license as this repository (see `LICENSE`).
+
+Modified for PengVIn (2026-12-10): switched by the setting `title.first_person` instead of
+`LARP_FIRST_PERSON`; the hook takes the title's calling convention on Linux (`win64`); a View press
+that asks nothing and the changes of the view state are logged. The camera menu's part is new
+here: its list filled in first person too, and first person an entry of the list's own.
+
 ## FAudio
 
 `crates/pengvin-hle/src/modules/audio/xaudio2/matrix.rs` is the default
@@ -277,8 +329,9 @@ misrepresented as being the original software.
 
 ## Splash picture
 
-`splash.png` is the project's own logo, made from `logo.jpg` in this repository
-(added in `6e9162f1`).
+`splash.svg` is the project's own logo, and `logo-light.svg` (the README's on a
+light page) is the same with dark lettering. The earlier `splash.png` and `logo.jpg`
+are in the history (`logo.jpg` added in `6e9162f1`).
 
 ## Cal Sans
 
@@ -390,6 +443,15 @@ they "wanted to open source my code so that you guys could pull whatever you
 want from it". The archives name no public repository and carry no license file
 for Hufflez's own code.
 
+## Bounded loads (Hufflez's translator)
+
+The straight-line shape of bounded title loads in
+`crates/pengvin-shader/src/spirv/{salu,mem,addresses}.rs` (read every dword at an
+address that cannot fault, then select what is in range) follows the
+translator in the same archives (`spv_mem_impl.h`, `load_guarded_u32`;
+`spv_mem_io.cpp`, `buf_load_partial_n`; `spv_mem_format.cpp`). No code
+is copied. Used with Hufflez's permission.
+
 ## Inter
 
 `crates/pengvin-gpu/src/hud/font.bin` holds glyphs of Inter rasterised as 8-bit
@@ -398,3 +460,25 @@ The license text is the SIL Open Font License 1.1 reproduced above under
 "Cal Sans"; it applies to these glyphs with this copyright notice:
 
 Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)
+
+## Inter and JetBrains Mono
+
+`pengvin gui` embeds the Inter typeface (<https://github.com/rsms/inter>, release 4.1) and JetBrains Mono
+(<https://github.com/JetBrains/JetBrainsMono>, release 2.304), both under the SIL Open Font License 1.1. Their
+licence texts are next to the fonts, in `crates/pengvin-gui/assets/fonts/inter/OFL.txt` and
+`crates/pengvin-gui/assets/fonts/jetbrains-mono/OFL.txt`.
+
+## SDL game controller mappings
+
+`config/gamecontrollerdb.txt` is the Linux lines of the community SDL game controller database
+(<https://github.com/mdqinc/SDL_GameControllerDB>, `gamecontrollerdb.txt`, zlib), read by
+`crates/pengvin-hle/src/modules/gameinput/sdl_map.rs` for pads on hid-generic. Its licence is at the head of the file.
+
+Copyright (C) 1997-2025 Sam Lantinga <slouken@libsdl.org>
+
+`crates/pengvin-hle/src/modules/gameinput/sdl_map.rs` also carries the vendor and product ids SDL's controller list
+(`src/joystick/controller_list.h`, <https://github.com/libsdl-org/SDL>, zlib) types as PlayStation controllers, for
+those pads' prompts; its numbering of a Linux pad's buttons, hats and axes follows SDL's
+`src/joystick/linux/SDL_sysjoystick.c`.
+
+Copyright (C) Valve Corporation

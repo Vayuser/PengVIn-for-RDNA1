@@ -10,64 +10,69 @@ use super::{HostGfx, MeshTopology, ShaderOptions, ShaderStage, Target, translate
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 
-fn words_to_bytes(words: &[u32]) -> Vec<u8> {
+pub(super) fn words_to_bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
-fn assert_spirv_valid(bytes: &[u8]) {
-    let mut child = match Command::new("spirv-val")
-        .args(["--target-env", "vulkan1.3", "-"])
+pub(super) fn validate_spirv(bytes: &[u8], target: &str) -> Result<(), String> {
+    let mut child = Command::new("spirv-val")
+        .args(["--target-env", target, "-"])
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-    {
-        Ok(c) => c,
-        Err(_) => return, // spirv-val not installed on host
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(bytes).unwrap();
-    }
+        .expect("spirv-val is required for shader validation");
+    let write = child.stdin.take().unwrap().write_all(bytes);
     let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "spirv-val failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+    }
+    write.map_err(|err| err.to_string())
+}
+
+#[track_caller]
+pub(super) fn assert_spirv_valid(bytes: &[u8]) {
+    validate_spirv(bytes, "vulkan1.3").expect("spirv-val");
+}
+
+pub(super) fn instructions(words: &[u32]) -> impl Iterator<Item = &[u32]> {
+    let mut rest = &words[5..];
+    std::iter::from_fn(move || {
+        let len = (*rest.first()? >> 16) as usize;
+        assert!(len > 0 && len <= rest.len(), "malformed SPIR-V instruction");
+        let (inst, tail) = rest.split_at(len);
+        rest = tail;
+        Some(inst)
+    })
+}
+
+pub(super) fn spirv_ops(words: &[u32]) -> impl Iterator<Item = (u32, &[u32])> {
+    instructions(words).map(|w| (w[0] & 0xffff, &w[1..]))
+}
+
+pub(super) fn spirv_insts(words: &[u32]) -> Vec<(u32, &[u32])> {
+    spirv_ops(words).collect()
+}
+
+pub(super) fn count_op(words: &[u32], opcode: u32) -> usize {
+    spirv_ops(words).filter(|&(op, _)| op == opcode).count()
+}
+
+fn named_id(words: &[u32], opcode: u32, name: &str) -> Option<u32> {
+    spirv_ops(words).find_map(|(op, args)| {
+        if op != opcode || args.len() < 2 {
+            return None;
+        }
+        let bytes = args[1..].iter().flat_map(|w| w.to_le_bytes()).take_while(|&b| b != 0);
+        bytes.eq(name.bytes()).then_some(args[0])
+    })
 }
 
 fn find_ext_inst_word_counts(words: &[u32], ext_name: &str) -> Vec<(u32, usize)> {
-    let mut i = 5usize;
-    let mut ext_id = None;
-    let mut hits = Vec::new();
-    while i < words.len() {
-        let wc = (words[i] >> 16) as usize;
-        let op = words[i] & 0xFFFF;
-        assert!(wc >= 1 && i + wc <= words.len());
-        if op == OP_EXT_INST_IMPORT && wc >= 3 {
-            let id = words[i + 1];
-            let mut s_bytes = Vec::new();
-            for &w in &words[i + 2..i + wc] {
-                for b in w.to_le_bytes() {
-                    if b == 0 {
-                        break;
-                    }
-                    s_bytes.push(b);
-                }
-            }
-            if String::from_utf8_lossy(&s_bytes) == ext_name {
-                ext_id = Some(id);
-            }
-        } else if op == OP_EXT_INST
-            && let Some(eid) = ext_id
-            && wc >= 5
-            && words[i + 3] == eid
-        {
-            hits.push((words[i + 4], wc));
-        }
-        i += wc;
-    }
-    hits
+    let Some(id) = named_id(words, OP_EXT_INST_IMPORT, ext_name) else { return Vec::new() };
+    spirv_ops(words)
+        .filter(|(op, args)| *op == OP_EXT_INST && args.len() >= 4 && args[2] == id)
+        .map(|(_, args)| (args[3], args.len() + 1))
+        .collect()
 }
 
 #[test]
@@ -198,18 +203,14 @@ fn a_reserved_buffer_format_is_not_32_32_32_32_float_on_the_card() {
     assert!(shader.uses_raw_desc, "the accesses are on the card");
     let mut constants = HashMap::new();
     let mut tables = Vec::new();
-    let mut i = 5;
-    while i < shader.words.len() {
-        let n = (shader.words[i] >> 16) as usize;
-        let w = &shader.words[i..i + n];
-        match w[0] & 0xffff {
-            OP_CONSTANT if n == 4 => {
-                constants.insert(w[2], w[3]);
+    for (op, args) in spirv_ops(&shader.words) {
+        match op {
+            OP_CONSTANT if args.len() == 3 => {
+                constants.insert(args[1], args[2]);
             }
-            OP_CONSTANT_COMPOSITE => tables.push(w[3..].iter().map(|id| constants.get(id).copied()).collect::<Vec<_>>()),
+            OP_CONSTANT_COMPOSITE => tables.push(args[2..].iter().map(|id| constants.get(id).copied()).collect::<Vec<_>>()),
             _ => {}
         }
-        i += n;
     }
     // Dynamic typed native accesses decode format metadata in scalar ALU rather than emitting a
     // 79-entry rodata LUT (whose 4-SGPR descriptor would stay live across the entire shader).
@@ -370,30 +371,14 @@ fn check_formatted_mtbuf_guard(format: u32) {
     let mut full_element_ids = Vec::new();
     let mut full_end_ids = Vec::new();
     let mut full_element_guard_checks = 0;
-    let mut i = 5;
-    while i < compiled.words.len() {
-        let count = (compiled.words[i] >> 16) as usize;
-        let opcode = compiled.words[i] & 0xffff;
-        assert!(count > 0 && i + count <= compiled.words.len());
-        if opcode == OP_CONSTANT && count == 4 {
-            constants.insert(compiled.words[i + 2], compiled.words[i + 3]);
-        } else if opcode == OP_SELECT
-            && count == 6
-            && constants.get(&compiled.words[i + 4]) == Some(&16)
-        {
-            full_element_ids.push(compiled.words[i + 2]);
-        } else if opcode == OP_I_SUB
-            && count == 5
-            && full_element_ids.contains(&compiled.words[i + 4])
-        {
-            full_end_ids.push(compiled.words[i + 2]);
-        } else if opcode == OP_U_LESS_THAN_EQUAL
-            && count == 5
-            && full_end_ids.contains(&compiled.words[i + 4])
-        {
-            full_element_guard_checks += 1;
+    for (op, args) in spirv_ops(&compiled.words) {
+        match (op, args) {
+            (OP_CONSTANT, [_, id, value]) => { constants.insert(*id, *value); }
+            (OP_SELECT, [_, id, _, size, _]) if constants.get(size) == Some(&16) => full_element_ids.push(*id),
+            (OP_I_SUB, [_, id, _, size]) if full_element_ids.contains(size) => full_end_ids.push(*id),
+            (OP_U_LESS_THAN_EQUAL, [_, _, _, end]) if full_end_ids.contains(end) => full_element_guard_checks += 1,
+            _ => {}
         }
-        i += count;
     }
     assert_eq!(full_element_guard_checks, 2, "load and store guards must subtract the full 16-byte size from the limit");
 }
@@ -612,6 +597,50 @@ fn pixel_shader_interp_wqm_demote_and_compr_export_validates() {
 }
 
 #[test]
+fn dual_source_blend_puts_the_second_export_at_location_0_index_1() {
+    let code = words_to_bytes(&[
+        0xf800_000f, 0x0302_0302, // exp mrt0 v2, v3, v2, v3
+        0xf800_181f, 0x0504_0504, // exp mrt1 v4, v5, v4, v5 done vm
+        S_ENDPGM,
+    ]);
+    let decorations = |dual: bool| {
+        let opts = ShaderOptions {
+            stage: ShaderStage::Pixel,
+            ps_dual_source: dual,
+            ps_col_format: 0x44,
+            ps_shader_mask: if dual { 0xf0 } else { 0xff },
+            ..ShaderOptions::default()
+        };
+        let out = translate_gfx10_to_spirv(&code, &opts).unwrap();
+        assert_spirv_valid(&out.as_bytes());
+        let insts = spirv_insts(&out.words);
+        let of = |dec: u32| -> BTreeSet<(u32, u32)> {
+            insts.iter().filter(|&&(op, a)| op == OP_DECORATE && a[1] == dec).map(|&(_, a)| (a[0], a[2])).collect()
+        };
+        let locations = of(DEC_LOCATION);
+        let indices: HashMap<_, _> = of(DEC_INDEX).into_iter().collect();
+        if dual {
+            let stores: Vec<_> = insts.iter().filter_map(|&(op, a)| {
+                (op == OP_STORE).then(|| indices.get(&a[0]).copied()).flatten()
+            }).collect();
+            assert_eq!(stores, [0, 1]);
+        }
+        (locations, indices)
+    };
+
+    let (locations, indices) = decorations(true);
+    assert_eq!(locations.len(), 2);
+    assert!(locations.iter().all(|&(_, loc)| loc == 0));
+    assert_eq!(indices.len(), 2);
+
+    let (locations, indices) = decorations(false);
+    let mut plain: Vec<u32> = locations.iter().map(|&(_, loc)| loc).collect();
+    plain.sort_unstable();
+    assert_eq!(plain, vec![0, 1], "without dual-source blending each export keeps its own location");
+    assert!(indices.is_empty());
+}
+
+#[test]
 fn per_vertex_interpolation_uses_one_barycentric_builtin_per_family() {
     let code = words_to_bytes(&[
         0xc810_0000, 0xc811_0001, // attr0.x with the first interpolation set
@@ -674,13 +703,33 @@ fn half_pixel_interp_uses_packed_vertices_only_when_p2_rounds_locally() {
             },
             ..ShaderOptions::default()
         };
-        let out = translate_gfx10_to_spirv(&code(first, second), &opts).unwrap();
+        let code = code(first, second);
+        let out = translate_gfx10_to_spirv(&code, &opts).unwrap();
+        assert_eq!(super::rect_interpolates_all(&code, &opts), !per_vertex);
         assert_spirv_valid(&out.as_bytes());
         let insts = spirv_insts(&out.words);
         assert_eq!(insts.iter().any(|&(op, a)| op == OP_DECORATE && a[1] == DEC_PER_VERTEX_KHR), per_vertex);
         assert_eq!(insts.iter().any(|&(op, a)| op == OP_CAPABILITY && a[0] == CAP_STORAGE_INPUT_OUTPUT_16), !per_vertex);
         assert_eq!(insts.iter().any(|&(op, a)| op == OP_EXECUTION_MODE && a[1] == EXEC_MODE_ROUNDING_MODE_RTZ), execution_rtz);
     }
+}
+
+#[test]
+fn a_flat_read_among_interpolated_halves_needs_a_rectangle_copy() {
+    let code = words_to_bytes(&[
+        0xd742_0002, 0x0202_0000, 0xd75a_0002, 0x040a_0200, // attr0.x, linear center
+        0xc80e_0102, // v_interp_mov_f32 v3, p0, attr0.y
+        0xf800_180f, 0x0302_0302, S_ENDPGM,
+    ]);
+    let opts = ShaderOptions {
+        stage: ShaderStage::Pixel,
+        ps_input_addr: 1 << 5,
+        ps_input_cntl: vec![crate::native::PS_INPUT_FP16],
+        ..ShaderOptions::default()
+    };
+    let out = translate_gfx10_to_spirv(&code, &opts).unwrap();
+    assert_eq!(super::rect_gs::pixel_reads(&out.words).unwrap().copy, [0]);
+    assert!(!super::rect_interpolates_all(&code, &opts));
 }
 
 #[test]
@@ -765,14 +814,14 @@ fn region_keeps_scalar_vccz_read_after_vector_compare() {
         S_ENDPGM,
     ];
     let insts = crate::gfx10::decode(&words_to_bytes(&words)).unwrap();
-    let plan = super::execflow::plan_region(&insts, 0, false, false, false, false).unwrap();
+    let plan = super::execflow::plan_region(&insts, 0, false, false, false, false, false).unwrap();
     assert_eq!(plan.end, 1, "VCCZ must wait for the vector compare");
     assert!(plan.hoisted.is_empty());
 
     let mut control = words;
     control[1] = 0xBE87_0380; // s_mov_b32 s7, 0: independent of VCC
     let insts = crate::gfx10::decode(&words_to_bytes(&control)).unwrap();
-    let plan = super::execflow::plan_region(&insts, 0, false, false, false, false).unwrap();
+    let plan = super::execflow::plan_region(&insts, 0, false, false, false, false, false).unwrap();
     assert_eq!(plan.hoisted, [1]);
 }
 
@@ -812,19 +861,6 @@ fn raw_desc_t_sharp_is_moved_back_to_the_host_s_bits_only_on_gfx12() {
     assert_ne!(new_t, old_t, "GFX12's T# comes back from the console's mip range bits (#419)");
     // Control, the S# is converted for GFX12: the comparison sees a conversion.
     assert_ne!(new_s, old_s, "a literal S# is converted per generation");
-}
-
-fn spirv_insts(words: &[u32]) -> Vec<(u32, &[u32])> {
-    let mut out = Vec::new();
-    let mut i = 5usize;
-    while i < words.len() {
-        let wc = (words[i] >> 16) as usize;
-        let op = words[i] & 0xFFFF;
-        assert!(wc >= 1 && i + wc <= words.len());
-        out.push((op, &words[i + 1..i + wc]));
-        i += wc;
-    }
-    out
 }
 
 #[test]
@@ -1511,7 +1547,7 @@ fn half_rounding_changes_stay_between_vector_conversions() {
         assert_eq!(insts[0].name(), Some("v_cvt_f16_f32"));
         assert_eq!(insts[1].name(), Some(writer));
         assert_eq!(insts[2].name(), Some("v_cvt_f16_f32"));
-        let plan = super::execflow::plan_region(&insts, 0, false, false, false, false).unwrap();
+        let plan = super::execflow::plan_region(&insts, 0, false, false, false, false, false).unwrap();
         if writer == "s_mov_b32" {
             assert_eq!(plan.hoisted, [1]);
         } else {
@@ -1628,6 +1664,51 @@ fn packed_image_lod_queries_unpack_each_coordinate_pair() {
 }
 
 #[test]
+fn the_harness_rounds_a_half_interpolation_as_the_reference_does() {
+    // RADV's PackHalf2x16 rounds toward zero, as the lane-0 evaluator's does: a harness that leaned on it
+    // differed from the reference by one bit in 1446 of the title's pixel programs on an RX 7900 XTX.
+    use crate::harness::instructions::{Reference, Runs, Start};
+    use crate::harness::{PUSH_BUDGET, PUSH_DWORDS, PUSH_IN, PUSH_OUT};
+    use Arg::{Code, Lit, V};
+    const IN: u64 = 0x1000_0000;
+    const OUT: u64 = 0x3000_0000;
+    let mut wrong = Vec::new();
+    for (float_mode, rounding) in [(0xC0, "nearest"), (0xCC, "toward zero")] {
+        for coord in [0x3e80_0000u32, 0x3f00_0000, 0x3f40_0000, 0x3f80_0000, 0x4000_0000, 0x4040_0000, 0xbf00_0000, 0x3dcc_cccd] {
+            for high in [false, true] {
+                let body = program(&[
+                    assemble("v_mov_b32", Some(V(1)), &[Lit(coord)], Mods::default()).unwrap(),
+                    assemble("v_mov_b32", Some(V(2)), &[Lit(0x3c00)], Mods::default()).unwrap(),
+                    assemble("v_mov_b32", Some(V(4)), &[Lit(0x5555_aaaa)], Mods::default()).unwrap(),
+                    assemble("v_interp_p2_f16", Some(V(4)), &[Code(0x2), V(1), V(2)], Mods { opsel: if high { 8 } else { 0 }, ..Mods::default() }).unwrap(),
+                ]);
+                let want = Reference.run(&body, &Start { float_mode, ..Start::default() }).unwrap().v[4][0];
+                let opts = ShaderOptions {
+                    stage: ShaderStage::Compute, wave64: true, vgprs: 16, workgroup_size: [64, 1, 1], float_mode,
+                    harness: Some(Mode { trace: false, block: None, loads: None }), ..ShaderOptions::default()
+                };
+                let compiled = translate_gfx10_to_spirv(&body, &opts).unwrap();
+                assert_spirv_valid(&compiled.as_bytes());
+                let layout = crate::harness::Layout::of(&crate::gfx10::exec::Program::new(&body, true).unwrap().with_vgprs(16));
+                let mut push = vec![0u32; PUSH_DWORDS as usize];
+                push[PUSH_IN as usize] = IN as u32;
+                push[PUSH_OUT as usize] = OUT as u32;
+                push[PUSH_BUDGET as usize] = 1 << 20;
+                // exec, the first sgprs of the input, all on.
+                let mut mem: HashMap<u64, u32> = (0..layout.in_dwords() as u64).map(|i| (IN + 4 * i, if i < 2 { u32::MAX } else { 0 })).collect();
+                eval_spirv_lane0_traced_with_push(&compiled.words, &push, &mut mem);
+                let at = layout.sgprs.len() + 1 + layout.vgprs.iter().position(|&r| r == 4).unwrap();
+                let got = mem[&(OUT + 4 * at as u64)];
+                if got != want {
+                    wrong.push(format!("{rounding} coord {coord:#010x} high {high}: {got:#010x}, interpreter {want:#010x}"));
+                }
+            }
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+#[test]
 fn explicit_mixed_half_fma_requires_driver_support() {
     use Arg::V;
     let code = program(&[
@@ -1697,8 +1778,8 @@ fn turns_are_radvs_instructions_only_where_the_hosts_compiler_has_them() {
         find_ext_inst_word_counts(&native.words, RADV_ALU_EXT_NAME),
         [(RADV_ALU_SIN_TURNS, 6), (RADV_ALU_COS_TURNS, 6), (RADV_ALU_SIN_TURNS, 6), (RADV_ALU_COS_TURNS, 6)]
     );
-    // Without them each is 64-bit arithmetic on an angle rounded to its whole turns once, to
-    // subtract them, through no `Sin` or `Cos` of the host's, and nothing of it is contracted.
+    // Without them each is 32-bit double-single arithmetic on an angle rounded to its whole turns
+    // once, to subtract them, through no `Sin` or `Cos` of the host's, and nothing of it is contracted.
     let lowered = translate_gfx10_to_spirv(&code, &ShaderOptions { target: Target { turns: false, ..opts.target }, ..opts.clone() }).unwrap();
     assert!(find_ext_inst_word_counts(&lowered.words, RADV_ALU_EXT_NAME).is_empty());
     let host = find_ext_inst_word_counts(&lowered.words, "GLSL.std.450");
@@ -1706,7 +1787,9 @@ fn turns_are_radvs_instructions_only_where_the_hosts_compiler_has_them() {
     assert_eq!((count(GLSL_ROUND_EVEN), count(GLSL_SIN), count(GLSL_COS)), (4, 0, 0));
     let plain = translate_gfx10_to_spirv(&program(&[]), &ShaderOptions { target: Target { turns: false, ..opts.target }, ..opts }).unwrap();
     let insts = |words: &[u32], which: &[u32]| spirv_insts(words).iter().filter(|(op, _)| which.contains(op)).count();
-    let arithmetic = insts(&lowered.words, &[OP_F_ADD, OP_F_SUB, OP_F_MUL, OP_F_CONVERT]) - insts(&plain.words, &[OP_F_ADD, OP_F_SUB, OP_F_MUL, OP_F_CONVERT]);
+    let arithmetic = insts(&lowered.words, &[OP_F_ADD, OP_F_SUB, OP_F_MUL, OP_F_CONVERT])
+        - insts(&plain.words, &[OP_F_ADD, OP_F_SUB, OP_F_MUL, OP_F_CONVERT])
+        + count(GLSL_FMA);
     let uncontracted = |words: &[u32]| spirv_insts(words).iter().filter(|(op, operands)| *op == OP_DECORATE && operands[1] == DEC_NO_CONTRACTION).count();
     assert_eq!(uncontracted(&lowered.words) - uncontracted(&plain.words), arithmetic);
     assert_spirv_valid(&lowered.as_bytes());
@@ -1809,26 +1892,30 @@ fn native_rtz_interpolation_keeps_nearest_subtraction_local() {
     assert!(!execution(&cfg, 0xc0, true).0);
 }
 
-/// SPIR-V ids as keys, hashed as themselves: the evaluator looks one up for every operand, and
-/// the default hasher made it the slowest part of the suite.
-#[derive(Default)]
-struct IdHash(u64);
+#[derive(Clone)]
+struct Ids<T>(Vec<Option<T>>);
 
-impl std::hash::Hasher for IdHash {
-    fn finish(&self) -> u64 {
-        self.0
+impl<T> Ids<T> {
+    fn new(bound: u32) -> Self where T: Clone {
+        Self(vec![None; bound as usize])
     }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = self.0.rotate_left(8) ^ u64::from(b);
-        }
+
+    fn insert(&mut self, id: u32, value: T) {
+        self.0[id as usize] = Some(value);
     }
-    fn write_u32(&mut self, id: u32) {
-        self.0 = u64::from(id);
+
+    fn get(&self, id: &u32) -> Option<&T> {
+        self.0[*id as usize].as_ref()
     }
 }
 
-type Ids<T> = HashMap<u32, T, std::hash::BuildHasherDefault<IdHash>>;
+impl<T> std::ops::Index<&u32> for Ids<T> {
+    type Output = T;
+
+    fn index(&self, id: &u32) -> &T {
+        self.get(id).unwrap_or_else(|| panic!("undefined SPIR-V id {id}"))
+    }
+}
 
 /// One component of a value in `eval_spirv_lane0`: its bits, and whether the host may give other
 /// bits for it. That is a result SPIR-V leaves undefined (a shift by the width or more, a float
@@ -1887,19 +1974,26 @@ fn eval_spirv_lane0_traced(words: &[u32], mem: &mut HashMap<u64, u32>) -> BTreeS
     eval_spirv_lane0_traced_with_push(words, &[], mem)
 }
 
+thread_local! {
+    /// The size of the title's space in the evaluated module's globals; 0 where a test has none.
+    static EVAL_SPACE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The physical loads the evaluator makes, address and bytes, where a test asks for them.
+    static EVAL_LOADS: std::cell::RefCell<Option<Vec<(u64, u64)>>> = const { std::cell::RefCell::new(None) };
+}
+
 fn eval_spirv_lane0_traced_with_push(words: &[u32], push: &[u32], mem: &mut HashMap<u64, u32>) -> BTreeSet<u64> {
     let insts = spirv_insts(words);
-    let mut types: Ids<Ty> = Ids::default();
-    let mut ty_of: Ids<u32> = Ids::default();
-    let mut vals: Ids<Vec<Lane0>> = Ids::default();
-    let mut global_vars: Ids<u32> = Ids::default();
-    let mut global_inits: Ids<u32> = Ids::default();
-    let mut classes: Ids<u32> = Ids::default();
+    let mut types: Ids<Ty> = Ids::new(words[3]);
+    let mut ty_of: Ids<u32> = Ids::new(words[3]);
+    let mut vals: Ids<Vec<Lane0>> = Ids::new(words[3]);
+    let mut global_vars: HashMap<u32, u32> = HashMap::new();
+    let mut global_inits: HashMap<u32, u32> = HashMap::new();
+    let mut classes: HashMap<u32, u32> = HashMap::new();
     let mut glsl = None;
     let mut raw_desc = None;
     let mut fn_start = None;
     let mut fn_end = None;
-    let mut functions: Ids<usize> = Ids::default();
+    let mut functions: HashMap<u32, usize> = HashMap::new();
     let mut entry = None;
     let def = |bits: u64| Lane0::new(bits, false);
     let mut rtz_widths: BTreeSet<u32> = BTreeSet::new();
@@ -1955,7 +2049,7 @@ fn eval_spirv_lane0_traced_with_push(words: &[u32], push: &[u32], mem: &mut Hash
                 ty_of.insert(a[1], a[0]);
             }
             OP_CONSTANT_COMPOSITE => {
-                let parts = a[2..].iter().flat_map(|id| vals[id].clone()).collect();
+                let parts = a[2..].iter().flat_map(|id| vals[id].iter().copied()).collect();
                 vals.insert(a[1], parts);
                 ty_of.insert(a[1], a[0]);
             }
@@ -2018,7 +2112,7 @@ fn eval_spirv_lane0_traced_with_push(words: &[u32], push: &[u32], mem: &mut Hash
 
     let _ = (fn_start.expect("entry function"), fn_end.expect("function end"));
     let body = &insts[..];
-    let mut labels: Ids<usize> = Ids::default();
+    let mut labels: HashMap<u32, usize> = HashMap::new();
     for (idx, &(op, a)) in body.iter().enumerate() {
         if op == OP_LABEL {
             labels.insert(a[0], idx);
@@ -2030,11 +2124,12 @@ fn eval_spirv_lane0_traced_with_push(words: &[u32], push: &[u32], mem: &mut Hash
         Local { var: u32, at: usize, ty: u32 },
         Phys { addr: u64, ty: u32 },
         Push(usize),
+        Globals(u64),
         Input,
     }
 
-    let mut locals: Ids<Vec<Lane0>> = Ids::default();
-    let mut ptrs: Ids<Ptr> = Ids::default();
+    let mut locals: HashMap<u32, Vec<Lane0>> = HashMap::new();
+    let mut ptrs: Ids<Ptr> = Ids::new(words[3]);
     for (&id, &ptr_ty) in &global_vars {
         let Ty::Pointer(pointee) = types[&ptr_ty] else { panic!("variable of no pointer type") };
         if matches!(classes[&ptr_ty], SC_WORKGROUP | SC_PRIVATE) {
@@ -2043,6 +2138,8 @@ fn eval_spirv_lane0_traced_with_push(words: &[u32], push: &[u32], mem: &mut Hash
             ptrs.insert(id, Ptr::Local { var: id, at: 0, ty: pointee });
         } else if classes[&ptr_ty] == SC_PUSH_CONSTANT {
             ptrs.insert(id, Ptr::Push(0));
+        } else if classes[&ptr_ty] == SC_UNIFORM {
+            ptrs.insert(id, Ptr::Globals(0));
         } else {
             ptrs.insert(id, Ptr::Input);
         }
@@ -2054,8 +2151,15 @@ fn eval_spirv_lane0_traced_with_push(words: &[u32], push: &[u32], mem: &mut Hash
     let mut prev_label = 0u32;
     let mut steps = 0usize;
 
+    // Without an arena, a load nobody mapped is a fault. An arena answers at every address, with
+    // bytes the test did not choose: they are undefined.
+    let mapped = |mem: &HashMap<u64, u32>, at: u64| mem.contains_key(&(at & !3));
     let read_byte = |mem: &HashMap<u64, u32>, at: u64| -> u8 {
-        let word = mem.get(&(at & !3)).unwrap_or_else(|| panic!("unmapped phys load at {at:#x}"));
+        let word = match mem.get(&(at & !3)) {
+            Some(&word) => word,
+            None if EVAL_SPACE.get() != 0 => 0x5ca1_ab1e,
+            None => panic!("unmapped phys load at {at:#x}"),
+        };
         (word >> (8 * (at & 3))) as u8
     };
 
@@ -2085,9 +2189,13 @@ fn eval_spirv_lane0_traced_with_push(words: &[u32], push: &[u32], mem: &mut Hash
                 .collect()
         };
         let rw = |id: u32| bits_of(&types, id);
-        let result = |vals: &mut Ids<Vec<Lane0>>, ty_of: &mut Ids<u32>, r: Vec<Lane0>| {
-            let w = bits_of(&types, a[0]);
-            vals.insert(a[1], r.into_iter().map(|c| Lane0 { bits: c.bits & mask(w), unknown_bits: c.unknown_bits & mask(w) }).collect());
+        let result = |vals: &mut Ids<Vec<Lane0>>, ty_of: &mut Ids<u32>, mut r: Vec<Lane0>| {
+            let keep = mask(bits_of(&types, a[0]));
+            for c in &mut r {
+                c.bits &= keep;
+                c.unknown_bits &= keep;
+            }
+            vals.insert(a[1], r);
             ty_of.insert(a[1], a[0]);
         };
         match op {
@@ -2127,6 +2235,7 @@ fn eval_spirv_lane0_traced_with_push(words: &[u32], push: &[u32], mem: &mut Hash
                             other => panic!("access chain into physical {other:?} by {}", i.bits),
                         },
                         Ptr::Push(at) => Ptr::Push(at + i.bits as usize),
+                        Ptr::Globals(_) => Ptr::Globals(i.bits),
                         Ptr::Input => Ptr::Input,
                     };
                 }
@@ -2145,16 +2254,19 @@ fn eval_spirv_lane0_traced_with_push(words: &[u32], push: &[u32], mem: &mut Hash
                     Ptr::Local { var, at, .. } => locals[&var][at..at + n].to_vec(),
                     Ptr::Phys { addr, .. } => {
                         let bytes = (rw(a[0]) / 8) as u64;
+                        EVAL_LOADS.with_borrow_mut(|loads| loads.iter_mut().for_each(|l| l.push((addr, bytes * n as u64))));
                         (0..n as u64)
                             .map(|k| {
                                 let first = addr + k * bytes;
                                 let bits = (0..bytes).fold(0u64, |w, b| w | u64::from(read_byte(mem, first + b)) << (8 * b));
-                                let undefined = (0..bytes).any(|b| undefined_bytes.contains(&(first + b)));
+                                let undefined = (0..bytes).any(|b| undefined_bytes.contains(&(first + b)) || !mapped(mem, first + b));
                                 Lane0::new(bits, undefined)
                             })
                             .collect()
                     }
                     Ptr::Push(at) => (0..n).map(|k| def(u64::from(push.get(at + k).copied().unwrap_or(0)))).collect(),
+                    // member 1 is the space's size; the arena starts at 0
+                    Ptr::Globals(member) => vec![def(if member == 1 { EVAL_SPACE.get() } else { 0 }); n],
                     Ptr::Input => vec![def(0); n],
                 };
                 vals.insert(a[1], loaded);
@@ -2183,7 +2295,7 @@ fn eval_spirv_lane0_traced_with_push(words: &[u32], push: &[u32], mem: &mut Hash
                             }
                         }
                     }
-                    Ptr::Push(_) | Ptr::Input => {}
+                    Ptr::Push(_) | Ptr::Globals(_) | Ptr::Input => {}
                 }
             }
             OP_U_CONVERT => {
@@ -2397,9 +2509,21 @@ fn eval_spirv_lane0_traced_with_push(words: &[u32], push: &[u32], mem: &mut Hash
                 result(&mut vals, &mut ty_of, r);
             }
             OP_SELECT => {
-                let cond = s(&a[2]);
-                let picked = if cond.bits != 0 { v(&a[3]) } else { v(&a[4]) };
-                let r = picked.iter().map(|c| c.taint(cond.undefined())).collect();
+                let cond = v(&a[2]);
+                let (t, f) = (v(&a[3]), v(&a[4]));
+                let r = if cond.len() == 1 {
+                    let c = cond[0];
+                    let picked = if c.bits != 0 { t } else { f };
+                    picked.iter().map(|x| x.taint(c.undefined())).collect()
+                } else {
+                    cond.iter()
+                        .zip(t.iter().zip(f))
+                        .map(|(&c, (&tv, &fv))| {
+                            let picked = if c.bits != 0 { tv } else { fv };
+                            picked.taint(c.undefined())
+                        })
+                        .collect()
+                };
                 vals.insert(a[1], r);
                 ty_of.insert(a[1], a[0]);
             }
@@ -2815,7 +2939,7 @@ fn eval_spirv_lane0_traced_with_push(words: &[u32], push: &[u32], mem: &mut Hash
                 ty_of.insert(a[1], a[0]);
             }
             OP_PHI => {
-                let picked = a[2..].chunks_exact(2).find(|pair| pair[1] == prev_label).map(|pair| v(&pair[0]).to_vec());
+                let picked = a[2..].as_chunks::<2>().0.iter().find(|pair| pair[1] == prev_label).map(|pair| v(&pair[0]).to_vec());
                 vals.insert(a[1], picked.expect("matching phi predecessor"));
                 ty_of.insert(a[1], a[0]);
             }
@@ -2833,7 +2957,7 @@ fn eval_spirv_lane0_traced_with_push(words: &[u32], push: &[u32], mem: &mut Hash
             OP_SWITCH => {
                 let sel = s(&a[0]);
                 assert!(!sel.undefined(), "switch on an undefined selector");
-                let target = a[2..].chunks_exact(2).find(|pair| u64::from(pair[0]) == sel.bits).map_or(a[1], |pair| pair[1]);
+                let target = a[2..].as_chunks::<2>().0.iter().find(|pair| u64::from(pair[0]) == sel.bits).map_or(a[1], |pair| pair[1]);
                 prev_label = cur_label;
                 pc = labels[&target];
             }
@@ -2963,8 +3087,23 @@ fn f32_to_half_rtz(bits: u32) -> Option<u16> {
     })
 }
 
+struct Bytes<'a>(u64, &'a [u8]);
+
+impl crate::gfx10::exec::Host for Bytes<'_> {
+    fn read(&mut self, addr: u64, out: &mut [u8]) -> bool {
+        let Some(offset) = addr.checked_sub(self.0) else { return false };
+        let Some(bytes) = self.1.get(offset as usize..).and_then(|b| b.get(..out.len())) else {
+            return false;
+        };
+        out.copy_from_slice(bytes);
+        true
+    }
+}
+
 #[test]
 fn mubuf_mode0_bounds_exclude_soffset() {
+    use crate::gfx10::exec::{EXEC, Machine, Program, Wave};
+
     const BASE: u64 = 0x1000_0000;
     const OUT: u64 = 0x2000_0000;
 
@@ -2997,8 +3136,9 @@ fn mubuf_mode0_bounds_exclude_soffset() {
         Case { label: "offline mode0 voffset wraps", oob: 0, stride: 16, records: 4, soffset: 4, idxen: false, offen: true, vindex: 0, voffset: 0xffff_fffc, offset: 0, expected: [0x0000_0000, 0x0000_0000] },
     ];
 
+    let data: Vec<_> = (0..256u32).step_by(4).map(|off| 0x5eed_0000 | off).collect();
+    let bytes = words_to_bytes(&data);
     for wave64 in [false, true] {
-        let mut failures = Vec::new();
         for case in &cases {
             let w1_desc = ((BASE >> 32) as u32 & 0xFFFF) | ((case.stride & 0x3FFF) << 16);
             let load_w0 = 0xE034_0000
@@ -3029,7 +3169,18 @@ fn mubuf_mode0_bounds_exclude_soffset() {
                 }
                 (false, false) => {}
             }
-            insns.push(vec![load_w0, load_w1]); // buffer_load_dwordx2 v[4:5], v2/v[2:3], s[4:7], s10 ...
+            insns.push(vec![load_w0, load_w1]);
+            let gfx = Program::new(&program(&insns), wave64).unwrap();
+            assert_eq!(gfx.insts[gfx.insts.len() - 2].name(), Some("buffer_load_dwordx2"));
+            let mut wave = Wave::new(0);
+            wave.s[usize::from(EXEC)] = u32::MAX;
+            wave.s[usize::from(EXEC) + 1] = if wave64 { u32::MAX } else { 0 };
+            let mut host = Bytes(BASE, &bytes);
+            let mut cpu = Machine::new(&gfx, wave, &mut host);
+            cpu.run().unwrap();
+            let loaded = [cpu.wave.v[4][0], cpu.wave.v[5][0]];
+            assert_eq!(loaded, case.expected, "GFX10 {}, wave64={wave64}", case.label);
+
             insns.push(assemble("v_mov_b32", Some(Arg::V(0)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap());
             insns.push(assemble("v_mov_b32", Some(Arg::V(1)), &[Arg::Lit((OUT >> 32) as u32)], Mods::default()).unwrap());
             insns.push(vec![0xDC70_8000, 0x007D_0400]); // global_store_dword v[0:1], v4, off
@@ -3046,35 +3197,15 @@ fn mubuf_mode0_bounds_exclude_soffset() {
             let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
             assert_spirv_valid(&compiled.as_bytes());
 
-            let mut mem: HashMap<u64, u32> = HashMap::new();
-            for off in (0u64..256).step_by(4) {
-                mem.insert(BASE + off, 0x5eed_0000 | off as u32);
-            }
+            let mut mem: HashMap<_, _> = data.iter().enumerate()
+                .map(|(i, &value)| (BASE + i as u64 * 4, value))
+                .collect();
             mem.insert(OUT, 0xdead_beef);
             mem.insert(OUT + 4, 0xdead_beef);
-
             eval_spirv_lane0(&compiled.words, &mut mem);
             let got = [mem[&OUT], mem[&(OUT + 4)]];
-            if got != case.expected {
-                failures.push(format!(
-                    "{} (wave{}): got [{:08x}, {:08x}], expected [{:08x}, {:08x}]",
-                    case.label,
-                    if wave64 { 64 } else { 32 },
-                    got[0],
-                    got[1],
-                    case.expected[0],
-                    case.expected[1],
-                ));
-            }
+            assert_eq!(got, case.expected, "SPIR-V {}, wave64={wave64}", case.label);
         }
-        assert!(
-            failures.is_empty(),
-            "{}/{} cases failed in SPIR-V wave{}:\n{}",
-            failures.len(),
-            cases.len(),
-            if wave64 { 64 } else { 32 },
-            failures.join("\n"),
-        );
     }
 }
 
@@ -3199,21 +3330,10 @@ fn d16_formatted_loads_narrow_as_the_interpreter() {
 }
 
 fn d16_loads_narrow(formats: &[u32], at_least: usize) {
-    use crate::gfx10::exec::{APPROX, EXEC, Host, Machine, OPAQUE, Program, Wave};
+    use crate::gfx10::exec::{APPROX, EXEC, Machine, OPAQUE, Program, Wave};
 
     const BASE: u64 = 0x1000_0000;
     const OUT: u64 = 0x2000_0000;
-    struct Bytes(Vec<u8>);
-    impl Host for Bytes {
-        fn read(&mut self, at: u64, out: &mut [u8]) -> bool {
-            let Some(from) = at.checked_sub(BASE).map(|n| n as usize).filter(|&n| n + out.len() <= self.0.len()) else {
-                return false;
-            };
-            out.copy_from_slice(&self.0[from..from + out.len()]);
-            true
-        }
-    }
-
     let values: [u32; 52] = [
         // Measured on GFX1036: 32_FLOAT, 16_FLOAT, 16_USCALED, 32_UINT, 32_SINT.
         0x7c00_fc00, 0x477f_ff00, 0xfdfb, 0xfdff, 0xffff, 0x0001_0000, 0x0000_8000, 0x7fff, 0x477f,
@@ -3240,7 +3360,7 @@ fn d16_loads_narrow(formats: &[u32], at_least: usize) {
         ("tbuffer_load_format_d16_xyzw", 11, 4),
     ];
     let held = |r: usize| 0xbeef_0000 | (0x1111 * (r as u32 + 1));
-    let (mut compared, mut wrong) = (0, Vec::new());
+    let mut compared = 0;
     for &format in formats {
         let entry = super::mem::gfx10_format_entry(format);
         let widths: [u32; 4] = std::array::from_fn(|c| entry >> (6 * c) & 63);
@@ -3285,20 +3405,19 @@ fn d16_loads_narrow(formats: &[u32], at_least: usize) {
                         continue;
                     }
                     let memory = element.to_le_bytes();
-                    let mut mem: HashMap<u64, u32> = HashMap::new();
-                    for k in 0..8u64 {
-                        let at = 4 * k as usize;
-                        mem.insert(BASE + 4 * k, u32::from_le_bytes(memory.get(at..at + 4).map_or([0; 4], |b| b.try_into().unwrap())));
+                    let mut mem = HashMap::with_capacity(10);
+                    for k in 0..8 {
+                        mem.insert(BASE + 4 * k, (element.checked_shr(32 * k as u32).unwrap_or(0)) as u32);
                     }
                     eval_spirv_lane0(&compiled.words, &mut mem);
 
                     let mut wave = Wave::new(0);
-                    wave.s[usize::from(EXEC)] = u32::MAX;
+                    wave.s[usize::from(EXEC)] = 1;
                     wave.s[4..8].copy_from_slice(&vsharp);
                     for r in 0..4 {
                         wave.v[4 + r][0] = held(r);
                     }
-                    let mut host = Bytes(memory[..bytes as usize].to_vec());
+                    let mut host = Bytes(BASE, &memory[..bytes as usize]);
                     let mut cpu = Machine::new(&p, wave, &mut host);
                     cpu.run().unwrap_or_else(|e| panic!("format {format} {name}: interpreter: {e}"));
                     for r in 0..n.div_ceil(2) {
@@ -3307,28 +3426,17 @@ fn d16_loads_narrow(formats: &[u32], at_least: usize) {
                         }
                         compared += 1;
                         let (got, want) = (mem[&(OUT + 4 * r as u64)], cpu.wave.v[4 + r][0]);
-                        if got != want {
-                            wrong.push(format!(
-                                "format {format} {name} records {records} v{}: translated {got:08x}, expected {want:08x}, channels {:08x} {:08x}",
-                                4 + r,
-                                channel(2 * r),
-                                channel(2 * r + 1),
-                            ));
-                        }
+                        assert_eq!(
+                            got, want,
+                            "format {format} {name} records {records} v{}, channels {:08x} {:08x}",
+                            4 + r, channel(2 * r), channel(2 * r + 1)
+                        );
                     }
                 }
             }
         }
     }
     assert!(compared > at_least, "only {compared} registers compared");
-    let mut firsts: Vec<&String> = Vec::new();
-    for line in &wrong {
-        let format = line.split(' ').nth(1);
-        if firsts.last().is_none_or(|last| last.split(' ').nth(1) != format) {
-            firsts.push(line);
-        }
-    }
-    assert!(wrong.is_empty(), "{} of {compared} registers differ, the first of each format:\n{}", wrong.len(), firsts.iter().map(|l| l.as_str()).collect::<Vec<_>>().join("\n"));
 }
 
 /// `buffer_load_format_d16_hi_x` on RDNA2 (GFX1036, wave32 and wave64 alike): the half goes
@@ -3336,20 +3444,10 @@ fn d16_loads_narrow(formats: &[u32], at_least: usize) {
 /// 0x1234) is kept. The full translation and the interpreter give these words.
 #[test]
 fn d16_hi_x_loads_keep_the_low_half_as_rdna2() {
-    use crate::gfx10::exec::{EXEC, Host, Machine, Program, Wave};
+    use crate::gfx10::exec::{EXEC, Machine, Program, Wave};
 
     const BASE: u64 = 0x1000_0000;
     const OUT: u64 = 0x2000_0000;
-    struct Bytes(Vec<u8>);
-    impl Host for Bytes {
-        fn read(&mut self, at: u64, out: &mut [u8]) -> bool {
-            let Some(from) = at.checked_sub(BASE).map(|n| n as usize).filter(|&n| n + out.len() <= self.0.len()) else {
-                return false;
-            };
-            out.copy_from_slice(&self.0[from..from + out.len()]);
-            true
-        }
-    }
     for (format, element, card) in [(13u32, 0xfdfb_u32, 0xfdfb_1234_u32), (22, 0x477f_ff00, 0x7bff_1234), (20, 0x0001_0000, 0xffff_1234)] {
         let bytes = if format == 13 { 2 } else { 4 };
         let vsharp = [BASE as u32, (BASE >> 32) as u32 | bytes << 16, 1, 0xfac | format << 12 | 1 << 24];
@@ -3377,7 +3475,8 @@ fn d16_hi_x_loads_keep_the_low_half_as_rdna2() {
         wave.s[usize::from(EXEC)] = u32::MAX;
         wave.s[4..8].copy_from_slice(&vsharp);
         wave.v[4][0] = 0xbeef_1234;
-        let mut host = Bytes(element.to_le_bytes()[..bytes as usize].to_vec());
+        let data = element.to_le_bytes();
+        let mut host = Bytes(BASE, &data[..bytes as usize]);
         let mut cpu = Machine::new(&p, wave, &mut host);
         cpu.run().unwrap();
         assert_eq!(cpu.wave.v[4][0], card, "format {format}: the interpreter's word");
@@ -3459,19 +3558,21 @@ fn spills_into_a_shared_vgpr_take_its_row() {
     }
 }
 
+struct OutHost(u64);
+
+impl crate::gfx10::exec::Host for OutHost {
+    fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
+        false
+    }
+
+    fn writable(&mut self, addr: u64, len: usize) -> bool {
+        addr == self.0 && len == 4
+    }
+}
+
 #[test]
 fn s_sethalt_preserves_state_and_falls_through() {
-    use crate::gfx10::exec::{EXEC, Host, Machine, Program, Wave};
-
-    struct OutHost;
-    impl Host for OutHost {
-        fn read(&mut self, _addr: u64, _out: &mut [u8]) -> bool {
-            false
-        }
-        fn writable(&mut self, addr: u64, len: usize) -> bool {
-            addr == OUT && len == 4
-        }
-    }
+    use crate::gfx10::exec::{EXEC, Machine, Program, Wave};
 
     const OUT: u64 = 0x2000_0000;
     for imm in [0u32, 1u32] {
@@ -3508,7 +3609,7 @@ fn s_sethalt_preserves_state_and_falls_through() {
 
             let mut wave = Wave::new(8);
             wave.s[usize::from(EXEC)] = u32::MAX;
-            let mut host = OutHost;
+            let mut host = OutHost(OUT);
             let mut cpu = Machine::new(&prog, wave, &mut host);
             cpu.run().unwrap();
 
@@ -3522,17 +3623,7 @@ fn s_sethalt_preserves_state_and_falls_through() {
 
 #[test]
 fn v_add_f32_abs_omod_matches_interpreter() {
-    use crate::gfx10::exec::{EXEC, Host, Machine, Program, Wave};
-
-    struct OutHost;
-    impl Host for OutHost {
-        fn read(&mut self, _addr: u64, _out: &mut [u8]) -> bool {
-            false
-        }
-        fn writable(&mut self, addr: u64, len: usize) -> bool {
-            addr == OUT && len == 4
-        }
-    }
+    use crate::gfx10::exec::{EXEC, Machine, Program, Wave};
 
     const OUT: u64 = 0x2000_0000;
     let pairs: &[(u32, u32)] = &[
@@ -3581,7 +3672,7 @@ fn v_add_f32_abs_omod_matches_interpreter() {
 
                 let mut wave = Wave::new(8);
                 wave.s[usize::from(EXEC)] = u32::MAX;
-                let mut host = OutHost;
+                let mut host = OutHost(OUT);
                 let mut cpu = Machine::new(&prog, wave, &mut host);
                 cpu.run().unwrap();
 
@@ -3742,11 +3833,15 @@ fn card_check_lowers_native_buffer_accesses_both_ways() {
 
 mod denormals;
 mod memory_forms;
+mod merged_flow;
+mod merged_seeded;
 mod nan_conversions;
+#[cfg(feature = "op-tally")]
+mod op_tally;
 mod packed;
 mod ray_nodes;
 mod register_models;
-mod simt;
+pub(super) mod simt;
 mod typed_norm_loads;
 mod w64_reduce;
 mod wave64;
@@ -3793,9 +3888,28 @@ fn native_s_buffer_load_folds_a_known_soffset_and_passes_a_dynamic_one() {
     assert_spirv_valid(&valid.as_bytes());
 }
 
+struct WordRegions<'a>([(u64, &'a [u32]); 2]);
+
+impl crate::gfx10::exec::Host for WordRegions<'_> {
+    fn read(&mut self, addr: u64, out: &mut [u8]) -> bool {
+        if out.len() != 4 || !addr.is_multiple_of(4) {
+            return false;
+        }
+        for (base, words) in self.0 {
+            if let Some(off) = addr.checked_sub(base)
+                && let Some(word) = words.get((off / 4) as usize)
+            {
+                out.copy_from_slice(&word.to_le_bytes());
+                return true;
+            }
+        }
+        false
+    }
+}
+
 #[test]
 fn sbuffer_loads_match_the_interpreter_across_vsharp_rewrites() {
-    use crate::gfx10::exec::{EXEC, Host, Machine, Program, Wave};
+    use crate::gfx10::exec::{EXEC, Machine, Program, Wave};
 
     const BASE_A: u64 = 0x5000_0000;
     const BASE_B: u64 = 0x5000_1000;
@@ -3803,31 +3917,6 @@ fn sbuffer_loads_match_the_interpreter_across_vsharp_rewrites() {
 
     let data_a: [u32; 32] = std::array::from_fn(|i| 0xA000_0000 + i as u32);
     let data_b: [u32; 32] = std::array::from_fn(|i| 0xB000_0000 + i as u32);
-
-    struct MemHost<'a> {
-        a: &'a [u32],
-        b: &'a [u32],
-    }
-    impl Host for MemHost<'_> {
-        fn read(&mut self, addr: u64, out: &mut [u8]) -> bool {
-            if out.len() != 4 || !addr.is_multiple_of(4) {
-                return false;
-            }
-            if let Some(off) = addr.checked_sub(BASE_A)
-                && ((off / 4) as usize) < self.a.len()
-            {
-                out.copy_from_slice(&self.a[(off / 4) as usize].to_le_bytes());
-                return true;
-            }
-            if let Some(off) = addr.checked_sub(BASE_B)
-                && ((off / 4) as usize) < self.b.len()
-            {
-                out.copy_from_slice(&self.b[(off / 4) as usize].to_le_bytes());
-                return true;
-            }
-            false
-        }
-    }
 
     let sbuf = |op: u32, sdata: u8, sbase: u8, soff_code: u8, imm: u32| -> Vec<u32> {
         vec![
@@ -3909,7 +3998,7 @@ fn sbuffer_loads_match_the_interpreter_across_vsharp_rewrites() {
         wave.s[4] = soff;
         wave.s[5] = branch_flag;
         wave.s[6] = BASE_B as u32;
-        let mut host = MemHost { a: &data_a, b: &data_b };
+        let mut host = WordRegions([(BASE_A, &data_a), (BASE_B, &data_b)]);
         let mut cpu = Machine::new(&prog, wave, &mut host);
         cpu.run().unwrap_or_else(|e| panic!("{label}: interpreter: {e}"));
         let expected: Vec<u32> = (0..9).map(|k| cpu.wave.s[20 + k]).collect();
@@ -4020,41 +4109,16 @@ fn gfx12_tsharp_and_ssharp_shuffles_are_compact_and_valid() {
 
 #[test]
 fn table_cbv_lowering_matches_interpreter_on_partial_and_strided_loads() {
-    use crate::gfx10::exec::{EXEC, Host, Machine, Program, Wave};
+    use crate::gfx10::exec::{EXEC, Machine, Program, Wave};
     use crate::native::{ResourceType, RootType, UsedResource};
     use super::HashedTableCbvs;
 
     const TABLE: u64 = 0x4200_0000;
     const DATA: u64 = TABLE + 256;
-    const OUT: u64 = TABLE + 1024;
+    const OUT: u64 = TABLE - 1024;
     const TABLE_OFF: u32 = 0x40;
 
     let samples: [u32; 24] = std::array::from_fn(|i| 0x1100_0000 + (i as u32 + 1) * 11);
-
-    struct MemHost<'a> {
-        table_vsharp: [u32; 4],
-        data: &'a [u32],
-    }
-    impl Host for MemHost<'_> {
-        fn read(&mut self, addr: u64, out: &mut [u8]) -> bool {
-            if out.len() != 4 || !addr.is_multiple_of(4) {
-                return false;
-            }
-            if let Some(off) = addr.checked_sub(TABLE + u64::from(TABLE_OFF))
-                && (off as usize) < 16
-            {
-                out.copy_from_slice(&self.table_vsharp[(off / 4) as usize].to_le_bytes());
-                return true;
-            }
-            if let Some(off) = addr.checked_sub(DATA)
-                && ((off / 4) as usize) < self.data.len()
-            {
-                out.copy_from_slice(&self.data[(off / 4) as usize].to_le_bytes());
-                return true;
-            }
-            false
-        }
-    }
 
     let make_program = |dwords: u8, imm_offset: u32| -> Vec<u8> {
         let op = match dwords {
@@ -4145,24 +4209,35 @@ fn table_cbv_lowering_matches_interpreter_on_partial_and_strided_loads() {
         let mut wave = Wave::new(0);
         wave.s[usize::from(EXEC)] = u32::MAX;
         wave.s[4] = TABLE as u32;
-        let mut host = MemHost { table_vsharp: vsharp, data: &samples };
+        let mut host = WordRegions([(TABLE + u64::from(TABLE_OFF), &vsharp), (DATA, &samples)]);
         let mut cpu = Machine::new(&prog, wave, &mut host);
         cpu.run().unwrap_or_else(|e| panic!("{} (records={}): interpreter: {e}", case.label, case.records));
         let expected: Vec<u32> = (0..usize::from(case.dwords)).map(|k| cpu.wave.s[20 + k]).collect();
 
         let configs = [
-            ("sw-base", HostGfx::Gfx10_3, true, false),
-            ("sw-cbv", HostGfx::Gfx10_3, true, true),
-            ("native-base", HostGfx::Gfx12, false, false),
-            ("native-cbv", HostGfx::Gfx12, false, true),
+            ("sw-base", HostGfx::Gfx10_3, true, false, false),
+            ("sw-cbv", HostGfx::Gfx10_3, true, true, false),
+            ("sw-cbv-rebased", HostGfx::Gfx10_3, true, true, true),
+            ("native-base", HostGfx::Gfx12, false, false, false),
+            ("native-cbv", HostGfx::Gfx12, false, true, false),
         ];
-        for (mode, host_gfx, full_buffers, specialize) in configs {
+        for (mode, host_gfx, full_buffers, specialize, rebased) in configs {
+            let target = if rebased {
+                Target {
+                    gfx: host_gfx,
+                    descriptors: super::Descriptors::Indexed,
+                    addresses: super::Addresses::Rebased,
+                    ..Target::default()
+                }
+            } else {
+                Target { gfx: host_gfx, ..Target::default() }
+            };
             let opts = ShaderOptions {
                 stage: ShaderStage::Compute,
                 wave64: false,
                 workgroup_size: [32, 1, 1],
                 user_sgpr_count: 8,
-                target: Target { gfx: host_gfx, ..Target::default() },
+                target,
                 full_buffers,
                 table_cbvs: if specialize { HashedTableCbvs(vec![cbv]) } else { HashedTableCbvs::default() },
                 ..ShaderOptions::default()
@@ -4173,7 +4248,24 @@ fn table_cbv_lowering_matches_interpreter_on_partial_and_strided_loads() {
             } else {
                 assert!(compiled.uses_raw_desc);
             }
+            if rebased {
+                // Only the `dwords` trailing `global_store_dword` arena guards emit selection merges;
+                // the rebased table CBV load itself emits 0 merges and 0 phis.
+                assert_eq!(
+                    count_op(&compiled.words, OP_SELECTION_MERGE),
+                    usize::from(case.dwords),
+                    "{} [{mode}]: rebased table CBV loads must add no selection merges",
+                    case.label
+                );
+                assert_eq!(
+                    count_op(&compiled.words, OP_PHI),
+                    0,
+                    "{} [{mode}]: rebased table CBV loads must emit no phis",
+                    case.label
+                );
+            }
             let mut mem: HashMap<u64, u32> = HashMap::new();
+            mem.insert(0, 0xDEAD_BEEF);
             for (k, &w) in vsharp.iter().enumerate() {
                 mem.insert(TABLE + u64::from(TABLE_OFF) + 4 * k as u64, w);
             }
@@ -4183,7 +4275,26 @@ fn table_cbv_lowering_matches_interpreter_on_partial_and_strided_loads() {
             for k in 0..u64::from(case.dwords) {
                 mem.insert(OUT + 4 * k, 0xa5a5_a5a5);
             }
+            if rebased {
+                let first = DATA + u64::from(case.imm_offset & !3);
+                let bytes = 4 * expected.iter().take_while(|&&w| w != 0).count() as u64;
+                EVAL_SPACE.set(first + bytes);
+                EVAL_LOADS.set(Some(Vec::new()));
+            }
             eval_spirv_lane0_with_push(&compiled.words, &push, &mut mem);
+            if rebased {
+                let end = EVAL_SPACE.replace(0);
+                let loads = EVAL_LOADS.take().unwrap();
+                let table = TABLE + u64::from(TABLE_OFF);
+                let first = DATA + u64::from(case.imm_offset & !3);
+                // Out-of-bounds words intentionally redirect to arena offset 0 (`(0, 4)`) and are
+                // masked to zero by `OpSelect`; no other out-of-range read may occur.
+                assert!(loads.iter().all(|&(at, n)| {
+                    (at == 0 && n == 4)
+                        || (at >= table && at + n <= table + 16)
+                        || (at >= first && at + n <= end)
+                }), "{}: {loads:x?}", case.label);
+            }
             let got: Vec<u32> = (0..u64::from(case.dwords)).map(|k| mem[&(OUT + 4 * k)]).collect();
             assert_eq!(
                 got, expected,
@@ -4191,6 +4302,118 @@ fn table_cbv_lowering_matches_interpreter_on_partial_and_strided_loads() {
                 case.label, case.records
             );
         }
+    }
+}
+
+#[test]
+fn rebased_table_cbv_clamps_to_arena_bounds_without_branches() {
+    use crate::native::{ResourceType, RootType, UsedResource};
+    use super::HashedTableCbvs;
+
+    // Arrange
+    const ARENA_SIZE: u64 = 0x4200_1000;
+    const TABLE: u64 = 0x4200_0000;
+    const OUT: u64 = 0x4200_0400;
+    const TABLE_OFF: u32 = 0x40;
+    let code = program(&[
+        vec![0xbe88_0304, 0xbe89_0380],                                       // s8 = s4, s9 = 0
+        vec![0xf408_0304, (125u32 << 25) | (TABLE_OFF & 0x001F_FFFF)],        // s_load_dwordx4 s[12:15], s[8:9], TABLE_OFF
+        vec![0xf400_0506 | (10u32 << 18), 125u32 << 25],                      // s_buffer_load_dwordx4 s[20:23], s[12:15], 0
+        assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap(),
+        assemble("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit((OUT >> 32) as u32)], Mods::default()).unwrap(),
+        assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(20)], Mods::default()).unwrap(),
+        vec![0xDC70_8000, 0x007D_0402],
+        assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(21)], Mods::default()).unwrap(),
+        vec![0xDC70_8004, 0x007D_0402],
+        assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(22)], Mods::default()).unwrap(),
+        vec![0xDC70_8008, 0x007D_0402],
+        assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(23)], Mods::default()).unwrap(),
+        vec![0xDC70_800C, 0x007D_0402],
+    ]);
+    let cbv = UsedResource {
+        kind: ResourceType::Cbv,
+        root: RootType::Table,
+        table_offset_dwords: TABLE_OFF / 4,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 0,
+    };
+    let opts = ShaderOptions {
+        stage: ShaderStage::Compute,
+        wave64: false,
+        workgroup_size: [32, 1, 1],
+        user_sgpr_count: 8,
+        target: Target {
+            gfx: HostGfx::Gfx10_3,
+            addresses: super::Addresses::Rebased,
+            descriptors: super::Descriptors::Indexed,
+            ..Target::default()
+        },
+        full_buffers: true,
+        table_cbvs: HashedTableCbvs(vec![cbv]),
+        ..ShaderOptions::default()
+    };
+    let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
+    assert_spirv_valid(&compiled.as_bytes());
+    let push = [0, 0, 0, 0, TABLE as u32, 0, 0, 0];
+
+    struct Case {
+        label: &'static str,
+        base: u64,
+        records: u32,
+        want: [u32; 4],
+    }
+    let cases = [
+        Case {
+            label: "straddles arena end (2 in-bounds words, 2 past arena)",
+            base: ARENA_SIZE - 8,
+            records: 16,
+            want: [0x1122_3344, 0x5566_7788, 0, 0],
+        },
+        Case {
+            label: "starts exactly at arena end",
+            base: ARENA_SIZE,
+            records: 16,
+            want: [0, 0, 0, 0],
+        },
+        Case {
+            label: "high address near 48-bit limit does not wrap",
+            base: 0x0000_FFFF_FFFF_FFF0,
+            records: 16,
+            want: [0, 0, 0, 0],
+        },
+    ];
+
+    // Act & Assert
+    // Only the 4 trailing `global_store_dword` arena guards emit selection merges.
+    assert_eq!(count_op(&compiled.words, OP_SELECTION_MERGE), 4);
+    assert_eq!(count_op(&compiled.words, OP_PHI), 0);
+    for case in cases {
+        let mut mem: HashMap<u64, u32> = HashMap::new();
+        mem.insert(0, 0xDEAD_BEEF);
+        mem.insert(ARENA_SIZE - 8, 0x1122_3344);
+        mem.insert(ARENA_SIZE - 4, 0x5566_7788);
+        let vsharp = [case.base as u32, ((case.base >> 32) as u32) & 0xFFFF, case.records, 0];
+        for (k, &w) in vsharp.iter().enumerate() {
+            mem.insert(TABLE + u64::from(TABLE_OFF) + 4 * k as u64, w);
+        }
+        for k in 0..4u64 {
+            mem.insert(OUT + 4 * k, 0xa5a5_a5a5);
+        }
+        EVAL_SPACE.set(ARENA_SIZE);
+        EVAL_LOADS.set(Some(Vec::new()));
+        eval_spirv_lane0_with_push(&compiled.words, &push, &mut mem);
+        EVAL_SPACE.set(0);
+        let loads = EVAL_LOADS.take().unwrap();
+        assert!(
+            loads.iter().all(|&(addr, bytes)| addr.checked_add(bytes).is_some_and(|e| e <= ARENA_SIZE)),
+            "{}: read outside arena: {loads:x?}",
+            case.label
+        );
+        let got = [mem[&OUT], mem[&(OUT + 4)], mem[&(OUT + 8)], mem[&(OUT + 12)]];
+        assert_eq!(got, case.want, "{}", case.label);
     }
 }
 
@@ -4356,38 +4579,13 @@ fn native_typed_unaligned_offset_lowering() {
 /// in and out of range.
 #[test]
 fn known_raw_view_buffer_reads_match_interpreter() {
-    use crate::gfx10::exec::{EXEC, Host, Machine, Program, Wave};
+    use crate::gfx10::exec::{EXEC, Machine, Program, Wave};
 
     const TABLE: u64 = 0x4200_0000;
     const DATA: u64 = TABLE + 256;
     const OUT: u64 = TABLE + 1024;
     const TABLE_OFF: u32 = 0x40;
     let samples: [u32; 16] = std::array::from_fn(|i| 0x2200_0000 + (i as u32 + 1) * 13);
-
-    struct MemHost<'a> {
-        table_vsharp: [u32; 4],
-        data: &'a [u32],
-    }
-    impl Host for MemHost<'_> {
-        fn read(&mut self, addr: u64, out: &mut [u8]) -> bool {
-            if out.len() != 4 || !addr.is_multiple_of(4) {
-                return false;
-            }
-            if let Some(off) = addr.checked_sub(TABLE + u64::from(TABLE_OFF))
-                && off < 16
-            {
-                out.copy_from_slice(&self.table_vsharp[(off / 4) as usize].to_le_bytes());
-                return true;
-            }
-            if let Some(off) = addr.checked_sub(DATA)
-                && ((off / 4) as usize) < self.data.len()
-            {
-                out.copy_from_slice(&self.data[(off / 4) as usize].to_le_bytes());
-                return true;
-            }
-            false
-        }
-    }
 
     let s = |op: &str, d: u8, a: Arg, b: Arg| assemble(op, Some(Arg::S(d)), &[a, b], Mods::default()).unwrap();
     // The title's raw-view idiom on the V# in s[12:15], then one dword read at v0 (+ imm offset).
@@ -4436,7 +4634,7 @@ fn known_raw_view_buffer_reads_match_interpreter() {
         let mut wave = Wave::new(0);
         wave.s[usize::from(EXEC)] = u32::MAX;
         wave.s[4] = TABLE as u32;
-        let mut host = MemHost { table_vsharp: case.vsharp, data: &samples };
+        let mut host = WordRegions([(TABLE + u64::from(TABLE_OFF), &case.vsharp), (DATA, &samples)]);
         let mut cpu = Machine::new(&prog, wave, &mut host);
         cpu.run().unwrap_or_else(|e| panic!("{}: interpreter: {e}", case.label));
         let expected = cpu.wave.v[1][0];
@@ -4485,20 +4683,11 @@ fn known_raw_view_folds_gfx11_and_gfx12_native_buffers() {
 
     let s = |op: &str, d: u8, a: Arg, b: Arg| assemble(op, Some(Arg::S(d)), &[a, b], Mods::default()).unwrap();
     let count_u64_muls = |words: &[u32]| -> usize {
-        let mut u64_ty = 0u32;
-        let mut muls = 0usize;
-        let mut i = 5;
-        while i < words.len() {
-            let len = (words[i] >> 16) as usize;
-            let op = words[i] & 0xFFFF;
-            if op == OP_TYPE_INT && len >= 4 && words[i + 2] == 64 && words[i + 3] == 0 {
-                u64_ty = words[i + 1];
-            } else if op == OP_I_MUL && len >= 3 && words[i + 1] == u64_ty {
-                muls += 1;
-            }
-            i += len;
-        }
-        muls
+        let Some(ty) = spirv_ops(words).find_map(|inst| match inst {
+            (OP_TYPE_INT, [ty, 64, 0]) => Some(*ty),
+            _ => None,
+        }) else { return 0 };
+        spirv_ops(words).filter(|(op, args)| *op == OP_I_MUL && args.first() == Some(&ty)).count()
     };
 
     let make_prog = |known: bool, buf_inst: Vec<u32>| -> Vec<u8> {
@@ -4614,8 +4803,9 @@ fn vgpr_liveness_tracks_saved_exec_and_preserves_conditional_carry() {
     let code = words_to_bytes(&words);
 
     let cfg = super::cfg::Cfg::build(&code, false, 0).unwrap();
-    let exec_in = super::execflow::analyze(&cfg, false, false, false);
-    let live = super::execflow::vgpr_live_in(&cfg, &exec_in, false, false);
+    let no_rq = super::rayquery::Plan::default();
+    let exec_in = super::execflow::analyze(&cfg, false, false, false, &no_rq);
+    let live = super::execflow::vgpr_live_in(&cfg, &exec_in, false, false, &no_rq);
     assert!(live[0].contains(0), "v0 is live-in");
     assert!(live[0].contains(1), "v1 is live-in");
     assert!(!live[0].contains(2), "v2 is overwritten before if/else under the restored EXEC -> dead");
@@ -4849,6 +5039,8 @@ fn indexed_descriptors_sample_uav_atomic_resinfo_cube_and_literal_sampler_valida
         0xBE91_03FF, 0x0000_0F00, // s_mov_b32 s17, 0x0000_0F00
         0xBE92_03FF, 0x0050_0000, // s_mov_b32 s18, 0x0050_0000
         0xBE93_0380, // s_mov_b32 s19, 0
+        // Removing the overwritten add also removes its decoration before the sampler constant.
+        0x060A_0501, 0x7E0A_0280, // v_add_f32 v5, v1, v2 then v_mov_b32 v5, 0
         0xF080_0F08, 0x0082_0004, // image_sample v[0:3], v[4:5], s[8:15], s[16:19] dim:2D
         0xF080_0F18, 0x00A2_0004, // image_sample v[0:3], v[4:6], s[8:15], s[20:23] dim:CUBE
         0xF000_0F08, 0x0002_0804, // image_load v[8:11], v[4:5], s[8:15] dim:2D
@@ -4876,6 +5068,7 @@ fn indexed_descriptors_sample_uav_atomic_resinfo_cube_and_literal_sampler_valida
         let patch_at = compiled.literal_samplers[0].word_offset;
         assert_eq!(compiled.words[patch_at], 0);
         compiled.words[patch_at] = 42;
+        assert!(spirv_insts(&compiled.words).iter().any(|&(op, a)| op == OP_SPEC_CONSTANT && a[2] == 42));
         assert_spirv_valid(&compiled.as_bytes());
     }
 }
@@ -5159,6 +5352,8 @@ fn multi_mode_barycentrics_deduplicates_builtin_and_validates() {
     }
 }
 
+/// Where the quad mask is a word every pixel stage reads, it demotes the hidden pixels and leaves the
+/// console's depth-before-shader as it is, so an unmasked draw tests depth as the console does.
 #[test]
 fn pixel_depth_before_shader_emits_early_fragment_tests() {
     let words = [0xF800_080F, 0x0302_0100, S_ENDPGM];
@@ -5170,6 +5365,7 @@ fn pixel_depth_before_shader_emits_early_fragment_tests() {
             addresses: super::Addresses::Rebased,
             ..Target::default()
         },
+        Target { quad_mask_word: true, ..Target::default() },
     ] {
         let without = translate_gfx10_to_spirv(
             &code,
@@ -5198,26 +5394,11 @@ fn pixel_depth_before_shader_emits_early_fragment_tests() {
         .unwrap();
         assert!(spirv_has_exec_mode(&with.words, EXEC_MODE_EARLY_FRAGMENT_TESTS));
         assert_spirv_valid(&with.as_bytes());
+        for compiled in [&without, &with] {
+            let demotes = spirv_insts(&compiled.words).iter().any(|(op, _)| *op == OP_DEMOTE_TO_HELPER_INVOCATION);
+            assert_eq!(demotes, target.quad_mask_word, "{target:?}");
+        }
     }
-}
-
-fn spirv_ops(words: &[u32]) -> impl Iterator<Item = (u32, &[u32])> {
-    let mut i = 5usize;
-    std::iter::from_fn(move || {
-        if i >= words.len() {
-            return None;
-        }
-        let header = words[i];
-        let op = header & 0xFFFF;
-        let len = (header >> 16) as usize;
-        if len == 0 || i + len > words.len() {
-            i = words.len();
-            return None;
-        }
-        let ops = &words[i + 1..i + len];
-        i += len;
-        Some((op, ops))
-    })
 }
 
 #[test]
@@ -5387,9 +5568,6 @@ fn u14_uniform_mesh_outputs_fact_emits_entry_alloc_and_cull_loop() {
         strip_custom_ext_for_validation: true,
         ..ShaderOptions::default()
     };
-    let count_op = |words: &[u32], needle: u32| {
-        spirv_ops(words).filter(|&(op, _)| op == needle).count()
-    };
 
     let lazy = translate_gfx10_to_spirv(&code, &base_opts).unwrap();
     assert_eq!(count_op(&lazy.words, OP_SET_MESH_OUTPUTS_EXT), 1);
@@ -5445,7 +5623,6 @@ fn u14_guarded_lane_shuffle_fact_guards_readlane_with_ballot() {
         assemble("v_readlane_b32", Some(Arg::S(0)), &[Arg::V(0), Arg::S(1)], Mods::default())
             .unwrap(),
     ]);
-    let count_op = |words: &[u32], needle: u32| spirv_ops(words).filter(|&(op, _)| op == needle).count();
 
     for wave64 in [false, true] {
         let base_opts = ShaderOptions {
@@ -5661,7 +5838,10 @@ fn dynamic_soff_s_buffer_load_matches_gfx10_exec_at_the_offset_space_ends() {
     }
 
     // (opcode, dwords, immediate); s4 is the register offset, s[0:3] the V#.
-    for (op, dwords, imm) in [(8u32, 1u32, 0x20u32), (9, 2, 0), (10, 4, 0x10), (11, 8, 0), (12, 16, 0x40), (12, 16, 0x00FF_FFC0)] {
+    let rebased = Target { descriptors: super::Descriptors::Indexed, addresses: super::Addresses::Rebased, ..Target::default() };
+    for (target, op, dwords, imm) in [Target::default(), rebased].into_iter().flat_map(|t| {
+        [(8u32, 1u32, 0x20u32), (9, 2, 0), (10, 4, 0x10), (11, 8, 0), (12, 16, 0x40), (12, 16, 0x00FF_FFC0)].map(|(op, dwords, imm)| (t, op, dwords, imm))
+    }) {
         let mut insns = vec![vec![0xF400_0000 | (op << 18) | (20 << 6), (4 << 25) | imm]];
         let prefix = program(&insns);
         insns.push(assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap());
@@ -5676,6 +5856,7 @@ fn dynamic_soff_s_buffer_load_matches_gfx10_exec_at_the_offset_space_ends() {
             wave64: false,
             workgroup_size: [32, 1, 1],
             user_sgpr_count: 8,
+            target,
             ..ShaderOptions::default()
         };
         let compiled = translate_gfx10_to_spirv(&full, &opts).unwrap();
@@ -5692,7 +5873,7 @@ fn dynamic_soff_s_buffer_load_matches_gfx10_exec_at_the_offset_space_ends() {
             (16, 0x1000_0002), // 4 GiB + 32
             (16, 0x4000_0000), // 16 GiB
         ] {
-            for soff in [0u32, 0x31, 0x7FFF_FFF0, 0x7FFF_FFFF, 0x8000_0000, 0x8000_0004, 0xFEFF_FFF0, 0xFFFF_FFC0, 0xFFFF_FFF0, 0xFFFF_FFFC, u32::MAX] {
+            for soff in [0u32, 0x24, 0x31, 0x7FFF_FFF0, 0x7FFF_FFFF, 0x8000_0000, 0x8000_0004, 0xFEFF_FFF0, 0xFFFF_FFC0, 0xFFFF_FFF0, 0xFFFF_FFFC, u32::MAX] {
                 let vsharp = [BASE as u32, (BASE >> 32) as u32 | stride << 16, records, 0];
                 let mut wave = Wave::new(0);
                 wave.s[usize::from(EXEC)] = u32::MAX;
@@ -5703,12 +5884,113 @@ fn dynamic_soff_s_buffer_load_matches_gfx10_exec_at_the_offset_space_ends() {
                 cpu.run().unwrap();
                 let expected: Vec<u32> = (0..dwords as usize).map(|k| cpu.wave.s[20 + k]).collect();
                 let mut mem = host.0;
+                if target.addresses == super::Addresses::Rebased {
+                    EVAL_SPACE.set(1 << 37);
+                    EVAL_LOADS.set(Some(Vec::new()));
+                }
                 let push = [vsharp[0], vsharp[1], vsharp[2], vsharp[3], soff, 0, 0, 0];
                 eval_spirv_lane0_with_push(&compiled.words, &push, &mut mem);
+                EVAL_SPACE.set(0);
+                if let Some(loads) = EVAL_LOADS.take() {
+                    assert!(loads.iter().all(|&(addr, _)| addr >= BASE), "unexpected scalar read: {loads:x?}");
+                }
                 let got: Vec<u32> = (0..u64::from(dwords)).map(|k| mem[&(OUT + 4 * k)]).collect();
-                assert_eq!(got, expected, "x{dwords} imm {imm:#x}, stride {stride}, records {records:#x}, soff {soff:#x}");
+                assert_eq!(got, expected, "{:?} x{dwords} imm {imm:#x}, stride {stride}, records {records:#x}, soff {soff:#x}", target.addresses);
             }
         }
+    }
+}
+
+/// A title access past the arena's end reads the arena's first bytes, as one that starts past it
+/// does: the last offset an access may start at depends on its size.
+#[test]
+fn a_global_load_past_the_arena_end_by_its_own_size_reads_the_arenas_first_bytes() {
+    const OUT: u64 = 0x2_0000_0000;
+    const SIZE: u64 = 0x5_0000_0000;
+    let target = Target { descriptors: super::Descriptors::Indexed, addresses: super::Addresses::Rebased, ..Target::default() };
+    // (load, its first word, address, expected): global_load_dword and _ushort v4, v[2:3], off
+    let dword = 0xdc30_8000u32;
+    let ushort = 0xdc28_8000u32;
+    for (form, op, at, want) in [
+        ("dword at the last dword", dword, SIZE - 4, 0xb3b2_b1b0u32),
+        ("dword two bytes short of the end", dword, SIZE - 2, 0xa3a2_a1a0),
+        ("ushort at the last two bytes", ushort, SIZE - 2, 0xb3b2),
+        ("ushort at the last byte", ushort, SIZE - 1, 0xa1a0),
+    ] {
+        let insns = vec![
+            assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(at as u32)], Mods::default()).unwrap(),
+            assemble("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit((at >> 32) as u32)], Mods::default()).unwrap(),
+            vec![op, 0x047d_0002],
+            assemble("v_mov_b32", Some(Arg::V(6)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap(),
+            assemble("v_mov_b32", Some(Arg::V(7)), &[Arg::Lit((OUT >> 32) as u32)], Mods::default()).unwrap(),
+            vec![0xdc70_8000, 0x007d_0406],
+        ];
+        let opts = ShaderOptions { stage: ShaderStage::Compute, wave64: false, workgroup_size: [32, 1, 1], target, ..ShaderOptions::default() };
+        let compiled = translate_gfx10_to_spirv(&program(&insns), &opts).unwrap();
+        let mut mem: HashMap<u64, u32> = [(0, 0xa3a2_a1a0), (SIZE - 4, 0xb3b2_b1b0), (OUT, 0)].into_iter().collect();
+        EVAL_SPACE.set(SIZE);
+        eval_spirv_lane0_with_push(&compiled.words, &[0; 8], &mut mem);
+        EVAL_SPACE.set(0);
+        assert_eq!(mem[&OUT], want, "{form}");
+    }
+}
+
+#[test]
+fn s_buffer_load_of_the_programs_own_code_keeps_only_the_dwords_in_the_buffer() {
+    use crate::gfx10::exec::{EXEC, Host, Machine, Program, Wave};
+
+    const OUT: u64 = 0x2_0000_0000;
+    const TABLE: [u32; 4] = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+
+    // the output the stores write; every load reads the program's code
+    struct Out;
+    impl Host for Out {
+        fn read(&mut self, _: u64, out: &mut [u8]) -> bool {
+            out.fill(0);
+            true
+        }
+    }
+
+    // The buffer is the table after s_endpgm, whole or cut short; the load reads all four dwords.
+    for records in [16u32, 12, 8, 4] {
+        let mut insns = vec![
+            vec![0xBE80_1F00],             // s_getpc_b64 s[0:1]
+            vec![0x8000_FF00, 0],          // s_add_u32 s0, s0, table - 4
+            vec![0x8201_8001],             // s_addc_u32 s1, s1, 0
+            vec![0xBE82_03FF, records],    // s_mov_b32 s2, records
+            vec![0xBE83_0380],             // s_mov_b32 s3, 0
+            vec![0xF400_0000 | (10 << 18) | (20 << 6), 125 << 25], // s_buffer_load_dwordx4 s[20:23], s[0:3], 0
+            assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap(),
+            assemble("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit((OUT >> 32) as u32)], Mods::default()).unwrap(),
+        ];
+        for k in 0..4u32 {
+            insns.push(assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(20 + k as u16)], Mods::default()).unwrap());
+            insns.push(vec![0xDC70_8000 | (4 * k), 0x007D_0402]);
+        }
+        let mut code = program(&insns);
+        insns[1][1] = code.len() as u32 - 4;
+        code = program(&insns);
+        code.extend(TABLE.iter().flat_map(|w| w.to_le_bytes()));
+        let opts = ShaderOptions {
+            stage: ShaderStage::Compute,
+            wave64: false,
+            workgroup_size: [32, 1, 1],
+            user_sgpr_count: 8,
+            ..ShaderOptions::default()
+        };
+        let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
+        let prog = Program::new(&code, false).unwrap();
+        let mut wave = Wave::new(0);
+        wave.s[usize::from(EXEC)] = u32::MAX;
+        let mut host = Out;
+        let mut cpu = Machine::new(&prog, wave, &mut host);
+        cpu.run().unwrap();
+        let expected: Vec<u32> = (0..4).map(|k| cpu.wave.s[20 + k]).collect();
+        assert_eq!(&expected[..records as usize / 4], &TABLE[..records as usize / 4], "the interpreter reads the table");
+        let mut mem = HashMap::new();
+        eval_spirv_lane0_with_push(&compiled.words, &[0; 8], &mut mem);
+        let got: Vec<u32> = (0..4).map(|k| mem[&(OUT + 4 * k)]).collect();
+        assert_eq!(got, expected, "{records} bytes in the buffer");
     }
 }
 
@@ -5845,6 +6127,41 @@ fn paired_compute_flattens_local_size_and_rebuilds_invocation_id() {
                 "group [{gx},{gy},{gz}] idx={idx} expected ({x},{y},{z})"
             );
         }
+    }
+}
+
+#[test]
+fn a_valu_write_into_scalar_code_254_leaves_exec() {
+    let a = |name: &str, dst: Option<Arg>, src: &[Arg]| assemble(name, dst, src, Mods::default()).unwrap();
+    const OUT: u64 = 0x0400_0000;
+    let cases = [
+        // VOP3 v_readlane_b32 with vdst 254, reading lane 0 of v1 = 0
+        ("v_readlane_b32", [0xD400_0000 | 0x360 << 16 | 254, (256 + 1) | (128 << 9)]),
+        // VOP3 v_cmp_ne_u32 with vdst 254, comparing v0 with itself: no lane is set
+        ("v_cmp_ne_u32", [0xD400_0000 | 0x0c5 << 16 | 254, 256 | (256 << 9)]),
+    ];
+    for (what, write) in cases {
+        let mut words = Vec::new();
+        words.extend(a("v_mov_b32", Some(Arg::V(1)), &[Arg::Code(128)]));
+        words.extend(write);
+        words.extend(a("v_mov_b32", Some(Arg::V(4)), &[Arg::S(126)]));
+        words.extend(a("v_lshlrev_b32", Some(Arg::V(2)), &[Arg::Code(128 + 2), Arg::V(0)]));
+        words.extend(a("v_add_nc_u32", Some(Arg::V(2)), &[Arg::Lit(OUT as u32), Arg::V(2)]));
+        words.extend(a("v_mov_b32", Some(Arg::V(3)), &[Arg::Code(128)]));
+        // global_store_dword v[2:3], v4, off
+        words.extend([0xDC70_8000, 0x007D_0402]);
+        words.push(S_ENDPGM);
+        let opts = ShaderOptions {
+            stage: ShaderStage::Compute,
+            workgroup_size: [32, 1, 1],
+            target: Target { wave64: super::Wave64::Native, ..Target::default() },
+            ..ShaderOptions::default()
+        };
+        let compiled = translate_gfx10_to_spirv(&words_to_bytes(&words), &opts).unwrap();
+        let mut mem = HashMap::new();
+        simt::run_workgroup(&compiled.words, 32, &mut mem);
+        let stored: Vec<u32> = (0..32u32).filter_map(|lane| mem.get(&(OUT + 4 * u64::from(lane))).copied()).collect();
+        assert_eq!(stored, vec![u32::MAX; 32], "{what}: every lane stores exec_lo, still all ones");
     }
 }
 
@@ -6022,5 +6339,56 @@ fn split_utof_is_gated_on_target_fact_and_matches_interpreter() {
             eval_spirv_lane0(&compiled.words, &mut mem);
             assert_eq!(mem[&OUT], want, "sdwa cvt sel={sel} sext={sext}");
         }
+    }
+}
+
+#[test]
+fn empty_then_non_empty_else_if_elides_empty_arm_and_validates() {
+    // Forward `s_cbranch_scc1 +1` jumps straight to the merge block (`taken == merge`),
+    // producing a `Region::If` with an empty `then` arm and a non-empty `else` arm.
+    // The emitter must branch directly `(cond ? merge : else_lbl)` without an empty `then` block.
+    const OUT: u64 = 0x2000_0000;
+    let a = |name: &str, dst: Option<Arg>, src: &[Arg]| {
+        assemble(name, dst, src, Mods::default()).unwrap()
+    };
+    let make = |s0_val: u32| {
+        let mut words = Vec::new();
+        words.extend(a("s_mov_b32", Some(Arg::S(0)), &[Arg::Lit(s0_val)]));
+        words.extend(a("v_mov_b32", Some(Arg::V(1)), &[Arg::Lit(10)]));
+        words.extend(a("s_cmp_eq_u32", None, &[Arg::S(0), Arg::Code(128)]));
+        let else_arm = a("v_mov_b32", Some(Arg::V(1)), &[Arg::Lit(42)]);
+        words.push(0xBF85_0000 | (else_arm.len() as u32)); // s_cbranch_scc1 +len -> skip fallthrough to merge
+        words.extend(else_arm);
+        words.extend(a("v_mov_b32", Some(Arg::V(6)), &[Arg::Lit(OUT as u32)]));
+        words.extend(a("v_mov_b32", Some(Arg::V(7)), &[Arg::Lit((OUT >> 32) as u32)]));
+        words.extend([0xDC70_8000, 0x007D_0106]); // global_store_dword v[6:7], v1, off
+        words.push(S_ENDPGM);
+        words_to_bytes(&words)
+    };
+    let opts = ShaderOptions {
+        stage: ShaderStage::Compute,
+        wave64: false,
+        workgroup_size: [32, 1, 1],
+        vgprs: 8,
+        strip_custom_ext_for_validation: true,
+        ..ShaderOptions::default()
+    };
+    for (s0_val, want) in [(0u32, 10u32), (1u32, 42u32)] {
+        let compiled = translate_gfx10_to_spirv(&make(s0_val), &opts).unwrap();
+        assert_spirv_valid(&compiled.as_bytes());
+        let insts = spirv_insts(&compiled.words);
+        let merge_to_true = insts.windows(2).any(|w| {
+            w[0].0 == OP_SELECTION_MERGE
+                && w[1].0 == OP_BRANCH_CONDITIONAL
+                && w[0].1[0] == w[1].1[1]
+                && w[0].1[0] != w[1].1[2]
+        });
+        assert!(
+            merge_to_true,
+            "expected OpBranchConditional with true-target == selection merge"
+        );
+        let mut mem = HashMap::new();
+        eval_spirv_lane0(&compiled.words, &mut mem);
+        assert_eq!(mem[&OUT], want, "s0={s0_val}");
     }
 }

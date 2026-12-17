@@ -2,7 +2,6 @@
 #![allow(non_snake_case)]
 // Title code calls these through its import table, passing pointers the real
 // API would trust.
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CStr, c_char, c_void};
 use pengvin_probe::Mutex;

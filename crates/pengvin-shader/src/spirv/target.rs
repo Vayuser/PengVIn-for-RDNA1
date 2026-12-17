@@ -159,10 +159,13 @@ impl Default for Target {
 
 impl Target {
     pub fn native(&self) -> bool {
+        self.native_lanes() && self.ray_nodes == RayNodes::Native
+    }
+
+    pub fn native_lanes(&self) -> bool {
         self.descriptors == Descriptors::Raw
             && self.addresses == Addresses::Identity
             && self.wave64 == Wave64::Native
-            && self.ray_nodes == RayNodes::Native
     }
 
     pub fn unported(&self) -> Option<&'static str> {
@@ -265,7 +268,7 @@ mod tests {
     use crate::harness::Mode;
     use crate::native::{ResourceType, RootType, UsedResource};
     use crate::spirv::{
-        ComputeProbe, HashedTableCbvs, HashedVertexExtents, MeshTopology, PROBE_REGS, Probe, ProbeGroup, ProbeReg,
+        ComputeProbe, HashedPixelReads, HashedTableCbvs, HashedVertexExtents, MeshTopology, PROBE_REGS, Probe, ProbeGroup, ProbeReg,
         ShaderOptions, ShaderStage,
     };
 
@@ -365,7 +368,7 @@ mod tests {
             ps_shader_mask: o.ps_shader_mask,
             ps_z_format: o.ps_z_format,
             db_shader_control: o.db_shader_control,
-            ps_quad_mask: o.ps_quad_mask,
+            ps_quad_mask: false,
             ps_baryc_cntl: o.ps_baryc_cntl,
             ps_per_sample: o.ps_per_sample,
             vs_clip_cntl: o.vs_clip_cntl,
@@ -425,14 +428,16 @@ mod tests {
             ps_shader_mask: 59,
             ps_z_format: 61,
             db_shader_control: 67,
-            ps_quad_mask: true,
             ps_baryc_cntl: 71,
             ps_per_sample: true,
+            ps_dual_source: false,
             vs_clip_cntl: 73,
             vs_pos_format: 79,
             mesh_max_vertices: 83,
             mesh_max_primitives: 89,
             mesh_topology: MeshTopology::Lines,
+            mesh_statistics: false,
+            mesh_rows: false,
             ngg_es_verts: 97,
             payload_bytes: 101,
             dispatch_threads: true,
@@ -552,6 +557,15 @@ mod tests {
                     "{host:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_quad_mask_word_keys_pixel_stages_only() {
+        for program in [ShaderOptions::default(), every_field_set()] {
+            let word = ShaderOptions { target: Target { quad_mask_word: true, ..program.target }, ..program.clone() };
+            assert_eq!(bytes(&program), bytes(&legacy(&program)));
+            assert_eq!(bytes(&word) != bytes(&program), program.stage == ShaderStage::Pixel, "{:?}", program.stage);
         }
     }
 

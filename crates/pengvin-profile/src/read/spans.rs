@@ -265,6 +265,7 @@ pub(crate) struct Counted {
     pub label: String,
     pub count: u64,
     pub sum: Option<u64>,
+    pub value: Option<u64>,
     pub most: (u64, u64),
 }
 
@@ -317,28 +318,43 @@ pub(crate) fn gather(recording: &Recording, frames: Option<(u64, u64)>, thread: 
     let inside = recording.frames_in(from, to);
     let numbers = frames.unwrap_or((0, u64::MAX));
     let rate = recording.ticks_per_ns();
-    let mut tallied: BTreeMap<String, (u64, Option<u64>, HashMap<u64, u64>)> = BTreeMap::new();
+    #[derive(Default)]
+    struct Tally {
+        count: u64,
+        nanos: Option<u64>,
+        value: Option<u64>,
+        by_frame: HashMap<u64, u64>,
+    }
+    let mut tallied = BTreeMap::<String, Tally>::new();
     for [frame, _, slot, count, sum] in recording.tallied(numbers.0, numbers.1, mask.as_deref()) {
         let slot = slot as u32;
-        let (label, sum) = match (recording.edges.get(&slot), recording.sites.get(slot as usize)) {
+        let entry = match (
+            recording.edges.get(&slot),
+            recording.sites.get(slot as usize),
+        ) {
             (Some(edge), _) if edge.timed => continue,
-            (Some(edge), _) => (api(&edge.name).to_owned(), None),
-            (None, Some(site)) if site.kind == Some(SiteKind::TallyTime) => (site.name.clone(), Some((sum as f64 / rate) as u64)),
-            (None, Some(site)) if site.kind == Some(SiteKind::TallyValue) => (site.name.clone(), None),
+            (Some(edge), _) => tallied.entry(api(&edge.name).to_owned()).or_default(),
+            (None, Some(site)) if site.kind == Some(SiteKind::TallyTime) => {
+                let entry = tallied.entry(site.name.clone()).or_default();
+                *entry.nanos.get_or_insert(0) += (sum as f64 / rate) as u64;
+                entry
+            }
+            (None, Some(site)) if site.kind == Some(SiteKind::TallyValue) => {
+                let entry = tallied.entry(site.name.clone()).or_default();
+                let value = entry.value.get_or_insert(0);
+                *value = value.wrapping_add(sum);
+                entry
+            }
             _ => continue,
         };
-        let entry = tallied.entry(label).or_default();
-        entry.0 += count;
-        if let Some(sum) = sum {
-            entry.1 = Some(entry.1.unwrap_or(0) + sum);
-        }
-        *entry.2.entry(frame).or_default() += count;
+        entry.count += count;
+        *entry.by_frame.entry(frame).or_default() += count;
     }
     let mut counted: Vec<Counted> = tallied
         .into_iter()
-        .map(|(label, (count, sum, by_frame))| {
+        .map(|(label, Tally { count, nanos, value, by_frame })| {
             let most = by_frame.into_iter().max_by_key(|&(frame, count)| (count, std::cmp::Reverse(frame))).unwrap_or((0, 0));
-            Counted { label, count, sum, most }
+            Counted { label, count, sum: nanos, value, most }
         })
         .collect();
     counted.sort_by(|a, b| (std::cmp::Reverse(a.sum.unwrap_or(0)), std::cmp::Reverse(a.count), &a.label).cmp(&(std::cmp::Reverse(b.sum.unwrap_or(0)), std::cmp::Reverse(b.count), &b.label)));
@@ -435,6 +451,7 @@ pub fn spans(recording: &Recording, frames: Option<(u64, u64)>, thread: Option<&
                 "name": counted.label,
                 "count": counted.count,
                 "ms": counted.sum.map(|sum| sum as f64 / 1e6),
+                "sum": counted.value,
                 "most_in_a_frame": {"frame": counted.most.0, "count": counted.most.1},
             })).collect::<Vec<_>>(),
         });
@@ -488,12 +505,17 @@ pub fn spans(recording: &Recording, frames: Option<(u64, u64)>, thread: Option<&
         for counted in gathered.counted.iter().take(limit) {
             let _ = writeln!(
                 out,
-                "{:>11} {:>9.1} {:>9} {:>18}  {}",
+                "{:>11} {:>9.1} {:>9} {:>18}  {}{}",
                 grouped(counted.count),
                 counted.count as f64 / per,
                 counted.sum.map(ms).unwrap_or_default(),
                 format!("{} ({})", counted.most.0, grouped(counted.most.1)),
                 counted.label,
+                counted
+                    .value
+                    .filter(|&sum| sum != counted.count)
+                    .map(|sum| format!(" (sum: {})", grouped(sum)))
+                    .unwrap_or_default(),
             );
         }
         if gathered.counted.len() > limit {

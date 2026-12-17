@@ -1,0 +1,7 @@
+# Stay at the isolated save's spawn. Settle the world, provider and weather before sampling.
+clock 12:00
+weather am_sunny
+wait 36
+clock 12:00
+wait 10
+shot providers

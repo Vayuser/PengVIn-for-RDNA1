@@ -209,8 +209,8 @@ impl Gathered<'_> {
     }
 
     pub fn warn(&self, out: &mut String) {
-        if let Some(lost) = self.recording.lost_samples() {
-            let _ = writeln!(out, "! {:.0}% of the samples were lost over the run: cpu times are short by about that much", lost * 100.0);
+        if let Some(lost) = self.recording.sample_loss_ceiling() {
+            let _ = writeln!(out, "! up to {:.1}% of cpu samples lost across the run; the same ring also carries faults and tagged ops", lost * 100.0);
         }
     }
 
@@ -259,8 +259,7 @@ pub(crate) fn counters(recording: &Recording, cpu: &Cpu<'_>) -> Result<HashMap<S
     let def = recording.facts.get("cpu counters");
     let get = |name: &str| def.and_then(|def| def.field(name)).and_then(|at| rows.columns.get(at)).map_or(&[][..], Vec::as_slice);
     let columns = [get("instructions"), get("cycles"), get("misses"), get("ran")];
-    for i in 0..rows.len() {
-        let stream = rows.stream[i];
+    for (i, &stream) in rows.stream.iter().enumerate() {
         if !mask.as_ref().is_none_or(|mask| mask.get(stream as usize).copied().unwrap_or(false)) {
             continue;
         }
@@ -332,7 +331,7 @@ pub fn top(recording: &Recording, cpu: &Cpu<'_>, by: By, inclusive: bool) -> Res
         let value = json!({
             "samples": total,
             "cpu_ms": to_ms(total),
-            "lost_share": recording.lost_samples(),
+            "sample_loss_ceiling": recording.sample_loss_ceiling(),
             "of": gathered.what,
             "modules": modules.iter().map(|(module, own, _)| json!({"module": module, "self_ms": to_ms(*own)})).collect::<Vec<_>>(),
             "rows": rows,
@@ -547,7 +546,7 @@ pub fn callers(recording: &Recording, name: &str, cpu: &Cpu<'_>, depth: usize, l
             "ms": (root.samples * gathered.period) as f64 / 1e6,
             "self_ms": (own * gathered.period) as f64 / 1e6,
             "of": gathered.what,
-            "lost_share": recording.lost_samples(),
+            "sample_loss_ceiling": recording.sample_loss_ceiling(),
             "callers": tree,
         });
         return Ok(format!("{value}\n"));
@@ -635,7 +634,7 @@ pub fn tree(recording: &Recording, name: Option<&str>, cpu: &Cpu<'_>, depth: usi
             "ms": (root.samples * gathered.period) as f64 / 1e6,
             "self_ms": (root.own * gathered.period) as f64 / 1e6,
             "of": gathered.what,
-            "lost_share": recording.lost_samples(),
+            "sample_loss_ceiling": recording.sample_loss_ceiling(),
             "calls": inner,
         });
         return Ok(format!("{value}\n"));

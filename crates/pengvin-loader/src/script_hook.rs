@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use anyhow::{Result, bail};
 
+use crate::geometry_probe::{self, CANDIDATES, Probe};
+
 const TIMESTAMP: u32 = 1_794_606_036;
 const SCRIPT_CALL: usize = 0x3de_1f10;
 const SCRIPT_CALL_HEAD: [u8; 14] = [
@@ -79,6 +81,11 @@ pub(crate) enum Native {
     SetCamCoord,
     SetCamRot,
     SetCamFov,
+    GetFinalRenderedCamCoord,
+    GetFinalRenderedCamRot,
+    ProbeRay,
+    ProbeSweep,
+    ProbeResult,
 }
 
 /// The last four are the engine's own teleport; their ids were read in their handlers, which have the usual shape.
@@ -202,9 +209,9 @@ const DOWNTOWN_NATIVES: [(Native, &str, u64, usize); 8] = [
     ),
     (
         Native::SetCamRelative,
-        "_0x19A22EB794602C16 (camera heading, pitch)",
-        0x19A2_2EB7_9460_2C16,
-        0x3CD_0020,
+        "_0x9DE5429C2D9AB686 (camera heading, pitch, rate)",
+        0x9DE5_429C_2D9A_B686,
+        0x3CC_DBD0,
     ),
     (
         Native::GetVehiclePedIsUsing,
@@ -334,8 +341,18 @@ const FLIGHT_NATIVES: [(Native, &str, u64, usize); 5] = [
     (Native::SetCamRot, "SET_CAM_ROT", 0xF528_78E6_9C20_597E, 0x3CD_67E0),
     (Native::SetCamFov, "SET_CAM_FOV", 0x7726_2BD6_D899_91A6, 0x3CD_6640),
 ];
-const TOTAL_NATIVES: usize =
-    NATIVES.len() + DOWNTOWN_NATIVES.len() + MENU_NATIVES.len() + FLIGHT_NATIVES.len();
+// The camera frame generation is given (`display.frame_generation`): ids and handlers as ScriptHook VI's NativeDB has
+// them for 1.0.2.1 ("corroborated"), each `mov rcx, id` found once in the executable, in its handler.
+const CAMERA_NATIVES: [(Native, &str, u64, usize); 2] = [
+    (Native::GetFinalRenderedCamCoord, "GET_FINAL_RENDERED_CAM_COORD", 0x13D4_BE90_ACAD_1FDA, 0x3CD_2F10),
+    (Native::GetFinalRenderedCamRot, "GET_FINAL_RENDERED_CAM_ROT", 0x7A22_D935_9FD9_7A42, 0x3CD_3090),
+];
+const TOTAL_NATIVES: usize = NATIVES.len()
+    + DOWNTOWN_NATIVES.len()
+    + MENU_NATIVES.len()
+    + FLIGHT_NATIVES.len()
+    + CAMERA_NATIVES.len()
+    + CANDIDATES.len();
 
 fn native_name(index: usize) -> &'static str {
     NATIVES
@@ -343,6 +360,8 @@ fn native_name(index: usize) -> &'static str {
         .chain(&DOWNTOWN_NATIVES)
         .chain(&MENU_NATIVES)
         .chain(&FLIGHT_NATIVES)
+        .chain(&CAMERA_NATIVES)
+        .chain(&CANDIDATES)
         .nth(index)
         .map_or("?", |e| e.1)
 }
@@ -425,7 +444,9 @@ fn functions(base: usize, pdata: &pengvin_pe::SectionInfo) -> Vec<(u32, u32)> {
     let words =
         unsafe { std::slice::from_raw_parts((base + pdata.rva as usize) as *const u32, count * 3) };
     let mut all: Vec<(u32, u32)> = words
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|w| (w[0], w[1]))
         .filter(|&(b, e)| b != 0 && e > b)
         .collect();
@@ -546,6 +567,14 @@ impl Stub {
         unsafe { AtomicU32::from_ptr((self.code + PAGE + D_LAST_FRAME) as *mut u32) }
     }
 
+    /// Ticks again on each new value of the `u32` at `frame_at` after a [`Stub::hold`].
+    pub(crate) fn release(&self, frame_at: usize) {
+        // SAFETY: our data page; an aligned 8-byte store, which the stub reads whole.
+        unsafe {
+            AtomicUsize::from_ptr((self.code + PAGE + D_FRAME_AT) as *mut usize).store(frame_at, Ordering::Release)
+        };
+    }
+
     /// No more ticks: the stub compares a cell that stays 0 with the last frame, set to 0.
     pub(crate) fn hold(&self) {
         let data = self.code + PAGE;
@@ -576,14 +605,45 @@ struct Hook {
     downtown: bool,
     menu: bool,
     flight: bool,
+    /// The camera natives are bound: each tick gives frame generation the rendered camera.
+    camera: bool,
+    holdable: bool,
+    probe: Option<std::sync::Mutex<Probe>>,
 }
 
 static HOOK: OnceLock<Hook> = OnceLock::new();
+static HELD: AtomicBool = AtomicBool::new(false);
+
+/// Lets a hook installed held start ticking: a benchmark was asked for.
+pub(crate) fn release_held() {
+    if HELD.swap(false, Ordering::SeqCst)
+        && let Some(hook) = HOOK.get()
+    {
+        hook.stub.release(hook.base + FRAME_NUMBER);
+        tracing::info!("script hook: released for a benchmark");
+    }
+}
+
+fn hold_again(hook: &Hook) {
+    let asks = crate::route::flight::asks();
+    let armed = LANDING_GAMEPLAY.get().is_some_and(|landing| (landing.armed)());
+    if !crate::route::flight::settled(armed) {
+        return;
+    }
+    hook.stub.hold();
+    HELD.store(true, Ordering::SeqCst);
+    crate::route::flight::stand_down();
+    if crate::route::flight::asks() == asks {
+        tracing::info!("script hook: held again after the benchmark");
+    } else {
+        crate::route::flight::activate();
+    }
+}
 
 pub(crate) fn process_ms() -> u128 {
     process_us() / 1000
 }
-fn process_us() -> u128 {
+pub(crate) fn process_us() -> u128 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     START
         .get_or_init(std::time::Instant::now)
@@ -742,12 +802,20 @@ extern "win64" fn script_tick(thread: usize) {
         return;
     }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tick(hook, thread)));
-    if result.is_err() {
-        crate::route::flight::disarm();
-        tracing::error!("script hook: the tick panicked; no more ticks");
-        hook.stub.hold();
+    match result {
+        Ok(exit) => {
+            BUSY.store(false, Ordering::Release);
+            if let Some(exit) = exit {
+                exit.request();
+            }
+        }
+        Err(_) => {
+            crate::route::flight::disarm();
+            tracing::error!("script hook: the tick panicked; no more ticks");
+            hook.stub.hold();
+            BUSY.store(false, Ordering::Release);
+        }
     }
-    BUSY.store(false, Ordering::Release);
 }
 
 static CHAIN: pengvin_probe::Mutex<String> = pengvin_probe::Mutex::new(String::new());
@@ -774,13 +842,23 @@ impl Drop for ScriptContext {
     }
 }
 
-fn tick(hook: &Hook, thread: usize) {
+struct LandingGameplayObserver {
+    armed: fn() -> bool,
+    pending: fn() -> bool,
+    observe: fn(bool),
+}
+
+static LANDING_GAMEPLAY: OnceLock<LandingGameplayObserver> = OnceLock::new();
+
+pub fn observe_landing_gameplay(armed: fn() -> bool, pending: fn() -> bool, observe: fn(bool)) {
+    let _ = LANDING_GAMEPLAY.set(LandingGameplayObserver { armed, pending, observe });
+}
+
+fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExit> {
     // SAFETY: reads of the title's globals (in `.data`) and of this thread's block.
     unsafe {
         let frame = ((hook.base + FRAME_NUMBER) as *const u32).read_volatile();
-        let Some(block) = crate::title_tls::title_block() else {
-            return;
-        };
+        let block = crate::title_tls::title_block()?;
         let current = (block + TLS_SCRIPT_THREAD) as *mut usize;
         let was = current.read();
         let running = |t: usize| t != 0 && ((t + THREAD_CALLS) as *const u32).read() != 0;
@@ -797,7 +875,7 @@ fn tick(hook: &Hook, thread: usize) {
             if skipped == 100_000 && TICKED.load(Ordering::Relaxed) == 0 {
                 tracing::warn!("script hook: {skipped} calls on new frames and none outermost yet");
             }
-            return;
+            return None;
         }
         if TICKED.fetch_add(1, Ordering::Relaxed) == 0 {
             tracing::info!(
@@ -807,13 +885,13 @@ fn tick(hook: &Hook, thread: usize) {
         }
         let instance = ((thread + THREAD_INSTANCE) as *const usize).read();
         if instance == 0 {
-            return;
+            return None;
         }
         let thread_id = ((instance + INSTANCE_ID) as *const u32).read();
         let ped = ((hook.base + PLAYER_PED) as *const usize).read_volatile();
         if hook.downtown && ped == 0 {
             hook.stub.last_frame().store(frame, Ordering::Relaxed);
-            return;
+            return None;
         }
         let id = (block + TLS_SCRIPT_ID) as *mut u32;
         let id_was = id.read();
@@ -830,7 +908,7 @@ fn tick(hook: &Hook, thread: usize) {
                 if crate::route::downtown::finished() {
                     hook.stub.hold();
                 }
-                return;
+                return None;
             }
         } else if !hook.menu {
             current.write(thread);
@@ -851,76 +929,258 @@ fn tick(hook: &Hook, thread: usize) {
                 *c = chain.join("<");
             }
         }
+        if hook.camera {
+            *CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = rendered_camera(&natives);
+        }
         if hook.downtown {
             crate::route::downtown::tick(&natives);
             if crate::route::downtown::finished() {
                 hook.stub.hold();
             }
-        } else if hook.flight {
-            crate::route::flight::tick(frame, ped != 0, &natives);
         } else {
+            if hook.flight && crate::route::flight::requested() {
+                if tick_world {
+                    crate::route::flight::service_benchmark_results();
+                    if let Some(landing) = LANDING_GAMEPLAY.get()
+                        && (landing.pending)()
+                        && !crate::keyboard_events::IN_MENU.load(Ordering::Acquire)
+                        && pengvin_win32::window::focused()
+                    {
+                        (landing.observe)(crate::route::flight::benchmark_gameplay_ready(ped != 0, &natives));
+                    }
+                }
+                let (active, exit) =
+                    crate::route::flight::tick(frame, ped != 0, &natives, tick_world);
+                if tick_world
+                    && ped != 0
+                    && exit.is_none()
+                    && let Some(probe) = &hook.probe
+                    && let Ok(mut probe) = probe.try_lock()
+                {
+                    probe.tick(frame, &natives);
+                }
+                if active {
+                    hook.stub.last_frame().store(frame, Ordering::Relaxed);
+                    return exit;
+                }
+                if hook.holdable && tick_world {
+                    hold_again(hook);
+                }
+            }
             if tick_world {
                 crate::route::tour::tick(frame, ped != 0, &natives);
+                crate::route::scene::tick(frame, ped != 0, &natives);
             }
             if hook.menu && !crate::mod_menu::tick(frame, ped != 0, &natives) {
                 hook.stub.last_frame().store(frame, Ordering::Relaxed);
             }
         }
     }
+    None
 }
+
+pub use crate::route::flight::{
+    BENCHMARK_CLOCK, BENCHMARK_INVINCIBLE, BENCHMARK_MAX_WANTED_LEVEL, BENCHMARK_WEATHER,
+    BenchmarkAvailability, BenchmarkExportAck, BenchmarkFlightEvent, BenchmarkFlightHooks, BenchmarkOrigin,
+    BenchmarkResults, BenchmarkResultsAction, BenchmarkResultsHooks, BenchmarkRunOutcome,
+    BenchmarkSegment, BenchmarkSessionEvent, BenchmarkSessionHooks, BenchmarkStart, activate as arm_benchmark,
+    benchmark_availability,
+    benchmark_curtain_active, benchmark_menu_accept, benchmark_preparation_error, benchmark_results_key, benchmark_route_hash,
+    benchmark_title_build_id, builtin_benchmark_route_hash, install_benchmark_flight_hooks,
+    install_benchmark_present_id_reader, install_benchmark_results_hooks,
+    install_benchmark_session_hooks, poll_benchmark_results_keys, request_benchmark,
+    request_benchmark_from, restore_after_benchmark, set_benchmark_results_silent,
+    show_benchmark_results, update_benchmark_results_export,
+};
 
 #[derive(Debug, Clone)]
 pub struct Script {
     pub route: crate::route::Route<std::convert::Infallible>,
+    pub benchmark_flight: bool,
     pub spin: u32,
     pub look_down: u32,
     pub spin_stick: crate::route::SpinStick,
     pub aim: crate::route::Aim,
     pub weapon_wheel: Option<crate::route::Wheel>,
     pub clock: Option<crate::route::Clock>,
+    /// The folder a scene's shots are written to.
+    pub shots: std::path::PathBuf,
+}
+
+/// The title's rendered camera as of the last tick: position, up, right, forward, in world metres (z up).
+static CAMERA: std::sync::Mutex<Option<[[f32; 3]; 4]>> = std::sync::Mutex::new(None);
+
+/// The title's rendered camera as of the last script tick (position, up, right, forward), for frame
+/// generation; `None` before the first tick, or without `display.frame_generation` or the hook.
+pub fn camera() -> Option<[[f32; 3]; 4]> {
+    *CAMERA.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The rendered camera: its coordinates, and its rotation in rotation order 2 (pitch, roll, heading; radians, as
+/// SET_CAM_ROT takes them in this title), turned into its axes. `None` when a value is not finite.
+fn rendered_camera(n: &Natives<'_>) -> Option<[[f32; 3]; 4]> {
+    let v3 = |c: Cells| [f32::from_bits(c.0[0] as u32), f32::from_bits((c.0[0] >> 32) as u32), f32::from_bits(c.0[1] as u32)];
+    let at = v3(n.call(Native::GetFinalRenderedCamCoord, &mut crate::route::tour::cells(&[]), 0, 2));
+    let rot = v3(n.call(Native::GetFinalRenderedCamRot, &mut crate::route::tour::cells(&[2]), 1, 2));
+    once_rot(rot);
+    let [up, right, forward] = axes(rot);
+    let camera = [at, up, right, forward];
+    camera.as_flattened().iter().all(|v| v.is_finite()).then_some(camera)
+}
+
+fn once_rot(rot: [f32; 3]) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::info!(?rot, "frame generation: the title's first rendered camera rotation"));
+}
+
+/// Up, right and forward of a camera turned by (pitch, roll, heading) in rotation order 2: heading about z, then
+/// pitch about x, then roll about y, applied to the camera's own right x, forward y and up z.
+fn axes([pitch, roll, heading]: [f32; 3]) -> [[f32; 3]; 3] {
+    let ((sp, cp), (sr, cr), (sh, ch)) = (pitch.sin_cos(), roll.sin_cos(), heading.sin_cos());
+    let forward = [-sh * cp, ch * cp, sp];
+    let right = [ch * cr - sh * sp * sr, sh * cr + ch * sp * sr, -cp * sr];
+    let up = [ch * sr + sh * sp * cr, sh * sr - ch * sp * cr, cp * cr];
+    [up, right, forward]
 }
 
 /// # Safety
 /// `image` is the title, mapped, its imports bound, and no title thread runs yet.
 pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: fn() -> u64) {
+    let settings = crate::settings::settings();
+    let script = settings.script.as_ref();
+    let probe = geometry_probe::asked(settings, info);
     let downtown = crate::route::downtown::requested();
+    crate::route::flight::configure_benchmark_probe(sample);
     let flight = (!downtown).then(crate::route::flight::asked).flatten();
+    let benchmark_flight = script.is_some_and(|s| s.benchmark_flight);
+    if benchmark_flight && flight.is_none() {
+        crate::route::flight::abort_setup();
+        return;
+    }
     let tour = (!downtown && flight.is_none())
         .then(crate::route::tour::Switches::asked)
         .flatten();
+    let scene = (!downtown && flight.is_none())
+        .then(crate::route::scene::asked)
+        .flatten();
     let menu = (!downtown && flight.is_none()).then(crate::mod_menu::requested).flatten();
-    if !downtown && flight.is_none() && tour.is_none() && menu.is_none() {
+    let session = !downtown && settings.benchmark_session.is_some();
+    let camera = settings.frame_generation;
+    // With nothing else ticking, the hook goes in held: the stub never calls in until a run is asked for.
+    let held = session && flight.is_none() && tour.is_none() && scene.is_none() && menu.is_none() && !camera;
+    if !downtown && flight.is_none() && tour.is_none() && scene.is_none() && menu.is_none() && !session && !camera {
         return;
     }
-    let route_natives = downtown
-        || flight.is_some()
-        || menu.is_some()
-        || tour.as_ref().is_some_and(crate::route::tour::Switches::sets_camera);
+    let route_natives = |flight: bool| {
+        downtown
+            || flight
+            || menu.is_some()
+            || tour.as_ref().is_some_and(crate::route::tour::Switches::sets_camera)
+            // A scene's weather step calls SET_WEATHER_TYPE, one of these.
+            || scene.is_some()
+    };
     // SAFETY: the caller's promise.
-    match unsafe { install(base, info, downtown, route_natives, menu.is_some(), flight.is_some()) } {
+    let mut installed = unsafe {
+        install(
+            base,
+            info,
+            downtown,
+            route_natives(flight.is_some() || session),
+            menu.is_some(),
+            flight.is_some() || session,
+            camera,
+            held,
+            probe,
+        )
+    };
+    let mut benchmark = session;
+    if let Err(why) = &installed
+        && session
+        && flight.is_none()
+        && !held
+    {
+        tracing::warn!("benchmark: off: the flight sites did not install: {why:#}");
+        benchmark = false;
+        // SAFETY: the caller's promise; a refused install leaves at most the StopRendering guard, which passes calls through.
+        installed = unsafe {
+            install(base, info, downtown, route_natives(false), menu.is_some(), false, camera, false, None)
+        };
+    }
+    if benchmark && installed.is_ok() {
+        crate::route::flight::enable_benchmark();
+    }
+    match installed {
         Ok(()) if downtown => crate::route::downtown::start(sample),
-        Ok(()) if flight.is_some() => crate::route::flight::start(flight.expect("a flight")),
-        Err(why) if flight.is_some() => {
-            tracing::error!("camera flight: off: script hook not installed: {why:#}");
-            crate::route::lost(format_args!("script hook not installed: {why:#}"));
+        Ok(()) if flight.is_some() => {
+            crate::route::flight::activate();
+            crate::route::flight::start(flight.expect("a flight"));
         }
         Ok(()) => {
             if let Some(tour) = tour {
                 crate::route::tour::start(tour);
             }
+            if let Some(scene) = scene {
+                crate::route::scene::start(scene);
+            }
             if let Some(dir) = menu {
                 crate::mod_menu::start(dir);
             }
         }
-        Err(why) if downtown => {
-            tracing::error!("bench route: off: script hook not installed: {why:#}");
-            crate::route::lost(format_args!("script hook not installed: {why:#}"));
-        }
-        Err(why) if tour.is_some() => {
-            tracing::error!("script tour: off: script hook not installed: {why:#}");
-            crate::route::lost(format_args!("script hook not installed: {why:#}"));
-        }
-        Err(why) => tracing::error!("mod menu: off: script hook not installed: {why:#}"),
+        Err(why) => match install_loss(downtown, flight.is_some(), tour.is_some() || scene.is_some(), held, menu.is_some()) {
+            InstallLoss::Flight => {
+                tracing::error!("camera flight: off: script hook not installed: {why:#}");
+                crate::route::lost(format_args!("script hook not installed: {why:#}"));
+                if benchmark_flight {
+                    crate::route::flight::abort_setup();
+                }
+            }
+            InstallLoss::Downtown => {
+                tracing::error!("bench route: off: script hook not installed: {why:#}");
+                crate::route::lost(format_args!("script hook not installed: {why:#}"));
+            }
+            InstallLoss::Tour => {
+                tracing::error!("script tour: off: script hook not installed: {why:#}");
+                crate::route::lost(format_args!("script hook not installed: {why:#}"));
+            }
+            InstallLoss::Session => {
+                tracing::error!("benchmark: off: script hook not installed: {why:#}")
+            }
+            InstallLoss::Menu => {
+                tracing::error!("mod menu: off: script hook not installed: {why:#}")
+            }
+            InstallLoss::Camera => {
+                tracing::warn!("frame generation: no camera for AMD: script hook not installed: {why:#}")
+            }
+        },
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallLoss {
+    Flight,
+    Downtown,
+    Tour,
+    Session,
+    Menu,
+    Camera,
+}
+
+/// Which failure a refused install reports, and for a flight or tour marks the run lost. A tour
+/// comes before the mod menu and the benchmark session, both of which can be on at the same time:
+/// a tour that lost its hook is lost whatever else was asked for.
+fn install_loss(downtown: bool, flight: bool, tour: bool, session: bool, menu: bool) -> InstallLoss {
+    if flight {
+        InstallLoss::Flight
+    } else if downtown {
+        InstallLoss::Downtown
+    } else if tour {
+        InstallLoss::Tour
+    } else if session {
+        InstallLoss::Session
+    } else if menu {
+        InstallLoss::Menu
+    } else {
+        InstallLoss::Camera
     }
 }
 
@@ -931,6 +1191,9 @@ unsafe fn install(
     route_natives: bool,
     menu: bool,
     flight: bool,
+    camera: bool,
+    held: bool,
+    probe: Option<Probe>,
 ) -> Result<()> {
     if info.timestamp != TIMESTAMP {
         bail!(
@@ -980,7 +1243,12 @@ unsafe fn install(
                 .take(if route_natives { DOWNTOWN_NATIVES.len() } else { 0 }),
         )
         .chain(MENU_NATIVES.iter().take(if menu { MENU_NATIVES.len() } else { 0 }))
-        .chain(FLIGHT_NATIVES.iter().take(if flight { FLIGHT_NATIVES.len() } else { 0 }));
+        .chain(FLIGHT_NATIVES.iter().take(if flight { FLIGHT_NATIVES.len() } else { 0 }))
+        .chain(CAMERA_NATIVES.iter().take(if camera { CAMERA_NATIVES.len() } else { 0 }));
+    let flight_restore = MENU_NATIVES.iter().filter(|native| {
+        flight && !menu && matches!(native.0, Native::GetHeading | Native::GetWeather)
+    });
+    let active = active.chain(flight_restore);
     let ids: Vec<u64> = active.clone().map(|n| n.2).collect();
     let title_functions = functions(base, pdata);
     let found = find_handlers(bytes, text_range.clone(), &title_functions, &ids);
@@ -998,6 +1266,31 @@ unsafe fn install(
     if !refused.is_empty() {
         bail!("natives not found as expected: {}", refused.join("; "));
     }
+    let probe = probe.and_then(|probe| {
+        if !flight || !geometry_probe::matches_candidate_build(bytes, &text_range, info) {
+            tracing::warn!("geometry probe: the flight or candidate build signature did not match");
+            return None;
+        }
+        let candidate_ids = CANDIDATES.map(|(_, _, id, _)| id);
+        let found = find_handlers(bytes, text_range.clone(), &title_functions, &candidate_ids);
+        if !CANDIDATES
+            .iter()
+            .zip(&found)
+            .all(|((_, _, _, expected), found)| found.as_ref() == Ok(expected))
+        {
+            tracing::warn!("geometry probe: the candidate handler registrations did not match: {found:?}");
+            return None;
+        }
+        // SAFETY: this fingerprinted image is still in startup and the title cannot enter the sites.
+        if let Err(error) = unsafe { geometry_probe::install_traces(base, bytes) } {
+            tracing::warn!("geometry probe: could not install candidate traces: {error:#}");
+            return None;
+        }
+        for (native, _, _, at) in CANDIDATES {
+            handlers[native as usize] = base + at;
+        }
+        Some(std::sync::Mutex::new(probe))
+    });
     if downtown || menu {
         for (rva, expected) in [
             (
@@ -1043,6 +1336,10 @@ unsafe fn install(
     let stub =
         unsafe { Stub::build_with_head(base + site, base + FRAME_NUMBER, tick, expected.len())? };
     let at = stub.entry();
+    if held {
+        stub.hold();
+        HELD.store(true, Ordering::Release);
+    }
     let hook = HOOK.get_or_init(|| Hook {
         base,
         size,
@@ -1051,10 +1348,13 @@ unsafe fn install(
         downtown,
         menu,
         flight,
+        camera,
+        holdable: held,
+        probe,
     });
     // SAFETY: no title thread runs yet (the caller's promise).
     unsafe { hook.stub.patch()? };
-    tracing::info!("script hook: installed at title+{site:#x} (stub at {at:#x})");
+    tracing::info!(held, "script hook: installed at title+{site:#x} (stub at {at:#x})");
     watch(base);
     Ok(())
 }
@@ -1063,6 +1363,44 @@ unsafe fn install(
 mod tests {
     use super::*;
     use std::arch::x86_64::{__m128i, _mm_set_epi64x, _mm_storeu_si128};
+
+    /// A camera's axes are orthonormal and right-handed (right × forward = up), and level at heading 0 it looks
+    /// along +y with up +z.
+    #[test]
+    fn camera_axes() {
+        assert_eq!(axes([0.0; 3]), [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [-0.0, 1.0, 0.0]]);
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let [up, right, forward] = axes([0.3, -0.2, 2.1]);
+        for (a, b) in [(up, right), (up, forward), (right, forward)] {
+            assert!(dot(a, b).abs() < 1e-6);
+        }
+        for v in [up, right, forward] {
+            assert!((dot(v, v) - 1.0).abs() < 1e-6);
+        }
+        let cross = [right[1] * forward[2] - right[2] * forward[1], right[2] * forward[0] - right[0] * forward[2], right[0] * forward[1] - right[1] * forward[0]];
+        assert!(dot(cross, up) > 0.999_999);
+    }
+
+    #[test]
+    fn a_tour_that_lost_its_hook_reports_lost_whatever_else_was_asked_for() {
+        use InstallLoss::*;
+
+        let cases = [
+            ("a camera flight", false, true, true, false, false, Flight),
+            ("the bench route", true, false, true, false, false, Downtown),
+            ("a tour with the mod menu on", false, false, true, false, true, Tour),
+            ("a tour with a benchmark session", false, false, true, true, false, Tour),
+            ("a benchmark session alone", false, false, false, true, false, Session),
+            ("nothing but the mod menu", false, false, false, false, true, Menu),
+        ];
+        for (case, downtown, flight, tour, session, menu, want) in cases {
+            assert_eq!(
+                install_loss(downtown, flight, tour, session, menu),
+                want,
+                "case {case}"
+            );
+        }
+    }
 
     fn handler(id: u64, short_js: bool) -> Vec<u8> {
         let mut f = vec![
@@ -1197,6 +1535,11 @@ mod tests {
         call(1);
         call(2);
         assert_eq!(ticks(), 2, "held: no more ticks");
+        stub.release(FRAME.as_ptr() as usize);
+        call(3);
+        assert_eq!((ticks(), ARG.load(Ordering::Relaxed)), (3, 3), "released: the held frame ticks");
+        call(4);
+        assert_eq!(ticks(), 3, "released: the same frame goes straight on");
     }
 
     static TICKS: AtomicU32 = AtomicU32::new(0);

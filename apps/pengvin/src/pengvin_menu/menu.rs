@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 const VT_FWUI_PAGE_RVA: usize = 0x61a1ac0;
 const SLOT_PAGE_ON_ATTACH: usize = 26; // +0xd0
 const FN_PAGE_ON_ATTACH_RVA: usize = 0x5949b30;
+const SLOT_PAGE_ON_DETACH: usize = 51; // +0x198
+const FN_PAGE_ON_DETACH_RVA: usize = 0x22bc450;
 
 const VT_FWUI_GRID_RVA: usize = 0x631ad00;
 const SLOT_GRID_DTOR: usize = 0; // +0x00
@@ -29,6 +31,7 @@ const FN_MEM_ALLOC_RVA: usize = 0x4d9c140;
 
 const PAUSE_APP_HASH: u32 = 0x770f1a11;
 const PAUSE_PAGE_ID: u64 = 0xf513ba6d_770f1a11;
+const LANDING_PAGE_ID: u64 = 0x44b19b07_9837fb2e;
 const PAUSE_GRID_ID: u64 = 0x10e9604e_770f1a11;
 const SETTINGS_ITEM_ID: u64 = 0xb662fc4e_770f1a11;
 
@@ -66,6 +69,8 @@ pub static EXIT_LABEL_CSTR: &[u8] = b"Exit Game\0";
 
 static GAME_BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PAGE_ON_ATTACH: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PAGE_ON_DETACH: AtomicUsize = AtomicUsize::new(0);
+static LANDING_HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static ORIG_GRID_DTOR: AtomicUsize = AtomicUsize::new(0);
 static ORIG_TRIGGER_FLOW: AtomicUsize = AtomicUsize::new(0);
 static ORIG_ALERT_ON_ACTION: AtomicUsize = AtomicUsize::new(0);
@@ -228,15 +233,15 @@ fn customize_clone(node: usize, id_xor: u32, out_images: &mut Vec<(usize, u8)>) 
     }
 }
 
-fn patch_accept_behavior(item: usize, event_hash: u32) -> bool {
-    let Some(bag) = read64(item + 0x78) else { return false };
+fn accept_behavior(item: usize) -> Option<(usize, usize)> {
+    let bag = read64(item + 0x78)?;
     if bag < 0x10000 {
-        return false;
+        return None;
     }
     let arr = read64(bag).unwrap_or(0);
     let cnt = (read32(bag + 8).unwrap_or(0) & 0xffff) as usize;
     if arr < 0x10000 || cnt == 0 || cnt > 32 {
-        return false;
+        return None;
     }
     for i in 0..cnt {
         let Some(comp) = read64(arr + i * 8) else { continue };
@@ -244,21 +249,35 @@ fn patch_accept_behavior(item: usize, event_hash: u32) -> bool {
             continue;
         }
         let cvt = read64(comp).and_then(rva_if_image).unwrap_or(0);
-        if cvt == VT_COMP_BEHAVIOR_RVA {
-            let c38 = read32(comp + 0x38).unwrap_or(0);
-            let c78 = read32(comp + 0x78).unwrap_or(0);
-            if c38 == ACCEPT_COMP_HASH {
-                unsafe {
-                    std::ptr::write_volatile((comp + 0x78) as *mut u32, event_hash);
-                }
-                super::log(&format!(
-                    "menu: patched comp[{i}] @{comp:#x} (+0x38={c38:#x}): event hash {c78:#x} -> {event_hash:#x}"
-                ));
-                return c78 == SETTINGS_EVENT_HASH || c78 != 0;
-            }
+        if cvt == VT_COMP_BEHAVIOR_RVA && read32(comp + 0x38) == Some(ACCEPT_COMP_HASH) {
+            return Some((i, comp));
         }
     }
-    false
+    None
+}
+
+fn patch_accept_behavior(item: usize, event_hash: u32) -> bool {
+    let Some((i, comp)) = accept_behavior(item) else { return false };
+    let old = read32(comp + 0x78).unwrap_or(0);
+    unsafe { std::ptr::write_volatile((comp + 0x78) as *mut u32, event_hash) };
+    super::log(&format!(
+        "menu: patched comp[{i}] @{comp:#x} (+0x38={ACCEPT_COMP_HASH:#x}): event hash {old:#x} -> {event_hash:#x}"
+    ));
+    old != 0
+}
+
+pub(super) fn trace_row_accept_behavior(row: usize) {
+    let behavior = accept_behavior(row).map(|(_, comp)| comp);
+    let event = behavior.and_then(|comp| read32(comp + 0x78));
+    tracing::debug!(
+        target: "pengvin_menu",
+        row = format_args!("{row:#x}"),
+        row_vtable = ?read64(row).and_then(rva_if_image),
+        component_bag = ?read64(row + 0x78),
+        behavior = ?behavior,
+        event = ?event,
+        "Run benchmark row accept component"
+    );
 }
 
 fn clone_sidebar_item(
@@ -440,12 +459,43 @@ fn inject_pengvin_entry(page: usize) {
     }
 }
 
+/// Per-page-id attach counts, so each page's boot order can be read from the event stream.
+#[derive(Default)]
+struct PageAttaches(std::collections::HashMap<u64, u64>);
+
+impl PageAttaches {
+    fn count(&mut self, id: u64) -> u64 {
+        let n = self.0.entry(id).or_insert(0);
+        *n += 1;
+        *n
+    }
+}
+
+fn report_page_attach(page: usize, id: u64) {
+    static ATTACHES: std::sync::Mutex<Option<PageAttaches>> = std::sync::Mutex::new(None);
+    let mut attaches = ATTACHES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let n = attaches.get_or_insert_with(PageAttaches::default).count(id);
+    tracing::info!(
+        target: "pengvin_menu",
+        id = format_args!("{id:#018x}"),
+        page = format_args!("{page:#x}"),
+        n,
+        "page attached to the tree"
+    );
+}
+
 unsafe extern "win64" fn hk_page_on_attach(page: usize) {
     let orig_addr = ORIG_PAGE_ON_ATTACH.load(Ordering::Acquire);
     let orig: extern "win64" fn(usize) = unsafe { std::mem::transmute(orig_addr) };
     orig(page);
 
     let id = read64(page + 0x80).unwrap_or(0) as u64;
+    report_page_attach(page, id);
+    if id == LANDING_PAGE_ID && LANDING_HOOKED.load(Ordering::Acquire) {
+        pengvin_hle::benchmark_landing_attached(page);
+    }
     if id == PAUSE_PAGE_ID {
         PAUSE_OPENS.fetch_add(1, Ordering::Relaxed);
         PENGVIN_OVERRIDES.store(0, Ordering::Relaxed);
@@ -460,6 +510,16 @@ unsafe extern "win64" fn hk_page_on_attach(page: usize) {
         super::log(&format!("menu: Pause fwuiPage OnAttachToTree page={page:#x} id={id:#x}"));
         inject_pengvin_entry(page);
     }
+}
+
+unsafe extern "win64" fn hk_page_on_detach(page: usize) {
+    if read64(page + 0x80) == Some(LANDING_PAGE_ID as usize) {
+        pengvin_hle::benchmark_landing_detached(page);
+        tracing::info!(target: "pengvin_menu", page = format_args!("{page:#x}"), "landing page detached from the tree");
+    }
+    let orig: extern "win64" fn(usize) =
+        unsafe { std::mem::transmute(ORIG_PAGE_ON_DETACH.load(Ordering::Acquire)) };
+    orig(page);
 }
 
 unsafe extern "win64" fn hk_grid_dtor(grid: usize, flags: u32) -> usize {
@@ -596,34 +656,49 @@ unsafe extern "win64" fn hk_alert_on_action(mgr: usize, event_obj: usize) {
 unsafe extern "win64" fn hk_trigger_flow_action(hash_ptr: *const u32, flow_ctx: *const c_void, flags: u32) -> u32 {
     let orig: extern "win64" fn(*const u32, *const c_void, u32) -> u32 =
         unsafe { std::mem::transmute(ORIG_TRIGGER_FLOW.load(Ordering::Acquire)) };
-    if (flags & 0x48) != 0 && !hash_ptr.is_null() {
-        let h = unsafe { *hash_ptr };
-        if h == PENGVIN_EVENT_HASH {
+    let hash = if hash_ptr.is_null() { None } else { Some(unsafe { *hash_ptr }) };
+    let (result, handled) = match (hash, (flags & 0x48) != 0) {
+        (Some(h), true) if h == PENGVIN_EVENT_HASH => {
             let n = SELECT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
             super::log(&format!(
                 "[PengVIn] Pause sidebar entry 'PengVIn' SELECTED! (count={n}, flags={flags:#x}, ctx={flow_ctx:p}) -> opening PengVIn page"
             ));
             super::page::enter_pengvin_page();
             let settings_hash = SETTINGS_EVENT_HASH;
-            return orig(&settings_hash, flow_ctx, flags);
+            (orig(&settings_hash, flow_ctx, flags), true)
         }
-        if h == EXIT_EVENT_HASH {
+        (Some(h), true) if h == EXIT_EVENT_HASH => {
             super::log(&format!(
                 "[PengVIn] Pause sidebar entry 'Exit Game' SELECTED! (flags={flags:#x}) -> opening confirmation modal"
             ));
             push_exit_confirm_modal();
-            return 1;
+            (1, true)
         }
-        if super::page::handle_action_hash(h) {
-            return 1;
-        }
-    }
-    orig(hash_ptr, flow_ctx, flags)
+        (Some(h), true) if super::page::queue_native_action(h) => (1, true),
+        _ => (orig(hash_ptr, flow_ctx, flags), false),
+    };
+    tracing::debug!(
+        target: "pengvin_menu",
+        hash = ?hash,
+        ctx = format_args!("{flow_ctx:p}"),
+        handled,
+        "TriggerFlowAction"
+    );
+    result
 }
 
 pub fn install(base: usize, cave_cursor: &mut usize) {
     GAME_BASE.store(base, Ordering::SeqCst);
 
+    let detached = hook_vtable_slot(
+        "fwuiPage::OnDetachFromTree",
+        base + VT_FWUI_PAGE_RVA,
+        SLOT_PAGE_ON_DETACH,
+        base + FN_PAGE_ON_DETACH_RVA,
+        hk_page_on_detach as *const () as usize,
+        &ORIG_PAGE_ON_DETACH,
+    );
+    LANDING_HOOKED.store(detached, Ordering::Release);
     hook_vtable_slot(
         "fwuiPage::OnAttachToTree",
         base + VT_FWUI_PAGE_RVA,
@@ -675,4 +750,20 @@ pub fn install(base: usize, cave_cursor: &mut usize) {
     super::ultrawide::install(base, cave_cursor);
     super::engine::install(base);
     super::page::install(base, cave_cursor);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PageAttaches;
+
+    #[test]
+    fn page_attach_counts_stay_per_page_id() {
+        let mut attaches = PageAttaches::default();
+        assert_eq!(attaches.count(0x11), 1);
+        assert_eq!(attaches.count(0x22), 1);
+        assert_eq!(attaches.count(0x11), 2);
+        assert_eq!(attaches.count(0x22), 2);
+        assert_eq!(attaches.count(0x11), 3);
+        assert_eq!(attaches.count(0x33), 1);
+    }
 }

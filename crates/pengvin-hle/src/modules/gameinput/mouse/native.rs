@@ -129,11 +129,36 @@ fn motion(state: &mut Capture, pointer: &Pointer) -> (i32, i32) {
     }
 }
 
+/// Whether the pointer is hidden over the title window because keyboard and mouse are off.
+static HIDDEN_FOR_PAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn allow_look(state: &mut Capture, keyboard_mouse: bool) -> bool {
+    if !keyboard_mouse {
+        release(state, "keyboard_mouse off");
+        // With keyboard and mouse off nothing locks the pointer, so nothing hid it: hide it here,
+        // once, so it does not sit over the picture while a pad plays.
+        if !HIDDEN_FOR_PAD.swap(true, Relaxed) {
+            window::hide_cursor(true);
+            tracing::info!("mouse: the pointer is hidden over the window, keyboard and mouse are off");
+        }
+        return false;
+    }
+    if HIDDEN_FOR_PAD.swap(false, Relaxed) {
+        window::hide_cursor(false);
+    }
+    true
+}
+
 fn look(state: &mut Capture, now: Instant) -> Option<u8> {
     let wheel = window::take_wheel();
-    let pointer = window::focused()
-        .then(window::pointer)
-        .flatten()
+    if !window::focused() {
+        release(state, "focus lost");
+        return None;
+    }
+    if !allow_look(state, crate::settings::settings().keyboard_mouse) {
+        return None;
+    }
+    let pointer = window::pointer()
         .filter(|p| p.width >= 64 && p.height >= 64);
     let Some(pointer) = pointer else {
         release(state, "focus lost");
@@ -182,7 +207,8 @@ fn look(state: &mut Capture, now: Instant) -> Option<u8> {
 const WHEEL_HINT_LEAD: Duration = Duration::from_millis(50);
 
 fn wheel_arrow(state: &mut Capture, pointer: &Pointer, now: Instant) {
-    let on = in_wheel() && wheel_pointer_on();
+    // Not over the radio menu: the mouse picks nothing there.
+    let on = in_wheel() && wheel_pointer_on() && !pengvin_loader::keyboard_events::radio_wheel_held();
     if !on {
         if state.wheel_hint.take().is_some() || state.wheel_free {
             if state.wheel_free {
@@ -272,4 +298,29 @@ pub(in crate::modules::gameinput) fn wheel_pointer_stick(entering: bool) -> (f32
 
 pub(in crate::modules::gameinput) fn minigame_stick() -> (f32, f32) {
     minigame_edge(lock(&CAPTURE).minigame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allow_look_releases_capture_when_keyboard_mouse_is_off() {
+        let mut active = Capture {
+            captured: true,
+            anchor: Some((10, 20)),
+            keys: 0b0101,
+            held: 0b0011,
+            ..Capture::default()
+        };
+        assert!(allow_look(&mut active, true));
+        assert!(active.captured);
+        assert_eq!(active.anchor, Some((10, 20)));
+
+        assert!(!allow_look(&mut active, false));
+        assert!(!active.captured);
+        assert_eq!(active.anchor, None);
+        assert_eq!(active.keys, 0b0101);
+        assert_eq!(active.held, 0b0011);
+    }
 }

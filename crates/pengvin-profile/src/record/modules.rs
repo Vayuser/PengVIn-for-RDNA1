@@ -237,6 +237,8 @@ struct Interned {
     stacks: HashMap<(u32, u32), u32>,
     self_samples: HashMap<u32, u64>,
     waiting: Vec<(u32, u64)>,
+    decoded: Vec<bool>,
+    instructions: Vec<(u32, u64)>,
 }
 
 struct Tables {
@@ -460,6 +462,7 @@ impl Modules {
         let id = tables.interned.frame_functions.len() as u32;
         tables.interned.frames.insert(pc, id);
         tables.interned.frame_functions.push(u32::MAX);
+        tables.interned.decoded.push(false);
         if !self.resolve(map, tables, id, pc, false) {
             tables.interned.waiting.push((id, pc));
         }
@@ -473,7 +476,22 @@ impl Modules {
         self.frame_in(&map, &mut tables, pc)
     }
 
-    pub fn walk(&self, walker: &mut Walker, mut regs: Registers, stack: &dyn Fn(u64) -> Option<u64>, kernel: &[u64]) -> u32 {
+    fn remember(tables: &mut Tables, id: u32, pc: u64) {
+        if !std::mem::replace(&mut tables.interned.decoded[id as usize], true) {
+            tables.interned.instructions.push((id, pc));
+        }
+    }
+
+    pub fn instruction(&self, pc: u64) -> u32 {
+        self.known(pc);
+        let map = self.map.read().unwrap_or_else(|e| e.into_inner());
+        let mut tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
+        let id = self.frame_in(&map, &mut tables, pc);
+        Self::remember(&mut tables, id, pc);
+        id
+    }
+
+    pub fn walk(&self, walker: &mut Walker, mut regs: Registers, stack: &dyn Fn(u64) -> Option<u64>, kernel: &[u64]) -> (u32, u64, u64) {
         let user = regs.rip != 0;
         if user {
             self.known(regs.rip);
@@ -482,15 +500,32 @@ impl Modules {
         let walked = &mut walker.walked;
         walked.clear();
         let mut exact = true;
-        let mut whole = !user;
+        let mut whole = false;
+        let mut reason = 2;
+        let sp = regs.gpr[super::unwind::RSP];
+        let missing = std::cell::Cell::new(None);
+        let stack = &|at| {
+            let result = stack(at);
+            if result.is_none() { missing.set(Some(at)); }
+            result
+        };
         while user && walked.len() < DEEPEST {
             let pc = if exact { regs.rip } else { regs.rip.wrapping_sub(1) };
             walked.push(pc);
             let first = walked.len() == 1;
+            reason = match map.at(pc).map(|module| &module.code) {
+                None => 4,
+                Some(Code::Title(_)) => 3,
+                _ => 2,
+            };
+            missing.set(None);
             let stepped = match map.at(pc) {
                 None => first && leaf(&mut regs, stack) && map.at(regs.rip.wrapping_sub(1)).is_some(),
                 Some(found) => match &found.code {
-                    Code::Title(frames) => frames.step(&mut regs.gpr, &mut regs.rip, stack).is_ok(),
+                    Code::Title(frames) => {
+                        regs.rip = pc;
+                        frames.step(&mut regs.gpr, &mut regs.rip, stack).is_ok()
+                    }
                     Code::Thunks => leaf(&mut regs, stack),
                     Code::Ours { site } if *site != 0 => {
                         regs.rip = site + 1;
@@ -534,6 +569,9 @@ impl Modules {
             }
             exact = false;
         }
+        let needed = missing.get().and_then(|addr| addr.checked_sub(sp)?.checked_add(8));
+        let stop = if !user { 7 } else if whole { 0 } else if walked.len() == DEEPEST { 5 }
+            else if needed.is_some() { 1 } else if missing.get().is_some() { 8 } else { reason };
         walked.reverse();
         walked.extend(kernel.iter().rev().enumerate().map(|(at, &pc)| if at + 1 == kernel.len() { pc } else { pc.wrapping_sub(1) }));
         let mut tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
@@ -551,8 +589,11 @@ impl Modules {
                 }
             };
         }
-        *tables.interned.self_samples.entry(last).or_default() += 1;
-        node
+        if let Some(&pc) = walked.last() {
+            *tables.interned.self_samples.entry(last).or_default() += 1;
+            if kernel.is_empty() { Self::remember(&mut tables, last, pc); }
+        }
+        (node, stop, if stop == 1 { needed.unwrap_or_default() } else { 0 })
     }
 
     pub fn flush(&self, last: bool, mut write: impl FnMut(&Rows, u32)) {
@@ -582,8 +623,34 @@ impl Modules {
             rows.0 += rows.1.count;
             (first, std::mem::replace(&mut rows.1, Rows::new(table)))
         });
+        let pending = std::mem::take(&mut tables.interned.instructions);
         drop(tables);
         drop(map);
+        let map = self.map.read().unwrap_or_else(|e| e.into_inner());
+        let mut code = Vec::with_capacity(pending.len());
+        for (frame, pc) in pending {
+            let Some(module) = map.at(pc) else { continue; };
+            let bytes = match &module.code {
+                Code::Title(frames) => frames.instruction(pc),
+                Code::Elf { bias, file } => {
+                    let address = pc.wrapping_sub(*bias);
+                    file.loads.iter().find_map(|&(base, len, start)| {
+                        let offset = address.checked_sub(base)?;
+                        if offset >= len { return None; }
+                        let at = usize::try_from(start.checked_add(offset)?).ok()?;
+                        file.data.get(at..at.checked_add(15)?)
+                    })
+                }
+                _ => None,
+            };
+            if let Some(bytes) = bytes {
+                let mut copy = [0u8; 15];
+                copy.copy_from_slice(bytes);
+                code.push((frame, pc, copy));
+            }
+        }
+        drop(map);
+        if !code.is_empty() { write(&super::opcode::decode(&code), 0); }
         write(&modules, 0);
         write(&frames, 0);
         write(&placed, 0);

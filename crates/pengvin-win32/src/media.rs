@@ -1,5 +1,4 @@
 #![allow(non_snake_case)]
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -56,7 +55,7 @@ pub extern "win64" fn MFShutdown() -> HRESULT {
     S_OK
 }
 
-pub extern "win64" fn MFCreateAttributes(
+pub(crate) unsafe extern "win64" fn MFCreateAttributes(
     attributes: *mut *mut c_void,
     initial_size: u32,
 ) -> HRESULT {
@@ -67,7 +66,7 @@ pub extern "win64" fn MFCreateAttributes(
     }
 }
 
-pub extern "win64" fn MFCreateMediaType(media_type: *mut *mut c_void) -> HRESULT {
+pub(crate) unsafe extern "win64" fn MFCreateMediaType(media_type: *mut *mut c_void) -> HRESULT {
     refuse("MFCreateMediaType");
     match clear_out(media_type) {
         Some(()) => E_NOTIMPL,
@@ -75,7 +74,7 @@ pub extern "win64" fn MFCreateMediaType(media_type: *mut *mut c_void) -> HRESULT
     }
 }
 
-pub extern "win64" fn MFCreateSourceResolver(resolver: *mut *mut c_void) -> HRESULT {
+pub(crate) unsafe extern "win64" fn MFCreateSourceResolver(resolver: *mut *mut c_void) -> HRESULT {
     refuse("MFCreateSourceResolver");
     match clear_out(resolver) {
         Some(()) => MF_E_PLATFORM_NOT_INITIALIZED,
@@ -83,7 +82,7 @@ pub extern "win64" fn MFCreateSourceResolver(resolver: *mut *mut c_void) -> HRES
     }
 }
 
-pub extern "win64" fn MFCreateSourceReaderFromMediaSource(
+pub(crate) unsafe extern "win64" fn MFCreateSourceReaderFromMediaSource(
     source: *mut c_void,
     attributes: *mut c_void,
     reader: *mut *mut c_void,
@@ -98,7 +97,7 @@ pub extern "win64" fn MFCreateSourceReaderFromMediaSource(
 }
 
 pub extern "win64" fn MFGetSystemTime() -> i64 {
-    crate::time::qpc_ticks(crate::time::clock_now(libc::CLOCK_MONOTONIC_RAW))
+    crate::time::qpc_ticks(pengvin_linux::clock::monotonic_raw())
 }
 
 pub fn resolve(dll: &str, name: &str) -> Option<usize> {

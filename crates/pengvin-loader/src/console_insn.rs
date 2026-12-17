@@ -1,5 +1,5 @@
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::Result;
 use libc::{SIGILL, c_int, siginfo_t, ucontext_t};
@@ -10,9 +10,6 @@ use crate::console_insn_decode::{
 };
 use crate::near::{emit_near_stub, jump};
 
-static EMULATED: AtomicU64 = AtomicU64::new(0);
-static EMULATED_BY_KIND: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
-static ZEROED: AtomicU64 = AtomicU64::new(0);
 static SEEN_MASK: AtomicU32 = AtomicU32::new(0);
 
 pub fn install() -> Result<()> {
@@ -151,7 +148,7 @@ pub(crate) unsafe fn patch_image(base: usize, info: &pengvin_pe::ImageInfo) {
     // SAFETY: `.pdata` bounds verified inside the mapped image.
     let pdata = unsafe { std::slice::from_raw_parts((base + exc_rva) as *const u8, exc_size) };
     let mut functions = Vec::with_capacity(exc_size / 12);
-    for entry in pdata.chunks_exact(12) {
+    for entry in pdata.as_chunks::<12>().0 {
         let begin = u32::from_le_bytes(entry[0..4].try_into().unwrap()) as usize;
         let end = u32::from_le_bytes(entry[4..8].try_into().unwrap()) as usize;
         if begin < end
@@ -385,68 +382,98 @@ fn set_cmp_flags(uc: &mut ucontext_t, a: u64, b: u64) {
     *efl = (*efl & !(CMP_FLAGS as i64)) | (cmp_flags(a, b) as i64);
 }
 
-fn kind_index(what: ConsoleOnly) -> Option<usize> {
-    Some(match what {
-        ConsoleOnly::Clwb | ConsoleOnly::ClwbLoop { .. } => 0,
-        ConsoleOnly::Monitorx => 1,
-        ConsoleOnly::Mwaitx => 2,
-        ConsoleOnly::Clzero => 3,
-        ConsoleOnly::ClzeroLoop { .. } => 4,
-        ConsoleOnly::Rdpru => 5,
-        ConsoleOnly::Rdpid(_) => 6,
-        ConsoleOnly::Extrq { .. } => 7,
-        ConsoleOnly::Insertq { .. } => 8,
-        ConsoleOnly::Ud2 => return None,
-    })
-}
+#[cfg(feature = "diagnostics")]
+mod tally {
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-fn push_bytes(buf: &mut [u8], pos: &mut usize, s: &[u8]) {
-    let n = s.len().min(buf.len().saturating_sub(*pos));
-    buf[*pos..*pos + n].copy_from_slice(&s[..n]);
-    *pos += n;
-}
+    use super::ConsoleOnly;
 
-fn push_u64(buf: &mut [u8], pos: &mut usize, mut v: u64) {
-    let mut digits = [0u8; 20];
-    let mut i = digits.len();
-    loop {
-        i -= 1;
-        digits[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-        if v == 0 {
-            break;
+    static EMULATED: AtomicU64 = AtomicU64::new(0);
+    static EMULATED_BY_KIND: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+    static ZEROED: AtomicU64 = AtomicU64::new(0);
+
+    fn kind_index(what: ConsoleOnly) -> Option<usize> {
+        Some(match what {
+            ConsoleOnly::Clwb | ConsoleOnly::ClwbLoop { .. } => 0,
+            ConsoleOnly::Monitorx => 1,
+            ConsoleOnly::Mwaitx => 2,
+            ConsoleOnly::Clzero => 3,
+            ConsoleOnly::ClzeroLoop { .. } => 4,
+            ConsoleOnly::Rdpru => 5,
+            ConsoleOnly::Rdpid(_) => 6,
+            ConsoleOnly::Extrq { .. } => 7,
+            ConsoleOnly::Insertq { .. } => 8,
+            ConsoleOnly::Ud2 => return None,
+        })
+    }
+
+    fn push_bytes(buf: &mut [u8], pos: &mut usize, s: &[u8]) {
+        let n = s.len().min(buf.len().saturating_sub(*pos));
+        buf[*pos..*pos + n].copy_from_slice(&s[..n]);
+        *pos += n;
+    }
+
+    fn push_u64(buf: &mut [u8], pos: &mut usize, mut v: u64) {
+        let mut digits = [0u8; 20];
+        let mut i = digits.len();
+        loop {
+            i -= 1;
+            digits[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        push_bytes(buf, pos, &digits[i..]);
+    }
+
+    pub(super) fn zeroed(bytes: u64) {
+        ZEROED.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(super) fn emulated(what: ConsoleOnly) {
+        if let Some(idx) = kind_index(what) {
+            EMULATED_BY_KIND[idx].fetch_add(1, Ordering::Relaxed);
+        }
+        let total = EMULATED.fetch_add(1, Ordering::Relaxed) + 1;
+        if total >= (1 << 16) && total.is_power_of_two() {
+            let mut buf = [0u8; 192];
+            let mut pos = 0;
+            push_bytes(&mut buf, &mut pos, b"console_insn: emulated total=");
+            push_u64(&mut buf, &mut pos, total);
+            push_bytes(&mut buf, &mut pos, b" clzero=");
+            push_u64(
+                &mut buf,
+                &mut pos,
+                EMULATED_BY_KIND[3].load(Ordering::Relaxed)
+                    + EMULATED_BY_KIND[4].load(Ordering::Relaxed),
+            );
+            push_bytes(&mut buf, &mut pos, b" insertq=");
+            push_u64(&mut buf, &mut pos, EMULATED_BY_KIND[8].load(Ordering::Relaxed));
+            push_bytes(&mut buf, &mut pos, b" extrq=");
+            push_u64(&mut buf, &mut pos, EMULATED_BY_KIND[7].load(Ordering::Relaxed));
+            push_bytes(&mut buf, &mut pos, b" zeroed_mb=");
+            push_u64(&mut buf, &mut pos, ZEROED.load(Ordering::Relaxed) >> 20);
+            push_bytes(&mut buf, &mut pos, b"\n");
+            crate::seh::fault::signal_write(&buf[..pos]);
         }
     }
-    push_bytes(buf, pos, &digits[i..]);
+}
+
+#[cfg(not(feature = "diagnostics"))]
+mod tally {
+    use super::ConsoleOnly;
+
+    #[inline(always)]
+    pub(super) fn zeroed(_: u64) {}
+
+    #[inline(always)]
+    pub(super) fn emulated(_: ConsoleOnly) {}
 }
 
 fn record_emulated(what: ConsoleOnly) {
     note_once(what);
-    if let Some(idx) = kind_index(what) {
-        EMULATED_BY_KIND[idx].fetch_add(1, Ordering::Relaxed);
-    }
-    let total = EMULATED.fetch_add(1, Ordering::Relaxed) + 1;
-    if total >= (1 << 16) && total.is_power_of_two() {
-        let mut buf = [0u8; 192];
-        let mut pos = 0;
-        push_bytes(&mut buf, &mut pos, b"console_insn: emulated total=");
-        push_u64(&mut buf, &mut pos, total);
-        push_bytes(&mut buf, &mut pos, b" clzero=");
-        push_u64(
-            &mut buf,
-            &mut pos,
-            EMULATED_BY_KIND[3].load(Ordering::Relaxed)
-                + EMULATED_BY_KIND[4].load(Ordering::Relaxed),
-        );
-        push_bytes(&mut buf, &mut pos, b" insertq=");
-        push_u64(&mut buf, &mut pos, EMULATED_BY_KIND[8].load(Ordering::Relaxed));
-        push_bytes(&mut buf, &mut pos, b" extrq=");
-        push_u64(&mut buf, &mut pos, EMULATED_BY_KIND[7].load(Ordering::Relaxed));
-        push_bytes(&mut buf, &mut pos, b" zeroed_mb=");
-        push_u64(&mut buf, &mut pos, ZEROED.load(Ordering::Relaxed) >> 20);
-        push_bytes(&mut buf, &mut pos, b"\n");
-        crate::seh::fault::signal_write(&buf[..pos]);
-    }
+    tally::emulated(what);
 }
 
 fn note_once(what: ConsoleOnly) {
@@ -466,7 +493,9 @@ fn note_once(what: ConsoleOnly) {
         ConsoleOnly::Insertq { .. } => (1 << 8, b"console_insn: emulated insertq (logged once)\n"),
         ConsoleOnly::Ud2 => return,
     };
-    if SEEN_MASK.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+    if SEEN_MASK.load(Ordering::Relaxed) & bit == 0
+        && SEEN_MASK.fetch_or(bit, Ordering::Relaxed) & bit == 0
+    {
         crate::seh::fault::signal_write(msg);
     }
 }
@@ -488,7 +517,7 @@ fn try_emulate_clzero_loop2(uc: &mut ucontext_t, rip: usize) -> Option<bool> {
     if unsafe { fault::zero_lines(first_line, 1) } == 0 {
         return Some(false);
     }
-    ZEROED.fetch_add(64, Ordering::Relaxed);
+    tally::zeroed(64);
 
     let a_init = get_gpr(uc, loop2.ptr_reg);
     let limit = get_gpr(uc, loop2.limit_reg);
@@ -505,7 +534,7 @@ fn try_emulate_clzero_loop2(uc: &mut ucontext_t, rip: usize) -> Option<bool> {
     // SAFETY: the lines the title's own `clzero` names, title memory it would zero itself.
     let done = unsafe { fault::zero_lines(first, passes) };
     if done > 0 {
-        ZEROED.fetch_add((done * 64) as u64, Ordering::Relaxed);
+        tally::zeroed((done * 64) as u64);
     }
     if done < wanted {
         let next_rax = a_init.wrapping_add((done * 64) as u64);
@@ -581,7 +610,7 @@ unsafe fn on_illegal_instruction(sig: c_int, info: &siginfo_t, uc: &mut ucontext
             if unsafe { fault::zero_lines(line, 1) } == 0 {
                 return false;
             }
-            ZEROED.fetch_add(64, Ordering::Relaxed);
+            tally::zeroed(64);
         }
         ConsoleOnly::ClzeroLoop { end_reg } => {
             let start = get_gpr(uc, 0) as usize;
@@ -599,7 +628,7 @@ unsafe fn on_illegal_instruction(sig: c_int, info: &siginfo_t, uc: &mut ucontext
             if done == 0 {
                 return false;
             }
-            ZEROED.fetch_add((done * 64) as u64, Ordering::Relaxed);
+            tally::zeroed((done * 64) as u64);
             let next_rax = (start as u64).wrapping_add((done * 64) as u64);
             set_gpr(uc, 0, next_rax);
             if done < wanted {

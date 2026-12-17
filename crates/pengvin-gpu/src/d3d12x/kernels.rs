@@ -75,12 +75,35 @@ fn make(kernel: Kernel, tabled: bool) -> Option<Arc<Bound>> {
         Kernel::UnpackRgb9e5 => (unpack_rgb9e5(), "texels unpacked from rgb9e5"),
         Kernel::ClampRecords => (clamp_records(), "indirect records clamped"),
     };
-    let bound = objects::internal_compute(vk, &code)
+    let what = if tabled { format!("{what}, a batch at once") } else { what.to_owned() };
+    internal(vk, &code, &what)
+}
+
+pub(crate) fn packed_records(kernel: Kernel) -> Option<&'static Arc<Bound>> {
+    static MESH: OnceLock<Option<Arc<Bound>>> = OnceLock::new();
+    static DRAW: OnceLock<Option<Arc<Bound>>> = OnceLock::new();
+    static DISPATCH: OnceLock<Option<Arc<Bound>>> = OnceLock::new();
+    let (cell, generate, name) = match kernel {
+        Kernel::MeshRecords => (&MESH, mesh_batch as fn(bool, bool) -> Vec<u32>, "small mesh records packed"),
+        Kernel::DrawRecords => (&DRAW, draw_batch as _, "small draw records packed"),
+        Kernel::DispatchRecords => (&DISPATCH, dispatch_batch as _, "small dispatch records packed"),
+        _ => return None,
+    };
+    cell.get_or_init(|| internal(backend::get()?, &generate(true, true), name)).as_ref()
+}
+
+pub(crate) fn mesh_grids(tabled: bool, packed: bool) -> Option<&'static Arc<Bound>> {
+    static GRID: [OnceLock<Option<Arc<Bound>>>; 3] = [const { OnceLock::new() }; 3];
+    let at = usize::from(tabled) + usize::from(packed);
+    GRID[at].get_or_init(|| internal(backend::get()?, &mesh_variant(tabled, packed, true), "mesh grid records")).as_ref()
+}
+
+fn internal(vk: &backend::VkBackend, code: &[u32], what: &str) -> Option<Arc<Bound>> {
+    let bound = objects::internal_compute(vk, code)
         .inspect_err(|why| tracing::error!(%why, "internal compute stage object creation failed"))
         .ok()?;
-    let what = if tabled { format!("{what}, a batch at once") } else { what.to_owned() };
     for &shader in bound.shaders() {
-        crate::vk::probe::ours(&what, false, shader, false);
+        crate::vk::probe::ours(what, false, shader, false);
     }
     Some(bound)
 }
@@ -128,7 +151,7 @@ pub(crate) struct MeshArgs {
     pub stride: u32,
     pub max: u32,
     pub most: u32,
-    pub pad: u32,
+    pub grid_rows: u32,
 }
 
 /// [`Kernel::ClampRecords`] push constants: same 40-byte layout as [`RecordArgs`]/[`MeshArgs`],
@@ -188,6 +211,7 @@ struct K {
     args: u32,
     fields: Vec<(u32, bool)>,
     table: Option<Vec<(u64, bool)>>,
+    packed: Option<(u32, u32)>,
     gid: u32,
     main: u32,
 }
@@ -249,6 +273,7 @@ impl K {
             args,
             fields,
             table: None,
+            packed: None,
             gid,
             main,
         }
@@ -258,8 +283,13 @@ impl K {
     /// the workgroup's y: as [`K::new`]'s would take them, laid out the same.
     fn tabled(fields: &[bool], local: u32) -> Self {
         let mut k = Self::new(&[true], local);
+        k.set_table(fields);
+        k
+    }
+
+    fn set_table(&mut self, fields: &[bool]) {
         let mut at = 0;
-        k.table = Some(
+        self.table = Some(
             fields
                 .iter()
                 .map(|&wide| {
@@ -269,7 +299,6 @@ impl K {
                 })
                 .collect(),
         );
-        k
     }
 
     fn records(fields: &[bool], local: u32, tabled: bool) -> Self {
@@ -293,8 +322,12 @@ impl K {
             let (index, _) = self.fields[0];
             let pc = self.b.op_res(OP_ACCESS_CHAIN, self.p_pc_u64, &[self.args, index]);
             let table = self.b.op_res(OP_LOAD, self.t_u64, &[pc]);
-            let id = self.b.op_res(OP_LOAD, self.t_uvec3, &[self.gid]);
-            let row = self.b.op_res(OP_COMPOSITE_EXTRACT, self.t_u32, &[id, 1]);
+            let row = if let Some((row, _)) = self.packed {
+                row
+            } else {
+                let id = self.b.op_res(OP_LOAD, self.t_uvec3, &[self.gid]);
+                self.b.op_res(OP_COMPOSITE_EXTRACT, self.t_u32, &[id, 1])
+            };
             let start = self.offset(table, row, RECORD_ROW);
             let field = self.u64c(at);
             let address = self.add64(start, field);
@@ -393,7 +426,7 @@ fn records(k: &mut K, source: u32, destination: u32, count_at: u32, stride: u32,
     let clear = k.id();
     let inner = k.id();
     let done = k.id();
-    let i = k.invocation();
+    let i = k.packed.map_or_else(|| k.invocation(), |(_, i)| i);
     let in_range = k.op(OP_ULESS_THAN, k.t_bool, &[i, max]);
     k.select_if(in_range, body, done);
     k.label(body);
@@ -418,7 +451,7 @@ fn records(k: &mut K, source: u32, destination: u32, count_at: u32, stride: u32,
     Records { record, out, copy, clear, inner, done }
 }
 
-fn measure(k: &mut K, stats: u32, record: u32, words: [u32; 5], wide: u32, refused: Option<u32>) {
+fn measure(k: &mut K, stats: u32, record: u32, words: [u32; 5], wide: u32, refused: Option<u32>) -> u32 {
     let odd_block = k.id();
     let measured = k.id();
     let zero = k.u32c(0);
@@ -456,6 +489,7 @@ fn measure(k: &mut K, stats: u32, record: u32, words: [u32; 5], wide: u32, refus
     }
     k.branch(measured);
     k.label(measured);
+    measured
 }
 
 fn not_flat(k: &mut K, y: u32, z: u32) -> u32 {
@@ -475,9 +509,46 @@ fn load_words(k: &mut K, record: u32, n: usize) -> Vec<u32> {
         .collect()
 }
 
-fn dispatch_records(tabled: bool) -> Vec<u32> {
-    let mut k = K::records(&RECORD_FIELDS, 64, tabled);
+fn record_batch(tabled: bool, packed: bool) -> (K, Option<u32>) {
+    record_batch_for(tabled, packed, &RECORD_FIELDS)
+}
+
+fn record_batch_for(tabled: bool, packed: bool, fields: &[bool]) -> (K, Option<u32>) {
+    let mut k = if packed { K::new(&[true, false, false], 64) } else { K::records(fields, 64, tabled) };
     k.begin();
+    let exit = packed.then(|| {
+        let rows = k.arg(1);
+        let shift = k.arg(2);
+        let id = k.invocation();
+        let row = k.op(OP_SHIFT_RIGHT_LOGICAL, k.t_u32, &[id, shift]);
+        let live = k.op(OP_ULESS_THAN, k.t_bool, &[row, rows]);
+        let body = k.id();
+        let exit = k.id();
+        k.select_if(live, body, exit);
+        k.label(body);
+        let base = k.op(OP_SHIFT_LEFT_LOGICAL, k.t_u32, &[row, shift]);
+        let index = k.op(OP_ISUB, k.t_u32, &[id, base]);
+        k.set_table(fields);
+        k.packed = Some((row, index));
+        exit
+    });
+    (k, exit)
+}
+
+fn end_batch(mut k: K, exit: Option<u32>) -> Vec<u32> {
+    if let Some(exit) = exit {
+        k.branch(exit);
+        k.label(exit);
+    }
+    k.end()
+}
+
+fn dispatch_records(tabled: bool) -> Vec<u32> {
+    dispatch_batch(tabled, false)
+}
+
+fn dispatch_batch(tabled: bool, packed: bool) -> Vec<u32> {
+    let (mut k, exit) = record_batch(tabled, packed);
     let source = k.arg(0);
     let destination = k.arg(1);
     let count_at = k.arg(2);
@@ -514,14 +585,17 @@ fn dispatch_records(tabled: bool) -> Vec<u32> {
     k.label(r.inner);
     k.branch(r.done);
     k.label(r.done);
-    k.end()
+    end_batch(k, exit)
 }
 
 fn draw_records(tabled: bool) -> Vec<u32> {
-    let mut k = K::records(&RECORD_FIELDS, 64, tabled);
+    draw_batch(tabled, false)
+}
+
+fn draw_batch(tabled: bool, packed: bool) -> Vec<u32> {
+    let (mut k, exit) = record_batch(tabled, packed);
     let fifth = k.id();
     let joined = k.id();
-    k.begin();
     let source = k.arg(0);
     let destination = k.arg(1);
     let count_at = k.arg(2);
@@ -569,12 +643,117 @@ fn draw_records(tabled: bool) -> Vec<u32> {
     k.label(r.inner);
     k.branch(r.done);
     k.label(r.done);
-    k.end()
+    end_batch(k, exit)
 }
 
 fn mesh_records(tabled: bool) -> Vec<u32> {
-    let mut k = K::records(&RECORD_FIELDS, 64, tabled);
-    k.begin();
+    mesh_batch(tabled, false)
+}
+
+pub(crate) fn packed_grid(rows: u32, max: u32) -> (u32, u32) {
+    let width = max.next_power_of_two();
+    ((rows * width).div_ceil(64), width.trailing_zeros())
+}
+
+fn mesh_batch(tabled: bool, packed: bool) -> Vec<u32> {
+    mesh_variant(tabled, packed, false)
+}
+
+fn mesh_groups(k: &mut K, record: u32, stats: u32, most: u32, zero: u32) -> (u32, u32) {
+    let groups = load_words(k, record, 3);
+    let too_many = k.op(OP_ULESS_THAN, k.t_bool, &[most, groups[0]]);
+    let wide = not_flat(k, groups[1], groups[2]);
+    let block = measure(k, stats, record, [groups[0], groups[1], groups[2], zero, zero], wide, Some(too_many));
+    let run = k.op(OP_SELECT, k.t_u32, &[too_many, zero, groups[0]]);
+    (run, block)
+}
+
+fn mesh_grid(k: &mut K, pairs: u32, rows: u32, stats: u32, most: u32, out: u32, entry: u32) {
+    let zero = k.u32c(0);
+    let one = k.u32c(1);
+    let seven = k.u32c(pengvin_shader::spirv::MESH_ROW_COUNT);
+    let header = k.id();
+    let body = k.id();
+    let fetch = k.id();
+    let read = k.id();
+    let ready = k.id();
+    let copy = k.id();
+    let reduced = k.id();
+    let write = k.id();
+    let step = k.id();
+    let done = k.id();
+    let next = k.id();
+    let prefix = k.id();
+    k.branch(header);
+    k.label(header);
+    let i = k.op(OP_PHI, k.t_u32, &[zero, entry, next, step]);
+    let total = k.op(OP_PHI, k.t_u32, &[zero, entry, prefix, step]);
+    let more = k.op(OP_ULESS_THAN, k.t_bool, &[i, seven]);
+    k.b.inst(OP_LOOP_MERGE, &[done, step, 0]);
+    k.b.inst(OP_BRANCH_CONDITIONAL, &[more, body, done]);
+    k.label(body);
+    let active = k.op(OP_ULESS_THAN, k.t_bool, &[i, rows]);
+    k.select_if(active, fetch, write);
+    k.label(fetch);
+    let pair = k.offset(pairs, i, 16);
+    let eight = k.u64c(8);
+    let count = k.add64(pair, eight);
+    let count = k.load64(count);
+    let nowhere = k.u64c(0);
+    let counted = k.op(OP_INOT_EQUAL, k.t_bool, &[count, nowhere]);
+    k.select_if(counted, read, ready);
+    k.label(read);
+    let n = k.load32(count);
+    k.branch(ready);
+    k.label(ready);
+    let n = k.op(OP_PHI, k.t_u32, &[n, read, one, fetch]);
+    let live = k.op(OP_INOT_EQUAL, k.t_bool, &[n, zero]);
+    k.select_if(live, copy, reduced);
+    k.label(copy);
+    let record = k.load64(pair);
+    let (groups, measured) = mesh_groups(k, record, stats, most, zero);
+    let sum = k.op(OP_IADD, k.t_u32, &[total, groups]);
+    k.branch(reduced);
+    k.label(reduced);
+    let sum = k.op(OP_PHI, k.t_u32, &[sum, measured, total, ready]);
+    k.branch(write);
+    k.label(write);
+    k.b.inst(OP_PHI, &[k.t_u32, prefix, sum, reduced, total, body]);
+    let sixteen = k.u64c(16);
+    let ends = k.add64(out, sixteen);
+    let dest = k.offset(ends, i, 4);
+    k.store32(dest, prefix);
+    k.branch(step);
+    k.label(step);
+    k.b.inst(OP_IADD, &[k.t_u32, next, i, one]);
+    k.branch(header);
+    k.label(done);
+    let split = k.id();
+    let emit = k.id();
+    let limit = k.u32c(MESH_GROUPS);
+    let large = k.op(OP_UGREATER_THAN, k.t_bool, &[total, limit]);
+    k.select_if(large, split, emit);
+    k.label(split);
+    let bias = k.u32c(MESH_GROUPS - 1);
+    let high = k.op(OP_IADD, k.t_u32, &[total, bias]);
+    let y = k.op(OP_UDIV, k.t_u32, &[high, limit]);
+    let last = k.op(OP_ISUB, k.t_u32, &[total, one]);
+    let col = k.op(OP_UDIV, k.t_u32, &[last, y]);
+    let x = k.op(OP_IADD, k.t_u32, &[col, one]);
+    k.branch(emit);
+    k.label(emit);
+    let x = k.op(OP_PHI, k.t_u32, &[x, split, total, done]);
+    let y = k.op(OP_PHI, k.t_u32, &[y, split, one, done]);
+    for (bytes, value) in [(0, x), (4, y), (8, one), (12, zero), (44, zero)] {
+        let offset = k.u64c(bytes);
+        let address = k.add64(out, offset);
+        k.store32(address, value);
+    }
+}
+
+fn mesh_variant(tabled: bool, packed: bool, grids: bool) -> Vec<u32> {
+    const GRID_FIELDS: [bool; 8] = [true, true, true, true, false, false, false, false];
+    let (mut k, exit) = if grids { record_batch_for(tabled, packed, &GRID_FIELDS) } else { record_batch(tabled, packed) };
     let source = k.arg(0);
     let destination = k.arg(1);
     let count_at = k.arg(2);
@@ -588,16 +767,30 @@ fn mesh_records(tabled: bool) -> Vec<u32> {
     let c4 = k.u64c(4);
     let c8 = k.u64c(8);
     k.label(r.copy);
-    let groups = load_words(&mut k, r.record, 3);
-    let too_many = k.op(OP_ULESS_THAN, k.t_bool, &[most, groups[0]]);
-    let wide = not_flat(&mut k, groups[1], groups[2]);
-    measure(&mut k, stats, r.record, [groups[0], groups[1], groups[2], zero, zero], wide, Some(too_many));
-    let run = k.op(OP_SELECT, k.t_u32, &[too_many, zero, groups[0]]);
+    let join = grids.then(|| {
+        let rows = k.arg(7);
+        let grid = k.id();
+        let single = k.id();
+        let join = k.id();
+        let grouped = k.op(OP_INOT_EQUAL, k.t_bool, &[rows, zero]);
+        k.b.inst(OP_SELECTION_MERGE, &[join, 0]);
+        k.b.inst(OP_BRANCH_CONDITIONAL, &[grouped, grid, single]);
+        k.label(grid);
+        mesh_grid(&mut k, r.record, rows, stats, most, r.out, grid);
+        k.branch(join);
+        k.label(single);
+        join
+    });
+    let (run, _) = mesh_groups(&mut k, r.record, stats, most, zero);
     k.store32(r.out, run);
     let out_y = k.add64(r.out, c4);
     k.store32(out_y, one);
     let out_z = k.add64(r.out, c8);
     k.store32(out_z, one);
+    if let Some(join) = join {
+        k.branch(join);
+        k.label(join);
+    }
     k.branch(r.inner);
     k.label(r.clear);
     k.store32(r.out, zero);
@@ -609,7 +802,7 @@ fn mesh_records(tabled: bool) -> Vec<u32> {
     k.label(r.inner);
     k.branch(r.done);
     k.label(r.done);
-    k.end()
+    end_batch(k, exit)
 }
 
 /// One thread per record: copy `stride / 4` words from `source` to `destination` (both at
@@ -1104,6 +1297,7 @@ mod tests {
             ("predicate", super::predicate),
             ("mesh_records", || super::mesh_records(false)),
             ("mesh_records tabled", || super::mesh_records(true)),
+            ("mesh_records packed", || super::mesh_batch(true, true)),
             ("draw_records", || super::draw_records(false)),
             ("draw_records tabled", || super::draw_records(true)),
             ("pack4", super::pack4),
@@ -1161,12 +1355,25 @@ mod tests {
         // (stride, max, a count, `words` or `most`)
         let records: [(u32, u32, bool, u32); 8] = [(12, 1, false, 4), (16, 3, false, 5), (20, 100, true, 4), (12, 4, true, 5), (32, 700, false, 5), (12, 64, false, 4), (24, 65, true, 4), (20, 2, true, 5)];
         let flat = |bytes: &[u8]| bytes.to_vec();
-        for (name, make) in [("dispatch", super::dispatch_records as fn(bool) -> Vec<u32>), ("draw", super::draw_records), ("mesh", super::mesh_records)] {
+        for (name, make, limit) in [
+            ("dispatch", super::dispatch_records as fn(bool) -> Vec<u32>, None),
+            ("draw", super::draw_records, None),
+            ("mesh", super::mesh_records, None),
+            ("mesh packed", super::mesh_records, Some(13)),
+            ("mesh singles", super::mesh_records, Some(1)),
+        ] {
+            let packed = limit.is_some();
+            let data = records.map(|(s, n, c, w)| (s, n.min(limit.unwrap_or(n)), c, w));
+            let records = if packed { &data[..7] } else { &data[..] };
             let alone = runner.pipeline(&make(false), true).expect("pipeline");
-            let tabled = runner.pipeline(&make(true), true).expect("tabled pipeline");
+            let code = if packed { super::mesh_batch(true, true) } else { make(true) };
+            let tabled = runner.pipeline(&code, !packed).expect("tabled pipeline");
             let page = 1u64 << 15;
             let out = [runner.buffer(8 * page as usize).expect("out"), runner.buffer(8 * page as usize).expect("out")];
             let stats = [runner.buffer(8 * 4096).expect("stats"), runner.buffer(8 * 4096).expect("stats")];
+            for buffer in out.iter().chain(&stats) {
+                unsafe { buffer.mapped.cast::<u8>().write_bytes(0, buffer.size as usize) };
+            }
             let args = |pass: usize, k: usize| {
                 let (stride, max, counted, last) = records[k];
                 RecordArgs {
@@ -1187,11 +1394,11 @@ mod tests {
                 }
                 push
             };
-            for k in 0..records.len() {
+            for (k, record) in records.iter().enumerate() {
                 let args = args(0, k);
                 // SAFETY: `RecordArgs` is `repr(C)` words with no padding.
                 let bytes = unsafe { std::slice::from_raw_parts((&raw const args).cast::<u8>(), size_of::<RecordArgs>()) };
-                runner.dispatch_title(alone, &push(bytes), [records[k].1.div_ceil(64), 1, 1]).expect("alone");
+                runner.dispatch_title(alone, &push(bytes), [record.1.div_ceil(64), 1, 1]).expect("alone");
             }
             let table = runner.buffer(records.len() * RECORD_ROW as usize).expect("table");
             for k in 0..records.len() {
@@ -1199,8 +1406,18 @@ mod tests {
                 // SAFETY: the table is host-visible and holds a row for every record.
                 unsafe { table.mapped.add(k * RECORD_ROW as usize).cast::<RecordArgs>().write_unaligned(args) };
             }
-            let widest = records.iter().map(|r| r.1.div_ceil(64)).max().unwrap_or(0);
-            runner.dispatch_title(tabled, &push(&table.device_address.to_le_bytes()), [widest, records.len() as u32, 1]).expect("tabled");
+            let max = records.iter().map(|r| r.1).max().unwrap();
+            let mut table_push = push(&table.device_address.to_le_bytes());
+            let rows = records.len() as u32;
+            let groups = if packed {
+                let (groups, shift) = super::packed_grid(rows, max);
+                table_push[2] = rows;
+                table_push[3] = shift;
+                [groups, 1, 1]
+            } else {
+                [max.div_ceil(64), rows, 1]
+            };
+            runner.dispatch_title(tabled, &table_push, groups).expect("tabled");
             // SAFETY: both passes are done and the buffers host-visible.
             let read = |b: &crate::vk::VkBufferAlloc| unsafe { flat(std::slice::from_raw_parts(b.mapped, b.size as usize)) };
             assert!(read(&out[0]) == read(&out[1]), "{name}: the tabled run's records differ from each alone");

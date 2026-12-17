@@ -1,6 +1,5 @@
 //! Preserves the Xbox `#[repr(C)]` layout (`value` at offset `0x10`) inside
 //! unified memory so `GetGPUVirtualAddress()` returns a valid unified VA.
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,14 +40,15 @@ pub(crate) struct Fence {
     submitted_value: AtomicU64,
     events: Mutex<Vec<(u64, Arc<pengvin_linux::wait::Event>)>>,
     event_resolver: Option<Arc<dyn crate::device::EventResolver>>,
-    asked: [AtomicU64; 2],
-    sent: [AtomicU64; 4],
 }
 
-const NONE: u64 = u64::MAX;
 const _: () = assert!(std::mem::offset_of!(Fence, value) == 0x10);
 
 static FENCE_ARENA: UnifiedArena = UnifiedArena::new(false, 1 << 20);
+const FENCE_SLOT: usize = size_of::<Fence>().next_power_of_two();
+
+const TITLE_COMPARES_BELOW: u64 = 1 << 55;
+const TITLE_LOOKS_EVERY_NS: u64 = 1_000_000;
 
 fn fence<'a>(this: This) -> &'a Fence {
     unsafe { &*this.cast::<Fence>() }
@@ -60,13 +60,6 @@ pub(crate) fn semaphore(this: This) -> Option<VkSemaphore> {
     }
     let sem = fence(this).semaphore;
     (sem != VK_NULL_HANDLE).then_some(sem)
-}
-
-pub(crate) fn asked(this: This, value: u64, lane: usize) {
-    let f = fence(this);
-    if f.asked[0].fetch_max(value, Ordering::Relaxed) <= value {
-        f.asked[1].store(lane as u64, Ordering::Release);
-    }
 }
 
 pub(crate) fn notify_gpu_signal(this: This, value: u64) {
@@ -90,6 +83,14 @@ impl FenceRef {
         Self(fence as usize)
     }
 
+    fn live(fence: This) -> Option<Self> {
+        if object::try_add_ref(fence) {
+            Some(Self(fence as usize))
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn this(&self) -> This {
         self.0 as This
     }
@@ -98,22 +99,8 @@ impl FenceRef {
         fence(self.this()).submitted_value.load(Ordering::Acquire)
     }
 
-    /// `point`: where `lane`'s timeline stands once the signal's submission is done. Called with
-    /// the queues' order lock held, so the highest signal's record is kept by a plain compare;
-    pub(crate) fn mark_submitted(
-        &self,
-        value: u64,
-        lane: usize,
-        point: Option<(VkSemaphore, u64)>,
-    ) {
-        let f = fence(self.this());
-        if f.sent[1].load(Ordering::Relaxed) == NONE || value >= f.sent[0].load(Ordering::Relaxed) {
-            let (clock, at) = point.unwrap_or((VK_NULL_HANDLE, 0));
-            for (to, v) in f.sent.iter().zip([value, lane as u64, clock, at]) {
-                to.store(v, Ordering::Relaxed);
-            }
-        }
-        f.submitted_value.fetch_max(value, Ordering::Release);
+    pub(crate) fn mark_submitted(&self, value: u64) {
+        fence(self.this()).submitted_value.fetch_max(value, Ordering::Release);
     }
 }
 
@@ -135,12 +122,14 @@ pub(crate) fn track_submitted_fences(fences: Vec<FenceRef>, point: Option<(VkSem
     if let Some(point) = point
         && let Some(w) = watcher()
     {
-        w.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .submissions
-            .push(SubmittedFences { _fences: fences, point });
-        wake(w);
+        let first = {
+            let mut incoming = w.incoming.lock().unwrap_or_else(|e| e.into_inner());
+            incoming.push(SubmittedFences { _fences: fences, point });
+            incoming.len() == 1
+        };
+        if first {
+            wake(w);
+        }
     } else {
         super::sync::retire_submitted(fences);
     }
@@ -148,6 +137,7 @@ pub(crate) fn track_submitted_fences(fences: Vec<FenceRef>, point: Option<(VkSem
 
 struct Watcher {
     state: Mutex<WatchState>,
+    incoming: Mutex<Vec<SubmittedFences>>,
     wake: VkSemaphore,
     signaled: Mutex<u64>,
     stopping: AtomicBool,
@@ -173,12 +163,15 @@ impl WatchState {
         let mut points = Vec::with_capacity(self.fences.len() + 1);
         points.push(wake);
         points.extend(self.fences.iter().map(|f| (f.semaphore, f.seen.saturating_add(1))));
-        let mut pending_lanes = std::collections::BTreeMap::<VkSemaphore, u64>::new();
+        let lanes = points.len();
         for entry in &self.submissions {
             let (clock, value) = entry.point;
-            pending_lanes.entry(clock).and_modify(|first| *first = (*first).min(value)).or_insert(value);
+            if let Some((_, first)) = points[lanes..].iter_mut().find(|(sem, _)| *sem == clock) {
+                *first = (*first).min(value);
+            } else {
+                points.push(entry.point);
+            }
         }
-        points.extend(pending_lanes);
         points
     }
 
@@ -227,6 +220,7 @@ fn watcher() -> Option<&'static Watcher> {
                     }
                     Some(Watcher {
                         state: Mutex::new(WatchState::default()),
+                        incoming: Mutex::new(Vec::new()),
                         wake,
                         signaled: Mutex::new(0),
                         stopping: AtomicBool::new(false),
@@ -288,12 +282,23 @@ fn watch_loop() {
         if w.stopping.load(Ordering::Acquire) {
             break;
         }
-        let points = w.state.lock().unwrap_or_else(|e| e.into_inner()).begin_wait((w.wake, next_wake));
-        vk.wait_semaphores(&points, true, u64::MAX);
+        let (mut points, lanes) = {
+            let mut state = w.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.submissions.append(&mut *w.incoming.lock().unwrap_or_else(|e| e.into_inner()));
+            (state.begin_wait((w.wake, next_wake)), state.fences.len() + 1)
+        };
+        if !vk.wait_semaphores(&points, true, u64::MAX) {
+            super::report_failure("fence watcher: vkWaitSemaphores failed", false);
+            return;
+        }
+        let reached = &mut points[lanes..];
+        for (clock, value) in reached.iter_mut() {
+            *value = vk.semaphore_read(*clock).unwrap_or(0);
+        }
         let (retired, finished) = {
             let mut state = w.state.lock().unwrap_or_else(|e| e.into_inner());
             let finished = state.take_completed_submissions(|clock, value| {
-                vk.semaphore_read(clock).is_ok_and(|reached| reached >= value)
+                reached.iter().any(|&(sem, now)| sem == clock && now >= value)
             });
             advance_fences_after_drain(
                 &mut state.fences,
@@ -355,7 +360,7 @@ pub(crate) extern "win64" fn create(
         },
         None => VK_NULL_HANDLE,
     };
-    let Some(at) = FENCE_ARENA.alloc(size_of::<Fence>(), 64) else {
+    let Some(at) = FENCE_ARENA.alloc(FENCE_SLOT, FENCE_SLOT) else {
         if let Some(vk) = backend::get() {
             vk.destroy_semaphore(sem);
         }
@@ -371,8 +376,6 @@ pub(crate) extern "win64" fn create(
             submitted_value: AtomicU64::new(initial),
             events: Mutex::new(Vec::new()),
             event_resolver: crate::device::event_resolver(parent),
-            asked: [AtomicU64::new(0), AtomicU64::new(NONE)],
-            sent: [AtomicU64::new(0), AtomicU64::new(NONE), AtomicU64::new(0), AtomicU64::new(0)],
         });
     }
     if sem != VK_NULL_HANDLE
@@ -430,9 +433,7 @@ extern "win64" fn completed(this: This) -> u64 {
     {
         let hw = vk.semaphore_value(f.semaphore);
         if hw > val {
-            super::readback::drain_completed();
-            f.value.fetch_max(hw, Ordering::Release);
-            dispatch_events(f, hw);
+            publish(f, hw);
             val = hw;
         }
     }
@@ -467,8 +468,10 @@ extern "win64" fn set_event_on_completion(this: This, value: u64, event: *mut c_
             && let Some(vk) = backend::get()
         {
             return wait_for_fence_value(f, value, || {
-                vk.wait_semaphores(&[(f.semaphore, value)], false, u64::MAX);
-                Some(vk.semaphore_value(f.semaphore))
+                if !vk.wait_semaphores(&[(f.semaphore, value)], false, u64::MAX) {
+                    return None;
+                }
+                vk.semaphore_read(f.semaphore).ok()
             });
         }
         return E_INVALIDARG;
@@ -509,10 +512,64 @@ fn wait_for_fence_value(f: &Fence, value: u64, wait: impl FnOnce() -> Option<u64
         tracing::error!(fence_value = value, reached, "unbounded fence wait returned before the requested value");
         return crate::d3d12x::dxgi::DEVICE_REMOVED;
     }
+    publish(f, reached);
+    S_OK
+}
+
+fn publish(f: &Fence, reached: u64) {
     super::readback::drain_completed();
     f.value.fetch_max(reached, Ordering::Release);
     dispatch_events(f, reached);
-    S_OK
+}
+
+fn polled(address: u64) -> Option<FenceRef> {
+    let at = (address as usize).checked_sub(std::mem::offset_of!(Fence, value))?;
+    if !at.is_multiple_of(FENCE_SLOT) || FENCE_ARENA.handed(at, FENCE_SLOT) != Some(true) {
+        return None;
+    }
+    let this = at as This;
+    if !std::ptr::eq(object::table(this), FENCE_FUNCTIONS.0.as_ptr()) {
+        return None;
+    }
+    FenceRef::live(this)
+}
+
+pub(crate) fn wait_polled(address: u64, target: u64) -> bool {
+    let waited = polled(address).is_some_and(|held| {
+        let f = fence(held.this());
+        pengvin_probe::tally!(
+            "title fence polls: recognized",
+            target.saturating_sub(f.value.load(Ordering::Acquire))
+        );
+        wait_signaled(f, target)
+    });
+    if waited {
+        pengvin_probe::tally!("title fence polls: signaled", 1);
+    } else {
+        pengvin_probe::tally!("title fence polls: fallback to Sleep(0)", 1);
+    }
+    waited
+}
+
+fn wait_signaled(f: &Fence, target: u64) -> bool {
+    let Some(vk) = backend::initialized() else {
+        return false;
+    };
+    let current = f.value.load(Ordering::Acquire);
+    if target >= TITLE_COMPARES_BELOW || current >= TITLE_COMPARES_BELOW {
+        return false;
+    }
+    if current >= target {
+        return true;
+    }
+    if f.semaphore == VK_NULL_HANDLE
+        || f.submitted_value.load(Ordering::Acquire) < target
+        || !vk.wait_semaphores(&[(f.semaphore, target)], false, TITLE_LOOKS_EVERY_NS)
+    {
+        return false;
+    }
+    publish(f, vk.semaphore_value(f.semaphore).max(target));
+    true
 }
 
 extern "win64" fn fence_signal(this: This, value: u64) -> HRESULT {
@@ -615,8 +672,6 @@ mod tests {
             submitted_value: AtomicU64::new(value),
             events: Mutex::new(Vec::new()),
             event_resolver: Some(Arc::new(TestEventResolver(Arc::clone(&event)))),
-            asked: [AtomicU64::new(0), AtomicU64::new(NONE)],
-            sent: [AtomicU64::new(0), AtomicU64::new(NONE), AtomicU64::new(0), AtomicU64::new(0)],
         };
         (fence, event)
     }

@@ -1,5 +1,6 @@
 //! The title subscribes its event buffer (`+0x41c94d0`) to the first pad and none to the keyboard (registry slot 0); each RAGE device keeps a null-terminated subscriber list `{object, handler, next}` at `device+8`.
 
+mod exclusive;
 mod listen;
 
 use pengvin_linux::title;
@@ -35,8 +36,7 @@ static TAKEN: AtomicU64 = AtomicU64::new(0);
 unsafe extern "win64" fn relay(me: *mut c_void, event: *const Event) {
     // SAFETY: `me` is our leaked `Relay`; `event` the title's, for this call.
     let (me, e) = unsafe { (&*me.cast::<Relay>(), *event) };
-    let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
-    flush();
+    flush(&e);
     static MENU_WAS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let menu_open = SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
     if MENU_WAS_OPEN.swap(menu_open, Ordering::Relaxed) != menu_open && menu_open {
@@ -50,6 +50,12 @@ unsafe extern "win64" fn relay(me: *mut c_void, event: *const Event) {
     }
     // SAFETY: on the title's thread, with the title's handler and object.
     unsafe { translate(me, &e) };
+    if !cfg!(feature = "diagnostics") {
+        // SAFETY: the title's handler with its own object and the event it was given.
+        unsafe { (me.handler)(me.object, event) };
+        return;
+    }
+    let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
     let count = (me.object as usize + BUFFER_COUNT) as *const u16;
     // SAFETY: the buffer object's count; read without its lock, for the log only.
     let before = unsafe { count.read_volatile() };
@@ -112,6 +118,11 @@ const VEH_ACCEL_ACTION: u32 = 0x5b9f_d4e2;
 const RADIAL_SLOT_NEXT: u32 = 0xe71f_89b8; // INPUT_RADIAL_MENU_SLOT_NAV_NEXT
 const RADIAL_SLOT_PREV: u32 = 0x93d6_723f; // INPUT_RADIAL_MENU_SLOT_NAV_PREV
 const SELECT_NEXT_WHEEL: u32 = 0x77e5_6fb3;
+/// The weapon wheel's own Weapons / Items tab action (unnamed, the pad's RB there): on only while a weapon wheel shows,
+/// the one in a vehicle too, where the radial slot actions stay off.
+const WEAPON_WHEEL_TAB: u32 = 0x7bf4_4e8b;
+/// INPUT_VEH_CAR_AIM (the pad's LB in a car).
+const VEH_CAR_AIM: u32 = 0x6777_b840;
 const OPEN_WHEEL_ACTION: u32 = 0xac4b_d4f1;
 const OPEN_EMOTE_WHEEL: u32 = 0xe2b5_57a3;
 const SELECT_ITEM_WHEEL: u32 = 0x1f6d_95e5;
@@ -206,8 +217,23 @@ pub(crate) fn note_prompt_picture(number: u32) {
     let now = rotate_ms();
     let aiming = crate::turn::aiming_now();
     note_aim(aiming, now);
-    if rotate_ask_counts(now, AIM_SEEN_MS.load(Ordering::Relaxed)) {
+    let aim_seen = AIM_SEEN_MS.load(Ordering::Relaxed);
+    let counts = rotate_ask_counts(now, aim_seen);
+    if counts {
         ROTATE_ASKED_MS.store(now, Ordering::Relaxed);
+    }
+    if pengvin_probe::ON || cfg!(feature = "diagnostics") {
+        static LAST: pengvin_probe::Mutex<Option<(u64, bool)>> = pengvin_probe::Mutex::new(None);
+        let previous = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace((now, counts));
+        if previous.is_none_or(|(at, last)| last != counts || now.saturating_sub(at) > ROTATE_PROMPT_HOLD_MS) {
+            tracing::info!(
+                target: "keyboard_events",
+                counts,
+                aiming,
+                since_aim_ms = (aim_seen != 0).then(|| now.saturating_sub(aim_seen)),
+                "minigame: turned-stick prompt"
+            );
+        }
     }
 }
 
@@ -215,10 +241,9 @@ pub(crate) fn note_prompt_picture(number: u32) {
 /// camera's look (INPUT_LOOK_LR) on the right stick or not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rotate {
-    /// No such prompt asked.
+    /// No such screen: the prompt not asked, or asked with the look still on the right stick (a
+    /// hint that only shows the picture: up for two minutes on foot and driving, 2026-12-11 00:26).
     Idle,
-    /// The prompt asked; the look still on the right stick.
-    On,
     /// The prompt asked and the look off the right stick: the screen has the stick.
     LookOff,
     /// The look came back while the prompt was still asked: the screen is over and its hint is
@@ -232,13 +257,14 @@ fn rotate_step(state: Rotate, asked: bool, look: bool) -> (Rotate, bool) {
         (_, false, _) => (Rotate::Idle, false),
         (Rotate::Ended, true, _) | (Rotate::LookOff, true, true) => (Rotate::Ended, false),
         (_, true, false) => (Rotate::LookOff, true),
-        (Rotate::Idle | Rotate::On, true, true) => (Rotate::On, true),
+        (Rotate::Idle, true, true) => (Rotate::Idle, false),
     }
 }
 
-/// Whether the mouse goes on the right stick for a screen that reads its angle: its prompt asked,
-/// until the camera's look comes back to the right stick (the hint stays up a while after a lock
-/// breaks, and the stick held at its edge would turn the camera).
+/// Whether the mouse goes on the right stick for a screen that reads its angle: its prompt asked
+/// with the camera's look off the right stick, until the look comes back (a hint beside a live
+/// camera, or one still up after a lock breaks, would turn the camera with the stick held at its
+/// edge).
 fn rotate_screen(asked: bool, look: bool) -> bool {
     static STATE: pengvin_probe::Mutex<Rotate> = pengvin_probe::Mutex::new(Rotate::Idle);
     let mut state = STATE.lock().unwrap_or_else(|p| p.into_inner());
@@ -255,6 +281,23 @@ fn rotate_prompt_up() -> bool {
     let aiming = crate::turn::aiming_now();
     note_aim(aiming, now);
     rotate_up(now, ROTATE_ASKED_MS.load(Ordering::Relaxed), aiming)
+}
+
+/// INPUT_CELLPHONE_ZOOM: on while the phone is up (the camera zooms on it, the d-pad's up / down).
+const CELLPHONE_ZOOM: u32 = joaat("INPUT_CELLPHONE_ZOOM");
+
+/// Whether the phone is up (its zoom action is on): the mouse wheel then works its d-pad up / down,
+/// as the arrows do, so it zooms the camera; the wheel's own keys reach only the sniper zoom actions.
+pub fn phone_up() -> bool {
+    static CACHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let base = IMAGE.load(Ordering::Relaxed);
+    if base == 0 || !crate::enabled() {
+        return false;
+    }
+    let mut cached = CACHED.load(Ordering::Relaxed);
+    let action = find_action(base, CELLPHONE_ZOOM, &mut cached);
+    CACHED.store(cached, Ordering::Relaxed);
+    action_active(action)
 }
 
 fn unseen_right_stick(bound: &[u32]) -> Vec<u32> {
@@ -300,17 +343,6 @@ fn log_unseen_right_stick(base: usize, unseen: &[u32], look: bool) {
 pub(crate) fn reveal_hud_held() -> bool {
     let base = IMAGE.load(Ordering::Relaxed);
     base != 0 && key_down_in_title(base, u32::from(b'Z'))
-}
-
-/// Whether action `id` is held now (its flags' bit 0, as the listen watch reads it).
-pub(crate) fn action_held(id: u32) -> bool {
-    let base = IMAGE.load(Ordering::Relaxed);
-    if base == 0 {
-        return false;
-    }
-    let action = find_action(base, id, &mut 0);
-    // SAFETY: the title's action, read only.
-    action != 0 && unsafe { std::ptr::read_volatile((action + 0x158) as *const u32) } & 1 != 0
 }
 
 pub(crate) fn unarmed_parts() -> (bool, bool) {
@@ -386,6 +418,12 @@ pub(crate) fn aim_key() -> Option<u32> {
         return None;
     }
     key_for_action(base, joaat("INPUT_AIM"), 0x3009, None)
+}
+
+/// Whether INPUT_AIM's key is down in the title's own keyboard state (right click by default).
+pub(crate) fn aim_key_held() -> bool {
+    let base = IMAGE.load(Ordering::Relaxed);
+    base != 0 && aim_key().is_some_and(|vk| vk <= 0xff && key_down_in_title(base, vk))
 }
 
 pub(crate) fn audit_source(code: u32) -> Vec<(u32, Option<u32>, bool)> {
@@ -784,6 +822,7 @@ fn watch_menus(base: usize) {
     let mut rad_tab_ptr = 0usize;
     let mut menu_ptrs = [0usize; MENU_ACTIONS.len()];
     let mut was_veh = false;
+    let mut retranslate_tick = 0u32;
     loop {
         let ramp_running = STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).active;
         std::thread::sleep(std::time::Duration::from_millis(if ramp_running {
@@ -809,7 +848,8 @@ fn watch_menus(base: usize) {
         }
         let radial = action_active(find_action(base, RADIAL_SLOT_NEXT, &mut rad_next_ptr))
             || action_active(find_action(base, RADIAL_SLOT_PREV, &mut rad_prev_ptr))
-            || action_active(find_action(base, SELECT_NEXT_WHEEL, &mut rad_tab_ptr));
+            || action_active(find_action(base, SELECT_NEXT_WHEEL, &mut rad_tab_ptr))
+            || action_active(find_action(base, WEAPON_WHEEL_TAB, &mut 0));
         let navs: Vec<u32> = MENU_ACTIONS
             .iter()
             .zip(menu_ptrs.iter_mut())
@@ -844,7 +884,9 @@ fn watch_menus(base: usize) {
                 .map(|(id, _)| id)
                 .collect()
         };
-        log_unseen_right_stick(base, &unseen_right_stick(&bound), bound.contains(&LOOK_LR));
+        if cfg!(feature = "diagnostics") {
+            log_unseen_right_stick(base, &unseen_right_stick(&bound), bound.contains(&LOOK_LR));
+        }
         let rotate = !menu && !wheel && !crate::turn::in_alt_view() && rotate_screen(rotate_prompt_up(), bound.contains(&LOOK_LR));
         IN_HOTWIRE.store(hotwire, Ordering::Relaxed);
         let minigame = hotwire || rotate;
@@ -852,6 +894,9 @@ fn watch_menus(base: usize) {
             tracing::info!(target: "keyboard_events", minigame, hotwire, rotate, "input context changed: minigame");
             release_all_held(false);
             *TAP_LEVEL.lock().unwrap_or_else(|p| p.into_inner()) = (0.0, None);
+            if !minigame && !menu {
+                press_again(base, veh);
+            }
         }
 
         let menu_changed = IN_MENU.swap(menu, Ordering::Relaxed) != menu;
@@ -897,6 +942,13 @@ fn watch_menus(base: usize) {
                 STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).reset();
             }
             retranslate_held(base, menu);
+        } else if !menu && !wheel && !veh && !minigame {
+            // On foot a held key follows its line: an action that comes on while the key is down
+            // (walking, a few seconds after a save loads) takes the key from the one it went to.
+            retranslate_tick += 1;
+            if retranslate_tick.is_multiple_of(5) {
+                retranslate_held(base, false);
+            }
         }
         was_veh = veh;
     }
@@ -1047,7 +1099,11 @@ fn send_pad_event_now(object: usize, handler: Handler, source: u32, kind: u32, v
     unsafe { handler(object as *mut c_void, &ev) };
 }
 
-fn flush() {
+fn flush(event: &Event) {
+    if event.kind == 11 {
+        let _held = HELD.lock().unwrap_or_else(|p| p.into_inner());
+        DOWN.lock().unwrap_or_else(|p| p.into_inner()).retain(|&key| key != event.source >> 8);
+    }
     let events = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|p| p.into_inner()));
     if events.is_empty() {
         return;
@@ -1062,18 +1118,18 @@ fn flush() {
 }
 
 fn press_again(base: usize, veh: bool) {
-    if RELAY_TARGET
+    if SETTINGS_MENU_OPEN.load(Ordering::Relaxed) || RELAY_TARGET
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .is_none()
     {
         return;
     }
+    let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
     let down = DOWN.lock().unwrap_or_else(|p| p.into_inner()).clone();
     if down.is_empty() {
         return;
     }
-    let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
     let map = KEY_MAP.lock().unwrap_or_else(|p| p.into_inner());
     for key in down {
         if held.iter().any(|h| h.key == key) || (arrows_are_dpad() && ARROWS.contains(&key)) {
@@ -1088,6 +1144,7 @@ fn press_again(base: usize, veh: bool) {
         let Some((id, sources)) = resolve_active_sources(base, play) else {
             continue;
         };
+        let sources = signed(key, id, sources);
         if matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL)
             || (is_radio(id) && veh)
         {
@@ -1096,7 +1153,7 @@ fn press_again(base: usize, veh: bool) {
         apply_press_many(&mut held, key, &sources, |src, kind, val| {
             send_pad_event(src, kind, val)
         });
-        tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), action = format_args!("{id:#010x}"), "key still down pressed again after a menu");
+        tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), action = format_args!("{id:#010x}"), "key still down pressed again on return to play");
     }
 }
 
@@ -1152,7 +1209,9 @@ pub fn claim_pad_device() {
     // SAFETY: the title's own image data, a byte it reads (pad 1's connected byte).
     let paired = unsafe { ((base + PAD_CONNECTED) as *const u8).read_volatile() } != 0;
     static PAIRED: AtomicU8 = AtomicU8::new(2);
-    if PAIRED.swap(u8::from(paired), Ordering::Relaxed) != u8::from(paired) {
+    if PAIRED.load(Ordering::Relaxed) != u8::from(paired)
+        && PAIRED.swap(u8::from(paired), Ordering::Relaxed) != u8::from(paired)
+    {
         tracing::info!(
             target: "keyboard_events",
             paired,
@@ -1181,7 +1240,8 @@ pub fn claim_pad_device() {
             let _ = CLAIMED_FROM.compare_exchange(0, before, Ordering::Relaxed, Ordering::Relaxed);
         }
         static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Ordering::Relaxed).is_multiple_of(50) {
+        if cfg!(feature = "diagnostics") && SAID.fetch_add(1, Ordering::Relaxed).is_multiple_of(50)
+        {
             tracing::info!(target: "keyboard_events", before = format_args!("{before:#x}"), now = format_args!("{pad:#x}"), "mouse on a wheel / the map: the pad taken for the device in use");
         }
     }
@@ -1337,6 +1397,67 @@ fn release_all_held_into_menu() {
     }
 }
 
+/// A held key's moves between its line's actions this hold: `(key, from, to, when)`, the last one
+/// per key, and the sources it may not move to again (`bounced`).
+struct Moves {
+    last: Vec<(u32, Vec<u32>, Vec<u32>, std::time::Instant)>,
+    bounced: Vec<(u32, Vec<u32>)>,
+}
+
+static MOVES: pengvin_probe::Mutex<Moves> =
+    pengvin_probe::Mutex::new(Moves { last: Vec::new(), bounced: Vec::new() });
+
+/// Within this of a move A to B, a move back B to A says B ended because the key left A.
+const BOUNCE: std::time::Duration = std::time::Duration::from_secs(3);
+
+impl Moves {
+    /// Whether the held key may move `from` -> `to` now; records the move if so. A move back
+    /// within [`BOUNCE`] of the move that left `to` for `from` marks `from` bounced: the action
+    /// there came on because the key held `to`, and it ended when the key left (the binoculars:
+    /// raised by right click's L2, they put an L1 action on right click's line). The key does
+    /// not go there again this hold.
+    fn may_move(&mut self, key: u32, from: &[u32], to: &[u32], now: std::time::Instant) -> bool {
+        if self.bounced.iter().any(|(k, s)| *k == key && s == to) {
+            return false;
+        }
+        let back = self.last.iter().any(|(k, f, t, at)| {
+            *k == key && f == to && t == from && now.duration_since(*at) < BOUNCE
+        });
+        if back {
+            self.bounced.push((key, from.to_vec()));
+        }
+        self.last.retain(|(k, ..)| *k != key);
+        self.last.push((key, from.to_vec(), to.to_vec(), now));
+        true
+    }
+
+    /// Forgets the keys no longer held.
+    fn keep(&mut self, held: &[u32]) {
+        self.last.retain(|(k, ..)| held.contains(k));
+        self.bounced.retain(|(k, _)| held.contains(k));
+    }
+}
+
+/// Whether a held home key is on its own button with an action of that button still on: it
+/// stays there. A home key stands for its button (`PAD_L2 = RightClick`), and another action of
+/// its line coming on (the binoculars, raised by right click's INPUT_AIM on L2, put 0x6777b840 on
+/// L1 ahead of it) does not take it off while its button's action holds.
+fn holds_home_button(base: usize, key: u32, from: &[u32], actions: &[u32]) -> bool {
+    let Some(button) = HOME_KEYS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .find(|&&(_, vk)| vk == key)
+        .map(|&(button, _)| button)
+    else {
+        return false;
+    };
+    from == [button]
+        && actions.iter().any(|&id| {
+            resolve_active_sources(base, &[id]).is_some_and(|(_, sources)| sources.iter().any(|s| s.0 == button))
+        })
+}
+
 fn retranslate_held(base: usize, in_menu: bool) {
     if RELAY_TARGET
         .lock()
@@ -1346,14 +1467,16 @@ fn retranslate_held(base: usize, in_menu: bool) {
         return;
     }
     let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
-    if held.is_empty() {
-        return;
-    }
     let mut keys: Vec<u32> = Vec::new();
     for h in held.iter() {
         if !keys.contains(&h.key) {
             keys.push(h.key);
         }
+    }
+    let mut moves = MOVES.lock().unwrap_or_else(|p| p.into_inner());
+    moves.keep(&keys);
+    if held.is_empty() {
+        return;
     }
     let map = KEY_MAP.lock().unwrap_or_else(|p| p.into_inner());
     for key in keys {
@@ -1365,7 +1488,7 @@ fn retranslate_held(base: usize, in_menu: bool) {
         } else {
             play.clone()
         };
-        let Some((_, new_sources)) = resolve_active_sources(base, &actions) else {
+        let Some((id, new_sources)) = resolve_active_sources(base, &actions) else {
             continue;
         };
         let old_sources: Vec<(u32, bool, f32)> = held
@@ -1378,14 +1501,24 @@ fn retranslate_held(base: usize, in_menu: bool) {
                 .iter()
                 .zip(new_sources.iter())
                 .all(|(a, b)| a.0 == b.0 && a.1 == b.1 && (a.2 - b.2).abs() <= 1e-4);
-        if !same {
-            apply_release(&mut held, key, |src, kind, val| {
-                send_pad_event(src, kind, val)
-            });
-            apply_press_many(&mut held, key, &new_sources, |src, kind, val| {
-                send_pad_event(src, kind, val)
-            });
+        if same {
+            continue;
         }
+        let from: Vec<u32> = old_sources.iter().map(|s| s.0).collect();
+        let to: Vec<u32> = new_sources.iter().map(|s| s.0).collect();
+        if holds_home_button(base, key, &from, &actions) {
+            continue;
+        }
+        if !moves.may_move(key, &from, &to, std::time::Instant::now()) {
+            continue;
+        }
+        tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), from = ?from.iter().map(|s| format!("{s:#x}")).collect::<Vec<_>>(), to = ?to.iter().map(|s| format!("{s:#x}")).collect::<Vec<_>>(), action = format_args!("{id:#010x}"), bounced = moves.bounced.iter().any(|(k, _)| *k == key), "held key re-sent: its line's active action changed");
+        apply_release(&mut held, key, |src, kind, val| {
+            send_pad_event(src, kind, val)
+        });
+        apply_press_many(&mut held, key, &new_sources, |src, kind, val| {
+            send_pad_event(src, kind, val)
+        });
     }
 }
 
@@ -1479,6 +1612,7 @@ fn parse_native_keys(text: &str) -> Vec<KeyEntry> {
         s.split(',')
             .map(str::trim)
             .filter(|a| !a.is_empty())
+            .map(|a| a.strip_prefix('-').unwrap_or(a))
             .map(|a| match a.strip_prefix("0x") {
                 Some(hex) => u32::from_str_radix(hex, 16).unwrap_or(0),
                 None => joaat(a),
@@ -1496,6 +1630,43 @@ fn parse_native_keys(text: &str) -> Vec<KeyEntry> {
             (!play.is_empty() || !menu.is_empty()).then_some((key, play, menu))
         })
         .collect()
+}
+
+/// The (key, action) pairs of a native keys text written "-ACTION": the key drives that axis action
+/// on its negative half (W and A on the movement axes, whose pad binding is the whole stick).
+fn negated_axes(text: &str) -> Vec<(u32, u32)> {
+    text.lines()
+        .map(|l| l.split('#').next().unwrap_or(""))
+        .filter_map(|l| {
+            let (key, actions) = l.split_once('=')?;
+            Some((key_code(key)?, actions))
+        })
+        .flat_map(|(key, actions)| {
+            actions
+                .split([',', '|'])
+                .filter_map(|a| a.trim().strip_prefix('-'))
+                .map(|a| match a.strip_prefix("0x") {
+                    Some(hex) => u32::from_str_radix(hex, 16).unwrap_or(0),
+                    None => joaat(a),
+                })
+                .filter(|&id| id != 0)
+                .map(move |id| (key, id))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+static NEGATED: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
+
+/// `sources` of action `id` as key `vk` sends them: an axis the native keys negate for that key
+/// pushed the other way.
+fn signed(vk: u32, id: u32, mut sources: Vec<(u32, bool, f32)>) -> Vec<(u32, bool, f32)> {
+    if NEGATED.get().is_some_and(|n| n.contains(&(vk, id))) {
+        for s in sources.iter_mut().filter(|s| s.1) {
+            s.2 = -s.2;
+        }
+    }
+    sources
 }
 
 fn is_axis(source: u32) -> bool {
@@ -1564,84 +1735,175 @@ fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32
     None
 }
 
-/// # Safety
-/// On the title's thread, inside the keyboard's event broadcast.
-/// Keys held as the radio's pad button (see [`radio_key`]): their release goes the same way.
-static RADIO_HELD: pengvin_probe::Mutex<Vec<u32>> = pengvin_probe::Mutex::new(Vec::new());
+/// A radio key (one the binds give INPUT_VEH_NEXT_RADIO or INPUT_VEH_RADIO_WHEEL: Z, Period, or a
+/// key of the player's) in a vehicle: held past [`RADIO_HOLD`], d-pad left (held: the radio menu;
+/// in a car both radio actions are off and the d-pad is what opens it); tapped, the d-pad button of
+/// its other action that is on (Z: INPUT_REVEAL_HUD on d-pad down, the HUD and the objective), else
+/// a d-pad left tap (the next station). A key press
+/// comes once, with no repeats while it is held, so the hold is timed by the pad's poll and both
+/// buttons go in the stand-in pad's reading ([`radio_key_buttons`]), as the arrows' d-pad does.
+const RADIO_HOLD: std::time::Duration = std::time::Duration::from_millis(175);
+/// How long a tap holds its button in the reading: polls come every frame or so.
+const RADIO_TAP: std::time::Duration = std::time::Duration::from_millis(150);
 
-/// The pad's d-pad left (the title's picture table +0x619d170: 0x3003 is its left arrow): held in
-/// a vehicle, the radio wheel.
-const DPAD_LEFT: u32 = 0x3003;
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RadioZ {
+    Idle,
+    Down { key: u32, at: std::time::Instant, tap: u32 },
+    Radio { key: u32 },
+    Tap { until: std::time::Instant, source: u32 },
+}
+
+impl RadioZ {
+    /// `tap`: the d-pad source a tap of the key holds.
+    fn press(&mut self, key: u32, tap: u32, now: std::time::Instant) {
+        if !matches!(*self, Self::Down { key: k, .. } | Self::Radio { key: k } if k == key) {
+            *self = Self::Down { key, at: now, tap };
+        }
+    }
+
+    /// Whether the release was this key's.
+    fn release(&mut self, key: u32, now: std::time::Instant) -> bool {
+        match *self {
+            Self::Down { key: k, at, tap } if k == key => {
+                *self = if now.duration_since(at) < RADIO_HOLD {
+                    Self::Tap { until: now + RADIO_TAP, source: tap }
+                } else {
+                    Self::Idle
+                };
+                true
+            }
+            Self::Radio { key: k } if k == key => {
+                *self = Self::Idle;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn holds(&self, key: u32) -> bool {
+        matches!(*self, Self::Down { key: k, .. } | Self::Radio { key: k } if k == key)
+    }
+
+    /// (a tap's d-pad source, d-pad left held) in the reading now.
+    fn buttons(&mut self, now: std::time::Instant) -> (Option<u32>, bool) {
+        match *self {
+            Self::Down { key, at, .. } if now.duration_since(at) >= RADIO_HOLD => {
+                *self = Self::Radio { key };
+                (None, true)
+            }
+            Self::Radio { .. } => (None, true),
+            Self::Tap { until, source } if now < until => (Some(source), false),
+            Self::Tap { .. } => {
+                *self = Self::Idle;
+                (None, false)
+            }
+            _ => (None, false),
+        }
+    }
+}
+
+static RADIO_Z: pengvin_probe::Mutex<RadioZ> = pengvin_probe::Mutex::new(RadioZ::Idle);
 
 pub fn radio_wheel_held() -> bool {
-    !RADIO_HELD
+    matches!(*RADIO_Z.lock().unwrap_or_else(|p| p.into_inner()), RadioZ::Radio { .. })
+}
+
+/// The radio key's buttons for the stand-in pad's reading, each poll: (a tap's d-pad source
+/// 0x3000..=0x3003, d-pad left held).
+pub fn radio_key_buttons() -> (Option<u32>, bool) {
+    RADIO_Z
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .is_empty()
+        .buttons(std::time::Instant::now())
 }
 
 fn radio_held(key: u32) -> bool {
-    RADIO_HELD
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .contains(&key)
+    RADIO_Z.lock().unwrap_or_else(|p| p.into_inner()).holds(key)
 }
 
-/// first active play action of its native keys. Z: the Alt view's key on foot, and in a vehicle
-/// the radio as the pad's d-pad left is (held, the radio wheel; tapped, the next station). As
-/// its own input the title gave the Alt view priority over the radio.
-fn radio_key(key: u32, kind: u32) -> bool {
-    let mut held = RADIO_HELD.lock().unwrap_or_else(|p| p.into_inner());
-    if kind == 11 {
-        return match held.iter().position(|&k| k == key) {
-            Some(i) => {
-                held.swap_remove(i);
-                true
-            }
-            None => false,
-        };
-    }
-    if kind != 7 {
-        return held.contains(&key);
-    }
-    let base = IMAGE.load(Ordering::Relaxed);
-    let play = KEY_MAP
+/// Whether `key` is a radio key: the binds give it a radio action.
+fn is_radio_key(key: u32) -> bool {
+    BY_ACTION
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .iter()
-        .find(|(k, _, _)| *k == key)
-        .map(|(_, play, _)| play.clone());
-    let Some(play) = play.filter(|p| p.iter().any(|&id| is_radio(id))) else {
-        return held.contains(&key);
-    };
-    let veh = IN_VEHICLE.load(Ordering::Relaxed);
-    let menu = IN_MENU.load(Ordering::Relaxed);
-    let first = if base == 0 {
+        .any(|(id, keys)| is_radio(*id) && keys.contains(&key))
+}
+
+/// The d-pad source a tap of radio key `key` holds: that of its first other bound action that is
+/// on, if it is on the d-pad, else d-pad left (the next station).
+fn radio_tap_source(base: usize, key: u32) -> u32 {
+    let others: Vec<u32> = BY_ACTION
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter(|(id, keys)| !is_radio(*id) && keys.contains(&key))
+        .map(|(id, _)| *id)
+        .collect();
+    let source = if base == 0 {
         None
     } else {
-        resolve_active_sources(base, &play).map(|(id, sources)| (id, sources.first().map(|s| s.0)))
+        resolve_active_sources(base, &others).and_then(|(_, sources)| sources.first().map(|s| s.0))
     };
-    let radio_on = base != 0 && action_active(find_action(base, VEH_RADIO_ACTION, &mut 0));
-    let wheel_on = base != 0 && action_active(find_action(base, VEH_RADIO_WHEEL, &mut 0));
-    tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), veh, menu, radio_on, wheel_on, first = ?first.map(|(id, src)| (format!("{id:#010x}"), src.map(|s| format!("{s:#x}")))), "radio key: a press");
-    if !veh || menu {
-        return held.contains(&key);
+    source.filter(|s| (0x3000..=0x3003).contains(s)).unwrap_or(DPAD_LEFT)
+}
+
+/// The pad's d-pad left (the title's picture table +0x619d170: 0x3003 is its left arrow).
+const DPAD_LEFT: u32 = 0x3003;
+
+/// The yaw actions of planes and helicopters (the rudder).
+const YAW_ACTIONS: [u32; 4] = [
+    joaat("INPUT_VEH_PLANE_YAW_LEFT"),
+    joaat("INPUT_VEH_FLY_YAW_LEFT"),
+    joaat("INPUT_VEH_PLANE_YAW_RIGHT"),
+    joaat("INPUT_VEH_FLY_YAW_RIGHT"),
+];
+
+/// Whether `key` is bound to a yaw action that is on: in a plane Z is the rudder, not the radio
+/// (the radio key's press went to [`RadioZ`] in every vehicle, and Z never yawed a plane).
+fn yaw_key(base: usize, key: u32) -> bool {
+    if base == 0 {
+        return false;
     }
-    // In a plane Z is the rudder (yaw left), not the radio.
-    let flying = base != 0
-        && [joaat("INPUT_VEH_FLY_YAW_LEFT"), joaat("INPUT_VEH_PLANE_YAW_LEFT")]
-            .into_iter()
-            .any(|id| action_active(find_action(base, id, &mut 0)));
-    if flying {
-        return held.contains(&key);
+    let ids: Vec<u32> = BY_ACTION
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter(|(id, keys)| YAW_ACTIONS.contains(id) && keys.contains(&key))
+        .map(|(id, _)| *id)
+        .collect();
+    ids.into_iter().any(|id| action_active(find_action(base, id, &mut 0)))
+}
+
+/// Whether the key's event is a radio key's in a vehicle ([`RadioZ`]), and so not its deep binds':
+/// on foot, and in menus, the key does its binds.
+fn radio_key(key: u32, kind: u32) -> bool {
+    let now = std::time::Instant::now();
+    let mut z = RADIO_Z.lock().unwrap_or_else(|p| p.into_inner());
+    if kind == 11 {
+        return z.release(key, now);
     }
-    // In a vehicle the key is the pad's d-pad left whichever action that drives there (neither
-    // named radio action was on in the car: `radio_on` / `wheel_on` false).
-    let radio = true;
-    if radio && !held.contains(&key) {
-        held.push(key);
+    if kind != 7 {
+        return z.holds(key);
     }
-    radio || held.contains(&key)
+    if !is_radio_key(key) {
+        return z.holds(key);
+    }
+    let base = IMAGE.load(Ordering::Relaxed);
+    let veh = IN_VEHICLE.load(Ordering::Relaxed);
+    let menu = IN_MENU.load(Ordering::Relaxed);
+    if !veh || menu || yaw_key(base, key) {
+        return z.holds(key);
+    }
+    let tap = radio_tap_source(base, key);
+    if cfg!(feature = "diagnostics") {
+        let radio_on = base != 0 && action_active(find_action(base, VEH_RADIO_ACTION, &mut 0));
+        let wheel_on = base != 0 && action_active(find_action(base, VEH_RADIO_WHEEL, &mut 0));
+        tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), radio_on, wheel_on, tap = format_args!("{tap:#x}"), "radio key: a press in a vehicle");
+    }
+    z.press(key, tap, now);
+    true
 }
 
 /// Deep bindings (`input.key_binds = { keys = "Space=INPUT_JUMP,INPUT_VEH_HANDBRAKE;F=INPUT_..." }`): each
@@ -1671,33 +1933,37 @@ fn deep_codes(vk: u32) -> Vec<u32> {
 }
 
 pub(crate) fn parse_deep_binds(spec: &str) -> Result<Vec<(u32, Vec<u32>)>, String> {
-    spec.split(';')
-        .filter(|bind| !bind.trim().is_empty())
-        .map(|bind| {
-            let (key, actions) = bind
-                .split_once('=')
-                .ok_or_else(|| format!("`{bind}` is not KEY=ACTION,ACTION"))?;
-            let vk = key_code(key.trim()).ok_or_else(|| format!("`{}` is not a key", key.trim()))?;
-            let ids = actions
-                .split(',')
-                .map(str::trim)
-                .filter(|a| !a.is_empty())
-                .map(|a| match a.strip_prefix("0x") {
-                    Some(hex) => u32::from_str_radix(hex, 16).ok().ok_or_else(|| format!("`{a}` is not an action")),
-                    None if a.starts_with("INPUT_") => Ok(joaat(a)),
-                    None => Ok(joaat(&format!("INPUT_{a}"))),
-                })
-                .collect::<Result<Vec<u32>, String>>()?;
-            if ids.is_empty() {
-                return Err(format!("`{bind}` names no action"));
-            }
-            Ok((vk, ids))
-        })
-        .collect()
+    let mut keys: Vec<(u32, Vec<u32>)> = Vec::new();
+    for bind in spec.split(';').filter(|bind| !bind.trim().is_empty()) {
+        let (key, actions) = bind
+            .split_once('=')
+            .ok_or_else(|| format!("`{bind}` is not KEY=ACTION,ACTION"))?;
+        let vk = key_code(key.trim()).ok_or_else(|| format!("`{}` is not a key", key.trim()))?;
+        let ids = actions
+            .split(',')
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(|a| match a.strip_prefix("0x") {
+                Some(hex) => u32::from_str_radix(hex, 16).ok().ok_or_else(|| format!("`{a}` is not an action")),
+                None if a.starts_with("INPUT_") => Ok(joaat(a)),
+                None => Ok(joaat(&format!("INPUT_{a}"))),
+            })
+            .collect::<Result<Vec<u32>, String>>()?;
+        if ids.is_empty() {
+            return Err(format!("`{bind}` names no action"));
+        }
+        if let Some((_, saved)) = keys.iter_mut().find(|(key, _)| *key == vk) {
+            saved.extend(ids);
+        } else {
+            keys.push((vk, ids));
+        }
+    }
+    Ok(keys)
 }
 
 /// A key's conditions: "K unless A + B" (blocked while any is active), "K if A + B" (only while all
-/// are), or both, "K if A unless B". Up to four in all; None without one.
+/// are), or both, "K if A unless B". "exclusive A" is A held exclusive by a screen, not A active.
+/// Up to four in all; None without one.
 fn conditions(key: &str) -> Option<(&str, [u64; 4])> {
     let (rest, unless) = match key.split_once(" unless ") {
         Some((k, c)) => (k, Some(c)),
@@ -1710,16 +1976,22 @@ fn conditions(key: &str) -> Option<(&str, [u64; 4])> {
     if unless.is_none() && when.is_none() {
         return None;
     }
-    let id_of = |name: &str| -> u32 {
-        name.strip_prefix("0x")
-            .map_or_else(|| joaat(name), |hex| u32::from_str_radix(hex, 16).unwrap_or(0))
+    let id_of = |term: &str| -> u64 {
+        let (name, mark) = match term.strip_prefix("exclusive ") {
+            Some(name) => (name.trim(), EXCLUSIVE_MARK),
+            None => term.strip_prefix("prompt ").map_or((term, 0), |name| (name.trim(), PROMPT_CONDITION_MARK)),
+        };
+        let id = name
+            .strip_prefix("0x")
+            .map_or_else(|| joaat(name), |hex| u32::from_str_radix(hex, 16).unwrap_or(0));
+        u64::from(id) | mark
     };
     let terms = |c: Option<&str>, mark: u64| -> Vec<u64> {
         c.map(|c| {
             c.split('+')
                 .map(str::trim)
                 .filter(|n| !n.is_empty())
-                .map(|n| u64::from(id_of(n)) | mark)
+                .map(|n| id_of(n) | mark)
                 .collect()
         })
         .unwrap_or_default()
@@ -1729,6 +2001,49 @@ fn conditions(key: &str) -> Option<(&str, [u64; 4])> {
         *slot = id;
     }
     Some((k.trim(), ids))
+}
+
+pub struct Binding<'a> {
+    pub action: &'a str,
+    pub key: &'a str,
+    pub qualifier: &'a str,
+    pub range: std::ops::Range<usize>,
+}
+
+pub fn bindings(text: &str) -> Result<Vec<Binding<'_>>, String> {
+    let mut bindings = Vec::new();
+    for (index, row) in text.lines().enumerate() {
+        let line = row.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() { continue; }
+        let invalid = || format!("Invalid key binding on line {}.", index + 1);
+        let (action, keys) = line.split_once('=').ok_or_else(invalid)?;
+        let action = action.trim();
+        let pad = pad_button(action).is_some();
+        if action.is_empty() || (action.starts_with("PAD_") && !pad)
+            || action.strip_prefix("0x").is_some_and(|hex| u32::from_str_radix(hex, 16).unwrap_or(0) == 0)
+        {
+            return Err(invalid());
+        }
+        if keys.trim_matches(|c: char| c == ',' || c.is_whitespace()).is_empty() {
+            return Err(invalid());
+        }
+        for part in keys.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+            let key = if pad {
+                keys.trim()
+            } else if let Some(key) = part.strip_suffix('!') {
+                key.trim()
+            } else {
+                conditions(part).map_or(part, |(name, _)| name)
+            };
+            if key_code(key).is_none() {
+                return Err(format!("Unknown key on line {}: {}", index + 1, key.chars().take(40).collect::<String>()));
+            }
+            let start = key.as_ptr() as usize - text.as_ptr() as usize;
+            bindings.push(Binding { action, key, qualifier: part[key.len()..].trim(), range: start..start + key.len() });
+        }
+    }
+    if bindings.is_empty() { return Err("No key bindings found.".into()); }
+    Ok(bindings)
 }
 
 fn parse_key_binds_file(text: &str) -> Vec<(u32, Vec<u32>)> {
@@ -1856,11 +2171,16 @@ fn pad_button(name: &str) -> Option<u32> {
 /// has a key, though the binds file gives it none. Only keys the binds file does not name work by
 /// their native line.
 fn native_key_has(id: u32) -> bool {
-    let named: Vec<u32> = {
-        let deep = DEEP.get().map(|d| d.iter().map(|(k, _)| real_key(*k)).collect::<Vec<_>>()).unwrap_or_default();
-        let conds = DEEP_CONDS.lock().unwrap_or_else(|p| p.into_inner());
-        deep.into_iter().chain(conds.iter().map(|c| c.0)).collect()
-    };
+    let named = DEEP.get().map_or(&[][..], Vec::as_slice);
+    let conds = DEEP_CONDS.lock().unwrap_or_else(|p| p.into_inner());
+    let named: Vec<u32> = named.iter().filter_map(|(vk, _)| {
+        match conds.iter().find(|c| c.1 == *vk) {
+            Some(c) if c.2.iter().any(|id| id & PROMPT_CONDITION_MARK != 0) => None,
+            Some(c) => Some(c.0),
+            None => Some(*vk),
+        }
+    }).collect();
+    drop(conds);
     KEY_MAP
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1889,7 +2209,19 @@ fn binding_records(deep: &[(u32, Vec<u32>)]) -> Vec<(u32, u32, u32)> {
     }
     by_action
         .iter()
-        .flat_map(|(a, keys)| keys.iter().rev().map(move |vk| (*a, DEEP_MARK | vk, 0)))
+        .flat_map(|(a, keys)| keys.iter().map(move |vk| (*a, DEEP_MARK | vk, 0)))
+        .collect()
+}
+
+fn primary_keys_snapshot() -> Vec<(u32, u32)> {
+    BY_ACTION
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter_map(|(id, keys)| {
+            keys.first()
+                .map(|&vk| (*id, ((vk & 0xff) << 16) | DEEP_LOW))
+        })
         .collect()
 }
 
@@ -1909,7 +2241,7 @@ fn first_key_of(id: u32) -> Option<u32> {
 /// condition always does; a conditional one while its condition lets it through.
 fn key_live(base: usize, conds: &[(u32, u32, [u64; 4])], vk: u32) -> bool {
     match conds.iter().find(|c| c.1 == vk) {
-        Some(c) => base != 0 && cond_blocked(base, &c.2).is_empty(),
+        Some(c) => base != 0 && cond_blocked(base, c.0, &c.2).is_empty(),
         None => true,
     }
 }
@@ -1957,10 +2289,7 @@ pub fn pause_keys() -> Vec<u8> {
     let base = IMAGE.load(Ordering::Relaxed);
     let conds = DEEP_CONDS.lock().unwrap_or_else(|p| p.into_inner()).clone();
     keys.into_iter()
-        .filter(|&vk| match conds.iter().find(|c| c.1 == vk) {
-            Some(c) => base != 0 && cond_blocked(base, &c.2).is_empty(),
-            None => true,
-        })
+        .filter(|&vk| key_live(base, &conds, vk))
         .filter_map(|vk| u8::try_from(real_key(vk)).ok())
         .collect()
 }
@@ -2006,32 +2335,229 @@ pub(crate) fn wheel_style_prompt_key(vk: u32) -> Option<u32> {
 const WHEEL_STYLE_UP: u32 = 0xcb73_efb9;
 const WHEEL_STYLE_DOWN: u32 = 0x5726_0f88;
 
-const STAND_INS: usize = 24;
+const STAND_INS: usize = 32;
+
+/// Key codes past the first 24 stand-ins: reserved or unassigned ones no keyboard sends, none in
+/// the gamepad range 0xc3..=0xda.
+const MORE_STAND_INS: [u32; 8] = [0x0a, 0x0b, 0x0e, 0x0f, 0x5e, 0xb8, 0xb9, 0xe8];
 
 /// The stand-in key code for the `n`th conditional or own-input binding: 0x88..=0x8f, then
-/// 0x97..=0x9f, then 0x3a..=0x40 (key codes no keyboard sends).
+/// 0x97..=0x9f, then 0x3a..=0x40, then [`MORE_STAND_INS`] (key codes no keyboard sends).
 const fn stand_in_code(n: u32) -> u32 {
     if n < 8 {
         0x88 + n
     } else if n < 17 {
         0x97 + n - 8
-    } else {
+    } else if n < 24 {
         0x3a + n - 17
+    } else {
+        MORE_STAND_INS[(n - 24) as usize]
     }
 }
 /// Its open and closed states have the same actions on, so no action of the title's tells them apart.
 static LEGEND_OPEN: AtomicBool = AtomicBool::new(false);
 const LEGEND_OPEN_ID: u32 = joaat("RICO_LEGEND_OPEN");
 
-fn cond_blocked(base: usize, cond: &[u64; 4]) -> Vec<u64> {
+/// On while a prompt on screen shows the Esc key, for any action but the pause: the pause lines
+/// give way to it ("Esc ... unless RICO_ESC_PROMPT"), and Esc does that prompt's action instead
+/// ([`prompt_button`]). Several of these exits are holds (a shop's "Esc (hold)", a kettlebell
+/// put down), which a pause on the press never lets through, and no action of the title's tells
+/// these screens from play: their back actions are on in all of play too.
+const ESC_PROMPT_ID: u32 = joaat("RICO_ESC_PROMPT");
+const ESC: u32 = 0x1b;
+/// A prompt's live icon asks for its picture every frame it is drawn ([`note_shown_picture`]); one
+/// not asked for this long has gone.
+const PROMPT_GONE_MS: u64 = 250;
+/// Each key cap a live icon showed: (cap, the picture it was made with, when, `rotate_ms`). The
+/// picture is the key's own cap, or a pad button's picture shown as that key (a prompt of an action
+/// with no key, showing the key of another action on its button).
+static SHOWN: pengvin_probe::Mutex<Vec<(i32, u32, u64)>> = pengvin_probe::Mutex::new(Vec::new());
+/// The pause actions: a prompt for one of them is Esc's pause, not something to give way to.
+const PAUSES: [u32; 4] = [
+    joaat("INPUT_FRONTEND_PAUSE"),
+    joaat("INPUT_FRONTEND_PAUSE_ALTERNATE"),
+    joaat("INPUT_SCRIPT_PAUSE"),
+    joaat("INPUT_SCRIPT_PAUSE_ALTERNATE"),
+];
+/// Marks a key's entry in [`HELD`] for its prompt's button, apart from its own sources.
+const PROMPT_MARK: u32 = 0x4000_0000;
+
+/// A live icon asked for `picture` and is shown as `shown` (`classes::live_answer`).
+pub(crate) fn note_shown_picture(picture: u32, shown: i32) {
+    if pad_first() || !u32::try_from(shown).is_ok_and(crate::prompts::is_key_cap) {
+        return;
+    }
+    let now = rotate_ms();
+    let mut kept = SHOWN.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(k) = kept.iter_mut().find(|k| k.0 == shown) {
+        (k.1, k.2) = (picture, now);
+    } else if kept.len() < 128 {
+        kept.push((shown, picture, now));
+    }
+}
+
+/// A prompt on screen showing a key: the action it is for and that action's pad button, when known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeyPrompt {
+    action: Option<u32>,
+    source: Option<u32>,
+}
+
+/// The prompt on screen that shows key `vk`, if one does.
+fn prompt_showing(vk: u32) -> Option<KeyPrompt> {
+    let cap = crate::prompts::key_cap_for_vk(vk)?;
+    let (_, picture, at) = SHOWN.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|k| k.0 == cap).copied()?;
+    if rotate_ms().saturating_sub(at) > PROMPT_GONE_MS {
+        return None;
+    }
+    if crate::prompts::is_key_cap(picture) {
+        let object = crate::prompts::action::cap_action(picture);
+        Some(KeyPrompt {
+            // SAFETY: an action of the title's array (cap_action checked its id), read only.
+            action: object.map(|o| unsafe { std::ptr::read_volatile((o + 0x128) as *const u32) }),
+            source: object.and_then(first_pad_source),
+        })
+    } else {
+        let (code, a, b) = crate::prompts::pad_source_of_picture(i32::try_from(picture).ok()?)?;
+        Some(KeyPrompt {
+            action: crate::prompts::action::source_action(code, a, b),
+            source: Some(code),
+        })
+    }
+}
+
+fn esc_prompt() -> Option<KeyPrompt> {
+    prompt_showing(ESC).filter(|&p| obeys_esc_prompt(p))
+}
+
+/// A prompt showing Esc is followed unless it is the pause's own (its action a pause, or the pad's
+/// Menu / View button).
+fn obeys_esc_prompt(prompt: KeyPrompt) -> bool {
+    !prompt.action.is_some_and(|id| PAUSES.contains(&id)) && !matches!(prompt.source, Some(0x300e | 0x300f))
+}
+
+/// Whether the binds give key `vk` action `id` (a conditional line too).
+fn key_drives(vk: u32, id: u32) -> bool {
+    let keys = BY_ACTION
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .find(|(a, _)| *a == id)
+        .map(|(_, keys)| keys.clone())
+        .unwrap_or_default();
+    keys.into_iter().any(|k| real_key(k) == vk)
+}
+
+/// Whether key `vk` does something now: an action the binds give it is active, through a line whose
+/// condition lets it through.
+fn key_busy(base: usize, vk: u32) -> bool {
+    if base == 0 {
+        return true;
+    }
+    let by_action = BY_ACTION.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let conds = DEEP_CONDS.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    by_action.iter().any(|(id, keys)| {
+        keys.iter().any(|&k| real_key(k) == vk && key_live(base, &conds, k)) && cond_active(base, *id)
+    })
+}
+
+/// The pad button a key holds for a prompt that shows it: the prompt's action's button, when the
+/// binds do not give the key that action (with both, the action would be done twice at the press).
+fn prompt_source(prompt: KeyPrompt, drives: impl Fn(u32) -> bool) -> Option<u32> {
+    if prompt.action.is_some_and(drives) {
+        return None;
+    }
+    prompt.source.filter(|s| (0x3000..=0x300d).contains(s))
+}
+
+/// A key of the binds pressed or released while a prompt shows it: the prompt's button is held for
+/// as long as the key is, so the key shown does what the prompt says, as the button would. Esc does
+/// it always (its pause gives way, `RICO_ESC_PROMPT`); another key only while none of its own
+/// actions is active, so it never does two things at once.
+fn prompt_button(me: &Relay, key: u32, kind: u32) {
+    let send = |source: u32, kind: u32, value: f32| {
+        send_pad_event_now(me.object as usize, me.handler, source, kind, value);
+    };
+    if kind == 11 {
+        apply_release(&mut HELD.lock().unwrap_or_else(|p| p.into_inner()), PROMPT_MARK | key, send);
+        return;
+    }
+    let prompt = if key == ESC { esc_prompt() } else { prompt_showing(key) };
+    if key != ESC && prompt.is_none() {
+        return;
+    }
+    let wanted = prompt.and_then(|p| prompt_source(p, |id| key_drives(key, id)));
+    let busy = key != ESC && wanted.is_some() && key_busy(IMAGE.load(Ordering::Relaxed), key);
+    let source = wanted.filter(|_| !busy);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 400 {
+        tracing::info!(
+            target: "keyboard_events",
+            key = format_args!("{key:#x}"),
+            prompt = prompt.is_some(),
+            action = ?prompt.and_then(|p| p.action).map(|id| format!("{id:08x}")),
+            prompt_source = ?prompt.and_then(|p| p.source).map(|s| format!("{s:#x}")),
+            busy,
+            sent = ?source.map(|s| format!("{s:#x}")),
+            "key pressed: a prompt on screen shows it (Esc then not the pause)"
+        );
+    }
+    if let Some(source) = source {
+        apply_press_many(&mut HELD.lock().unwrap_or_else(|p| p.into_inner()), PROMPT_MARK | key, &[(source, false, 1.0)], send);
+    }
+}
+
+fn cond_blocked(base: usize, key: u32, cond: &[u64; 4]) -> Vec<u64> {
     cond.iter()
         .filter(|&&id| id != 0)
         .filter(|&&id| {
-            let active = cond_active(base, (id & !IF_MARK) as u32);
+            let action = id as u32;
+            let active = if id & PROMPT_CONDITION_MARK != 0 {
+                prompt_showing(key).is_some_and(|p| p.action == Some(action))
+            } else if id & EXCLUSIVE_MARK != 0 {
+                exclusive::now(base, find_action(base, action, &mut 0))
+            } else {
+                cond_active(base, action)
+            };
             if id & IF_MARK != 0 { !active } else { active }
         })
         .copied()
         .collect()
+}
+
+fn is_stick(source: u32) -> bool {
+    matches!(source, 0x3010..=0x3013)
+}
+
+fn key_stick(base: usize, vk: u32) -> Option<(u32, bool, f32)> {
+    if base == 0 || matches!(real_key(vk), 0x81 | 0x82) {
+        return None;
+    }
+    let actions = DEEP.get()?.iter().find(|(k, _)| *k == vk).map(|(_, ids)| ids.clone())?;
+    actions.iter().find_map(|&id| {
+        let (_, sources) = resolve_active_sources(base, &[id])?;
+        match sources[..] {
+            [stick] if is_stick(stick.0) => Some(stick),
+            _ => None,
+        }
+    })
+}
+
+fn hold_stick(me: &Relay, base: usize, vk: u32, press: bool) {
+    let send = |source: u32, kind: u32, value: f32| {
+        send_pad_event_now(me.object as usize, me.handler, source, kind, value);
+    };
+    let stick = if press { key_stick(base, vk) } else { None };
+    let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
+    if !press {
+        apply_release(&mut held, DEEP_MARK | vk, send);
+    } else if let Some(stick) = stick {
+        apply_press_many(&mut held, DEEP_MARK | vk, &[stick], send);
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if cfg!(feature = "diagnostics") && SAID.fetch_add(1, Ordering::Relaxed) < 200 {
+            tracing::info!(target: "keyboard_events", key = format_args!("{vk:#x}"), source = format_args!("{:#x}", stick.0), value = stick.2, "deep bind: key held as its stick action's stick");
+        }
+    }
 }
 
 fn bound_key(key: u32, kind: u32) -> bool {
@@ -2050,7 +2576,7 @@ fn bound_key(key: u32, kind: u32) -> bool {
         return false;
     }
     match kind {
-        7 => conds.iter().any(|c| cond_blocked(base, &c.2).is_empty()),
+        7 => conds.iter().any(|c| cond_blocked(base, c.0, &c.2).is_empty()),
         11 => {
             let held = DEEP_COND_HELD.lock().unwrap_or_else(|p| p.into_inner());
             conds.iter().any(|c| held.contains(&c.1))
@@ -2062,13 +2588,22 @@ fn bound_key(key: u32, kind: u32) -> bool {
 /// On foot INPUT_MOVE_LR, the `unless` of the menu up / down keys, stays active with the wheel open.
 /// It is on from the press of the wheel's key, a frame or two before the wheel shows.
 const WHEEL_OPEN_ID: u32 = joaat("RICO_WEAPON_WHEEL_OPEN");
+/// The radio wheel held open by a key ([`radio_wheel_held`]): its tab actions are on in play too
+/// (one of them is INPUT_COVER_AIM), so a key for its tab is gated on the wheel being open.
+const RADIO_WHEEL_OPEN_ID: u32 = joaat("RICO_RADIO_WHEEL_OPEN");
 
 fn cond_active(base: usize, id: u32) -> bool {
     if id == LEGEND_OPEN_ID {
         return LEGEND_OPEN.load(Ordering::Relaxed);
     }
+    if id == ESC_PROMPT_ID {
+        return esc_prompt().is_some();
+    }
     if id == WHEEL_OPEN_ID {
         return weapon_wheel_open();
+    }
+    if id == RADIO_WHEEL_OPEN_ID {
+        return radio_wheel_held();
     }
     let mut c = 0;
     action_active(find_action(base, id, &mut c))
@@ -2079,6 +2614,8 @@ static DEEP_CONDS: pengvin_probe::Mutex<Vec<(u32, u32, [u64; 4])>> = pengvin_pro
 /// 32-bit name hash (inside it, a name whose hash had the top bit, `RICO_LEGEND_OPEN`, was an
 /// `if` both ways, and its `unless` and `if` keys were one).
 const IF_MARK: u64 = 1 << 32;
+const EXCLUSIVE_MARK: u64 = 1 << 33;
+const PROMPT_CONDITION_MARK: u64 = 1 << 34;
 static DEEP_COND_HELD: pengvin_probe::Mutex<Vec<u32>> = pengvin_probe::Mutex::new(Vec::new());
 
 /// The source map slot of `code` (its 0x78 bytes start at the code), for `dev.rico.listen`.
@@ -2178,6 +2715,8 @@ unsafe fn translate(me: &Relay, e: &Event) {
         for &code in &codes {
             send_pad_event_now(me.object as usize, me.handler, code, kind, value);
         }
+        let base = IMAGE.load(Ordering::Relaxed);
+        hold_stick(me, base, key, kind == 7);
         let wheel_action = BINDS.get().and_then(|b| {
             b.iter().find_map(|&(id, k, _)| {
                 (k == DEEP_MARK | key
@@ -2200,7 +2739,6 @@ unsafe fn translate(me: &Relay, e: &Event) {
                 set_in_wheel(false);
             }
         }
-        let base = IMAGE.load(Ordering::Relaxed);
         let conds: Vec<(u32, u32, [u64; 4])> = DEEP_CONDS
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2211,10 +2749,10 @@ unsafe fn translate(me: &Relay, e: &Event) {
         for (_, stand_in, cond) in conds {
             let mut held = DEEP_COND_HELD.lock().unwrap_or_else(|p| p.into_inner());
             let pressed = held.contains(&stand_in);
-            let blocked = cond_blocked(base, &cond);
+            let blocked = cond_blocked(base, key, &cond);
             if kind == 7 && !pressed {
                 static SAID: AtomicU64 = AtomicU64::new(0);
-                if SAID.fetch_add(1, Ordering::Relaxed) < 200 {
+                if cfg!(feature = "diagnostics") && SAID.fetch_add(1, Ordering::Relaxed) < 200 {
                     tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), stand_in = format_args!("{stand_in:#x}"), codes = ?deep_codes(stand_in), blocked_by = ?blocked, "conditional key");
                 }
             }
@@ -2223,13 +2761,16 @@ unsafe fn translate(me: &Relay, e: &Event) {
                 for code in deep_codes(stand_in) {
                     send_pad_event_now(me.object as usize, me.handler, code, 7, 1.0);
                 }
+                hold_stick(me, base, stand_in, true);
             } else if kind == 11 && pressed {
                 held.retain(|&k| k != stand_in);
                 for code in deep_codes(stand_in) {
                     send_pad_event_now(me.object as usize, me.handler, code, 11, 0.0);
                 }
+                hold_stick(me, base, stand_in, false);
             }
         }
+        prompt_button(me, key, kind);
         if kind == 7 && IN_MAP.load(Ordering::Relaxed) {
             match key {
                 0x09 => {
@@ -2241,7 +2782,9 @@ unsafe fn translate(me: &Relay, e: &Event) {
             }
         }
         static SAID: AtomicU64 = AtomicU64::new(0);
-        if IN_MENU.load(Ordering::Relaxed) || SAID.fetch_add(1, Ordering::Relaxed) < 40 {
+        if cfg!(feature = "diagnostics")
+            && (IN_MENU.load(Ordering::Relaxed) || SAID.fetch_add(1, Ordering::Relaxed) < 40)
+        {
             tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), codes = ?codes, kind, "deep bind: key sent as its own sources");
         }
         return;
@@ -2253,12 +2796,10 @@ unsafe fn translate(me: &Relay, e: &Event) {
         };
         (play.clone(), menu.clone())
     };
-    {
+    if e.kind == 7 {
         let mut down = DOWN.lock().unwrap_or_else(|p| p.into_inner());
-        match e.kind {
-            7 if !down.contains(&key) => down.push(key),
-            11 => down.retain(|&k| k != key),
-            _ => {}
+        if !down.contains(&key) {
+            down.push(key);
         }
     }
     let base = IMAGE.load(Ordering::Relaxed);
@@ -2348,23 +2889,31 @@ unsafe fn translate(me: &Relay, e: &Event) {
                 return;
             }
             if radio_held(key) {
+                // Its buttons go in the stand-in pad's reading ([`radio_key_buttons`]).
                 WHEEL_OPENED.store(true, Ordering::Relaxed);
                 *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = Some((
                     key,
                     std::time::Instant::now(),
-                    std::time::Duration::from_millis(160),
+                    RADIO_HOLD + std::time::Duration::from_millis(160),
                 ));
-                apply_press_many(&mut held, key, &[(DPAD_LEFT, false, 1.0)], send);
-                tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), "radio key: sent as the pad's d-pad left");
                 return;
             }
             if let Some((id, sources)) = resolve_active_sources(base, &actions) {
+                let sources = signed(key, id, sources);
                 if matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL) {
                     *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
                         Some((key, std::time::Instant::now(), std::time::Duration::ZERO));
                     set_in_wheel(true);
                     WEAPON_WHEEL.store(id == OPEN_WHEEL_ACTION, Ordering::Relaxed);
                     WHEEL_OPENED.store(true, Ordering::Relaxed);
+                } else if id == VEH_CAR_AIM && in_veh {
+                    // The car's aim is the pad's LB: with no gun ready it brings up the weapon picker, a wheel
+                    // the mouse must point at. Its own actions say when it shows (`radial`); the hold never
+                    // says so itself (a long delay), so aiming with a gun ready keeps the mouse on the aim.
+                    WHEEL_OPENED.store(true, Ordering::Relaxed);
+                    WEAPON_WHEEL.store(true, Ordering::Relaxed);
+                    *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some((key, std::time::Instant::now(), std::time::Duration::from_secs(86_400)));
                 } else if is_radio(id) && in_veh {
                     WHEEL_OPENED.store(true, Ordering::Relaxed);
                     *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = Some((
@@ -2377,7 +2926,7 @@ unsafe fn translate(me: &Relay, e: &Event) {
                 let chord = sources.len();
                 apply_press_many(&mut held, key, &sources, send);
                 static SAID: AtomicU64 = AtomicU64::new(0);
-                if SAID.fetch_add(1, Ordering::Relaxed) < 2000 {
+                if cfg!(feature = "diagnostics") && SAID.fetch_add(1, Ordering::Relaxed) < 2000 {
                     tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), action = format_args!("{id:#010x}"), source = format_args!("{source:#x}"), chord, value, "key sent as its active action's pad source");
                 }
             }
@@ -2478,7 +3027,7 @@ unsafe fn add_to(action: usize) {
             }
         }
         static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Ordering::Relaxed) < 2000 {
+        if cfg!(feature = "diagnostics") && SAID.fetch_add(1, Ordering::Relaxed) < 2000 {
             tracing::info!(target: "keyboard_events", action = format_args!("{id:#010x}"), button = format_args!("{button:#x}"), key = format_args!("{vk:#x}"), "deep bind: an action with no key gets its button's home key");
         }
     }
@@ -2518,6 +3067,12 @@ unsafe fn add_to(action: usize) {
         // SAFETY: the title's action and binding, on its thread, before its activation.
         unsafe { add_own_binding(base, action, entry, code, like) };
     }
+    if let Some(&(primary, _, _)) = deep.first() {
+        let _held = REORDER.lock().unwrap_or_else(|p| p.into_inner());
+        let pad_first = PAD_FIRST.load(Ordering::Relaxed);
+        // SAFETY: `action` and its binding list, on the title's thread under `REORDER`.
+        unsafe { order_action_bindings(action, pad_first, Some(primary)) };
+    }
     if !plain {
         return;
     }
@@ -2527,7 +3082,7 @@ unsafe fn add_to(action: usize) {
         .partition(|&(key, _, deep)| !deep && !has_record(base, key));
     let absent: Vec<(u32, u32)> = absent.into_iter().map(|(k, f, _)| (k, f)).collect();
     let missing: Vec<(u32, u32)> = missing.into_iter().map(|(k, f, _)| (k, f)).collect();
-    if !absent.is_empty() {
+    if cfg!(feature = "diagnostics") && !absent.is_empty() {
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
             tracing::info!(target: "keyboard_events", action = format_args!("{id:#010x}"), keys = ?absent, "keys left out: no source record yet (the next activation adds them)");
@@ -2541,7 +3096,7 @@ unsafe fn add_to(action: usize) {
     } else {
         (0xf000, 0)
     };
-    {
+    if cfg!(feature = "diagnostics") {
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 24 {
             let text: Vec<String> = records
@@ -2629,10 +3184,12 @@ unsafe fn add_to(action: usize) {
         // SAFETY: the action's code list, grown the way the title grows it.
         unsafe { add_action_code(base, action, key) };
     }
-    watch_entry(action, entry, desc);
-    let times = ADDED.fetch_add(1, Ordering::Relaxed) + 1;
-    if times <= 64 || times.is_power_of_two() {
-        tracing::info!(target: "keyboard_events", action = format_args!("{id:#010x}"), keys = ?missing, records = new_n, times, "keyboard bindings added at activation (parallel arrays resized)");
+    if cfg!(feature = "diagnostics") {
+        watch_entry(action, entry, desc);
+        let times = ADDED.fetch_add(1, Ordering::Relaxed) + 1;
+        if times <= 64 || times.is_power_of_two() {
+            tracing::info!(target: "keyboard_events", action = format_args!("{id:#010x}"), keys = ?missing, records = new_n, times, "keyboard bindings added at activation (parallel arrays resized)");
+        }
     }
 }
 
@@ -2747,19 +3304,21 @@ unsafe fn add_own_binding(
                 continue;
             }
             let recs = read(desc + 8);
-            for r in 0..read32(desc + 4) as usize {
-                all.push(format!(
-                    "{:x}/{:x}/{:x}",
-                    read32(recs + 12 * r),
-                    read32(recs + 12 * r + 4),
-                    read32(recs + 12 * r + 8)
-                ));
+            if cfg!(feature = "diagnostics") {
+                for r in 0..read32(desc + 4) as usize {
+                    all.push(format!(
+                        "{:x}/{:x}/{:x}",
+                        read32(recs + 12 * r),
+                        read32(recs + 12 * r + 4),
+                        read32(recs + 12 * r + 8)
+                    ));
+                }
             }
             if (0..read32(desc + 4) as usize).any(|r| read32(recs + 12 * r) == code) {
                 return;
             }
         }
-        {
+        if cfg!(feature = "diagnostics") {
             static SEEN: pengvin_probe::Mutex<Vec<u32>> = pengvin_probe::Mutex::new(Vec::new());
             let id = read32(action + 0x128);
             let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
@@ -2809,16 +3368,8 @@ unsafe fn add_own_binding(
         std::mem::transmute::<usize, unsafe extern "win64" fn(usize, usize)>(base + ADD_BINDING)(
             action, made,
         );
-        let n = read32(action + 4) as usize;
-        let list = read(action + 8);
-        let no_swap = PAD_FIRST.load(Ordering::Relaxed);
-        if !no_swap && n >= 2 && read(list + 8 * (n - 1)) == made {
-            let first = read(list);
-            std::ptr::write_volatile(list as *mut usize, made);
-            std::ptr::write_volatile((list + 8 * (n - 1)) as *mut usize, first);
-        }
         static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Ordering::Relaxed) < 600 {
+        if cfg!(feature = "diagnostics") && SAID.fetch_add(1, Ordering::Relaxed) < 600 {
             tracing::info!(target: "keyboard_events", action = format_args!("{:#010x}", read32(action + 0x128)), code = format_args!("{code:#x}"), bindings = read32(action + 4), "deep bind: binding of its own added");
         }
     }
@@ -2839,9 +3390,18 @@ pub fn keys_used() {
     }
 }
 
-pub fn pad_used(playstation: bool) {
-    if PLAYSTATION.swap(playstation, Ordering::Relaxed) != playstation {
-        tracing::info!(target: "keyboard_events", playstation, "prompts: the controller in use changed kind");
+/// Which pad's labels the prompts show: its face buttons' names and places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PadKind {
+    Xbox = 0,
+    PlayStation = 1,
+    Nintendo = 2,
+}
+
+pub fn pad_used(kind: PadKind) {
+    if PAD_KIND.swap(kind as u8, Ordering::Relaxed) != kind as u8 {
+        tracing::info!(target: "keyboard_events", ?kind, "prompts: the controller in use changed kind");
     }
     if !PAD_FIRST.load(Ordering::Relaxed) {
         set_order(true);
@@ -2849,10 +3409,14 @@ pub fn pad_used(playstation: bool) {
     claim_pad_device();
 }
 
-static PLAYSTATION: AtomicBool = AtomicBool::new(false);
+static PAD_KIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(PadKind::Xbox as u8);
 
 pub fn playstation() -> bool {
-    PLAYSTATION.load(Ordering::Relaxed)
+    PAD_KIND.load(Ordering::Relaxed) == PadKind::PlayStation as u8
+}
+
+pub fn nintendo() -> bool {
+    PAD_KIND.load(Ordering::Relaxed) == PadKind::Nintendo as u8
 }
 
 pub(crate) fn pad_source_of_key(vk: u32) -> Option<u32> {
@@ -2961,29 +3525,53 @@ pub(crate) fn action_of_descriptor(desc: usize) -> Option<(u32, usize)> {
     Some((read32(action + 0x128), action))
 }
 
-fn set_order(pad_first: bool) {
-    let base = IMAGE.load(Ordering::Relaxed);
-    if base == 0 || DEEP.get().is_none() {
-        PAD_FIRST.store(pad_first, Ordering::Relaxed);
-        return;
+fn is_deep_key_code(code: u32) -> bool {
+    code >> 16 != 0 && code & 0xffff == DEEP_LOW
+}
+
+fn is_pad_code(code: u32) -> bool {
+    code >> 16 == 0 && code & 0xf000 == 0x3000
+}
+
+/// Picks which binding belongs at `list[0]` for `pad_first`, or `None` if `list[0]` is already
+/// right. When keys lead, an action's primary key from the binds file takes precedence over any
+/// secondary or conditional key that may sit earlier in the list.
+fn preferred_front_index(codes: &[u32], pad_first: bool, primary_key: Option<u32>) -> Option<usize> {
+    if codes.len() < 2 {
+        return None;
     }
-    let _held = REORDER.lock().unwrap_or_else(|p| p.into_inner());
-    if PAD_FIRST.swap(pad_first, Ordering::Relaxed) == pad_first {
-        return;
-    }
-    // SAFETY: the title's action array and binding lists, read and reordered as add_own_binding
-    // does, on the title's input thread.
-    let moved = unsafe { reorder(base, pad_first) };
-    tracing::info!(target: "keyboard_events", pad_first, moved, "deep binds: first bindings follow the device in use");
+    let want = if pad_first {
+        codes
+            .iter()
+            .any(|&c| is_deep_key_code(c))
+            .then(|| codes.iter().position(|&c| is_pad_code(c)))
+            .flatten()
+    } else {
+        primary_key
+            .and_then(|pk| codes.iter().position(|&c| c == pk))
+            .or_else(|| {
+                codes
+                    .iter()
+                    .any(|&c| is_pad_code(c))
+                    .then(|| codes.iter().position(|&c| is_deep_key_code(c)))
+                    .flatten()
+            })
+    };
+    want.filter(|&k| k != 0)
 }
 
 /// # Safety
-/// The title's actions; on its input thread.
-unsafe fn reorder(base: usize, pad_first: bool) -> usize {
+/// `action` is one of the title's input actions with a readable binding list, under `REORDER`.
+unsafe fn order_action_bindings(action: usize, pad_first: bool, primary_key: Option<u32>) -> bool {
     // SAFETY: as the caller's.
     unsafe {
         let read32 = |at: usize| std::ptr::read_volatile(at as *const u32);
         let read = |at: usize| std::ptr::read_volatile(at as *const usize);
+        let n = read32(action + 4) as usize;
+        let list = read(action + 8);
+        if !(2..=64).contains(&n) || list == 0 {
+            return false;
+        }
         let first_code = |binding: usize| -> u32 {
             if binding == 0 {
                 return 0;
@@ -2994,8 +3582,42 @@ unsafe fn reorder(base: usize, pad_first: bool) -> usize {
             }
             read32(read(desc + 8))
         };
-        let is_key = |code: u32| code >> 16 != 0 && code & 0xffff == DEEP_LOW;
-        let is_pad = |code: u32| code >> 16 == 0 && code & 0xf000 == 0x3000;
+        let codes: Vec<u32> = (0..n).map(|k| first_code(read(list + 8 * k))).collect();
+        let Some(k) = preferred_front_index(&codes, pad_first, primary_key) else {
+            return false;
+        };
+        let a = read(list);
+        let b = read(list + 8 * k);
+        std::ptr::write_volatile(list as *mut usize, b);
+        std::ptr::write_volatile((list + 8 * k) as *mut usize, a);
+        true
+    }
+}
+
+fn set_order(pad_first: bool) {
+    let base = IMAGE.load(Ordering::Relaxed);
+    if base == 0 || DEEP.get().is_none() {
+        PAD_FIRST.store(pad_first, Ordering::Relaxed);
+        return;
+    }
+    let primaries = primary_keys_snapshot();
+    let _held = REORDER.lock().unwrap_or_else(|p| p.into_inner());
+    if PAD_FIRST.swap(pad_first, Ordering::Relaxed) == pad_first {
+        return;
+    }
+    // SAFETY: the title's action array and binding lists, read and reordered as add_own_binding
+    // does, on the title's input thread.
+    let moved = unsafe { reorder(base, pad_first, &primaries) };
+    tracing::info!(target: "keyboard_events", pad_first, moved, "deep binds: first bindings follow the device in use");
+}
+
+/// # Safety
+/// The title's actions; on its input thread under `REORDER`.
+unsafe fn reorder(base: usize, pad_first: bool, primaries: &[(u32, u32)]) -> usize {
+    // SAFETY: as the caller's.
+    unsafe {
+        let read32 = |at: usize| std::ptr::read_volatile(at as *const u32);
+        let read = |at: usize| std::ptr::read_volatile(at as *const usize);
         let array = read(base + ACTION_ARRAY);
         let count = read32(base + ACTION_COUNT) as usize;
         if array == 0 {
@@ -3004,31 +3626,12 @@ unsafe fn reorder(base: usize, pad_first: bool) -> usize {
         let mut moved = 0;
         for i in 0..count {
             let action = array + i * 0x160;
-            let n = read32(action + 4) as usize;
-            let list = read(action + 8);
-            if !(2..=64).contains(&n) || list == 0 {
-                continue;
-            }
-            let codes: Vec<u32> = (0..n).map(|k| first_code(read(list + 8 * k))).collect();
-            let (want, other) = if pad_first {
-                (
-                    codes.iter().position(|&c| is_pad(c)),
-                    codes.iter().any(|&c| is_key(c)),
-                )
-            } else {
-                (
-                    codes.iter().position(|&c| is_key(c)),
-                    codes.iter().any(|&c| is_pad(c)),
-                )
-            };
-            if let Some(k) = want
-                && other
-                && k != 0
-            {
-                let a = read(list);
-                let b = read(list + 8 * k);
-                std::ptr::write_volatile(list as *mut usize, b);
-                std::ptr::write_volatile((list + 8 * k) as *mut usize, a);
+            let id = read32(action + 0x128);
+            let primary = primaries
+                .iter()
+                .find(|&&(a, _)| a == id)
+                .map(|&(_, code)| code);
+            if order_action_bindings(action, pad_first, primary) {
                 moved += 1;
             }
         }
@@ -3112,12 +3715,13 @@ pub fn started() -> bool {
     IMAGE.load(Ordering::Relaxed) != 0
 }
 
-const DEFAULT_KEY_BINDS: &str = include_str!("../../../config/key-binds.rdr2.txt");
+pub const DEFAULT_KEY_BINDS: &str = include_str!("../../../config/key-binds.rdr2.txt");
 
 pub fn start(base: usize) {
     IMAGE.store(base, Ordering::Relaxed);
-    *KEY_MAP.lock().unwrap_or_else(|p| p.into_inner()) =
-        parse_native_keys(include_str!("../../../config/native-keys.default.txt"));
+    const NATIVE_KEYS: &str = include_str!("../../../config/native-keys.default.txt");
+    *KEY_MAP.lock().unwrap_or_else(|p| p.into_inner()) = parse_native_keys(NATIVE_KEYS);
+    let _ = NEGATED.set(negated_axes(NATIVE_KEYS));
     let _ = pengvin_linux::thread::spawn(
         pengvin_linux::thread::Class::Io,
         "menu watch",
@@ -3152,6 +3756,8 @@ pub fn start(base: usize) {
         if !binds.is_empty() && BINDS.set(binds).is_ok() {
             // SAFETY: called before the title runs (run.rs, with the other image patches).
             unsafe { hook_activation(base) };
+            // SAFETY: as above.
+            unsafe { exclusive::install(base) };
         }
     }
     listen::start(base);
@@ -3208,6 +3814,30 @@ pub fn start(base: usize) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_radio_key_tapped_is_d_pad_down_and_held_is_d_pad_left_until_let_go() {
+        let t0 = std::time::Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let z = u32::from(b'Z');
+
+        let mut tap = RadioZ::Idle;
+        tap.press(z, 0x3002, at(0));
+        assert_eq!(tap.buttons(at(100)), (None, false), "not yet a hold: nothing");
+        assert!(tap.release(z, at(120)));
+        assert_eq!(tap.buttons(at(130)), (Some(0x3002), false), "a tap: its own button (Z: d-pad down)");
+        assert_eq!(tap.buttons(at(120) + RADIO_TAP), (None, false), "the tap's pulse ends");
+        assert_eq!(tap, RadioZ::Idle);
+
+        let mut hold = RadioZ::Idle;
+        hold.press(z, 0x3002, at(0));
+        assert_eq!(hold.buttons(at(0) + RADIO_HOLD), (None, true), "held: d-pad left");
+        hold.press(z, 0x3002, at(400));
+        assert_eq!(hold.buttons(at(2_000)), (None, true), "still held: still the radio");
+        assert!(!hold.release(u32::from(b'Q'), at(2_100)), "another key's release is not its");
+        assert!(hold.release(z, at(2_200)));
+        assert_eq!(hold.buttons(at(2_210)), (None, false), "let go: no button, no tap");
+    }
+
     /// An ask for picture 26 while aiming, or within the grace after the aim lets go, does not
     /// hand the mouse to the right stick; a lockpick's asks (no aim) do, for the hold.
     #[test]
@@ -3233,16 +3863,15 @@ mod tests {
     }
 
     #[test]
-    fn a_turned_stick_screen_ends_when_the_look_comes_back() {
+    fn a_turned_stick_screen_holds_the_stick_only_while_the_look_is_off_it() {
         use Rotate::*;
         let cases = [
             ("no prompt", Idle, false, true, Idle, false),
-            ("prompt, look still on", Idle, true, true, On, true),
-            ("prompt, look off", On, true, false, LookOff, true),
+            ("a hint beside a live camera", Idle, true, true, Idle, false),
+            ("prompt, look off", Idle, true, false, LookOff, true),
             ("look back while the hint stays", LookOff, true, true, Ended, false),
             ("ended until the prompt goes", Ended, true, false, Ended, false),
             ("prompt gone", Ended, false, true, Idle, false),
-            ("look never left", On, true, true, On, true),
         ];
         for (case, state, asked, look, next, on) in cases {
             assert_eq!(rotate_step(state, asked, look), (next, on), "{case}");
@@ -3378,6 +4007,19 @@ mod tests {
     }
 
     #[test]
+    fn a_native_keys_minus_is_the_axis_negative_half_for_that_key() {
+        let text = "W = INPUT_MOVE_UP_ONLY, -INPUT_MOVE_UD | -0x1234\nS = INPUT_MOVE_UD\n";
+        let map = parse_native_keys(text);
+        assert_eq!(map[0].1, vec![joaat("INPUT_MOVE_UP_ONLY"), joaat("INPUT_MOVE_UD")]);
+        assert_eq!(map[0].2, vec![0x1234]);
+        assert_eq!(negated_axes(text), vec![(0x57, joaat("INPUT_MOVE_UD")), (0x57, 0x1234)]);
+        let _ = NEGATED.set(negated_axes(text));
+        let stick = vec![(0x3011, true, 1.0), (0x3006, false, 1.0)];
+        assert_eq!(signed(0x57, joaat("INPUT_MOVE_UD"), stick.clone()), vec![(0x3011, true, -1.0), (0x3006, false, 1.0)]);
+        assert_eq!(signed(0x53, joaat("INPUT_MOVE_UD"), stick.clone()), stick);
+    }
+
+    #[test]
     fn native_keys_lines_take_names_and_hex_ids() {
         let map = parse_native_keys("RightClick = INPUT_AIM, 0x51104035 | INPUT_FRONTEND_CANCEL\nF5 = 0xzz\n");
         assert_eq!(map[0].1, vec![joaat("INPUT_AIM"), 0x5110_4035]);
@@ -3398,6 +4040,116 @@ mod tests {
         ];
         for (case, button, keyless, want) in cases {
             assert_eq!(home_key(&homes, button, keyless), want, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_held_key_that_bounced_back_does_not_move_to_the_action_its_own_hold_put_up_again() {
+        let t0 = std::time::Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let (l2, l1) = (vec![0x3009], vec![0x3008]);
+        let mut moves = Moves { last: Vec::new(), bounced: Vec::new() };
+
+        assert!(moves.may_move(0x7d, &l2, &l1, at(0)), "a new action takes the key");
+        assert!(moves.may_move(0x7d, &l1, &l2, at(250)), "it ended at once: back");
+        assert!(!moves.may_move(0x7d, &l2, &l1, at(1_000)), "not there again this hold");
+
+        moves.keep(&[]);
+        assert!(moves.may_move(0x7d, &l2, &l1, at(2_000)), "let go: a new hold starts afresh");
+
+        let mut slow = Moves { last: Vec::new(), bounced: Vec::new() };
+        assert!(slow.may_move(0x57, &[0x3000], &[0x3011], at(0)));
+        assert!(slow.may_move(0x57, &[0x3011], &[0x3000], at(0) + BOUNCE));
+        assert!(slow.may_move(0x57, &[0x3000], &[0x3011], at(0) + BOUNCE * 2), "a slow change is not a bounce");
+    }
+
+    #[test]
+    fn reorder_promotes_primary_key_ahead_of_secondary_bindings() {
+        let pad_rt = 0x300c;
+        let left_click = 0x7c << 16 | DEEP_LOW;
+        let emote_e = 0x8c << 16 | DEEP_LOW;
+        let cases = [
+            (
+                "pad first at activation leaves stand-in ahead; keys-first still promotes primary",
+                &[pad_rt, emote_e, left_click] as &[u32],
+                false,
+                Some(left_click),
+                Some(2),
+            ),
+            (
+                "stand-in already first; keys-first promotes primary",
+                &[emote_e, pad_rt, left_click],
+                false,
+                Some(left_click),
+                Some(2),
+            ),
+            (
+                "primary already first; no swap",
+                &[left_click, pad_rt, emote_e],
+                false,
+                Some(left_click),
+                None,
+            ),
+            (
+                "pad-first promotes pad binding even when secondary key sits earlier",
+                &[emote_e, pad_rt, left_click],
+                true,
+                Some(left_click),
+                Some(1),
+            ),
+            (
+                "multi-key action with no pad binding still puts primary first",
+                &[emote_e, left_click],
+                false,
+                Some(left_click),
+                Some(1),
+            ),
+            (
+                "home-key action without BY_ACTION entry falls back to first deep key",
+                &[pad_rt, left_click],
+                false,
+                None,
+                Some(1),
+            ),
+            (
+                "pad-only action is left alone",
+                &[pad_rt, 0x300b],
+                false,
+                None,
+                None,
+            ),
+            (
+                "single binding cannot swap",
+                &[pad_rt],
+                false,
+                Some(left_click),
+                None,
+            ),
+        ];
+        for (case, codes, pad_first, primary, want) in cases {
+            assert_eq!(preferred_front_index(codes, pad_first, primary), want, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_key_follows_a_prompt_that_shows_it_and_holds_its_button_only_when_the_binds_miss_its_action() {
+        let back = joaat("INPUT_GAME_MENU_CANCEL");
+        let exit = joaat("INPUT_CURSOR_CANCEL_HOLD");
+        let pause = joaat("INPUT_FRONTEND_PAUSE");
+        let drives = |id: u32| id == back;
+        let p = |action: Option<u32>, source: Option<u32>| KeyPrompt { action, source };
+        let cases = [
+            ("action Esc does: the press is enough", p(Some(back), Some(0x3005)), true, None),
+            ("action Esc misses: its button", p(Some(exit), Some(0x3005)), true, Some(0x3005)),
+            ("action unknown, a pad picture: its button", p(None, Some(0x3005)), true, Some(0x3005)),
+            ("action unknown, no button: only no pause", p(None, None), true, None),
+            ("the pause's own prompt", p(Some(pause), Some(0x300f)), false, None),
+            ("the Menu button's prompt", p(None, Some(0x300f)), false, None),
+            ("a stick is no button", p(Some(exit), Some(0x3010)), true, None),
+        ];
+        for (name, prompt, obeyed, sent) in cases {
+            assert_eq!(obeys_esc_prompt(prompt), obeyed, "{name}");
+            assert_eq!(prompt_source(prompt, drives), sent, "{name}");
         }
     }
 }

@@ -752,7 +752,15 @@ pub(super) fn trace_tlas_source_bvh32(
         _ => (None, None),
     };
     let final_lo = base_lo_live.or(shr_lo);
-    let final_hi = base_hi_live.or(shr_hi);
+    // A second descriptor word the walk makes from a constant holds address bits 40..47 itself. The title then
+    // never reads the shift's high word and reuses its register before a later walk of the same structure
+    // (CS_RTDistantLODLightShadow: s_mov_b32 s23, s11 ahead of the third walk), so reading that register there
+    // puts another value in bits 40..47 of the structure's address.
+    let final_hi = match ir.const_val(rsrc_hi) {
+        Some(word) if word & 0xff == 0 => None,
+        Some(_) => Some(rsrc_hi),
+        None => base_hi_live.or(shr_hi),
+    };
     let mut tlas_info = trace_tlas_from_shr(ir, shr_site, final_lo, final_hi)?;
     if merged {
         tlas_info.desc_at = None;

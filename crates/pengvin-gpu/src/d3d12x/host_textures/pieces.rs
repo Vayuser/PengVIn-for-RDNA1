@@ -32,6 +32,9 @@ pub fn held(layout: &Layout, shift: u32, new: (u32, u32), offset: u64, len: u64)
     }
     let slices = if three_d { 1 } else { layout.slices };
     let levels = new.0.max(shift)..new.1.min(layout.desc.mips + shift);
+    if whole {
+        held.pieces.reserve_exact(levels.len() * slices as usize);
+    }
     for level in levels {
         for slice in 0..slices {
             if whole {
@@ -57,21 +60,37 @@ pub struct Run {
     pub count: u32,
 }
 
-pub fn runs(pieces: &[(u32, u32)]) -> Vec<Run> {
-    let mut sorted = pieces.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-    let mut runs: Vec<Run> = Vec::new();
-    for (level, slice) in sorted {
-        match runs.last_mut() {
-            Some(r) if r.level == level && r.slice + r.count == slice => r.count += 1,
-            _ => runs.push(Run {
-                level,
-                slice,
-                count: 1,
-            }),
+pub(super) fn iter_runs(pieces: &[(u32, u32)]) -> impl Iterator<Item = Run> + '_ {
+    let sorted = if pieces.is_sorted() {
+        std::borrow::Cow::Borrowed(pieces)
+    } else {
+        let mut sorted = pieces.to_vec();
+        sorted.sort_unstable();
+        std::borrow::Cow::Owned(sorted)
+    };
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let &(level, slice) = sorted.get(at)?;
+        at += 1;
+        let mut last = slice;
+        while let Some(&(next_level, next)) = sorted.get(at) {
+            if next_level != level || next - last > 1 {
+                break;
+            }
+            last = next;
+            at += 1;
         }
-    }
+        Some(Run {
+            level,
+            slice,
+            count: last - slice + 1,
+        })
+    })
+}
+
+pub fn runs(pieces: &[(u32, u32)]) -> Vec<Run> {
+    let mut runs = Vec::with_capacity(pieces.len().min(16));
+    runs.extend(iter_runs(pieces));
     runs
 }
 

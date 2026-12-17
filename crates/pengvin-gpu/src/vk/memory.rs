@@ -82,6 +82,12 @@ fn compact_invalid_backoff(streak: u32) -> Duration {
 static COMPACT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static COMPACT_DIAG: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 
+fn noted(counter: &AtomicU64, n: u64) {
+    if pengvin_probe::ON {
+        counter.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum CompactAbort {
     NotSubmitted,
@@ -91,39 +97,41 @@ pub enum CompactAbort {
 }
 
 pub fn note_compact_moved(bytes: u64) {
-    COMPACT[1].fetch_add(bytes, Ordering::Relaxed);
+    noted(&COMPACT[1], bytes);
 }
 
 pub fn note_compact_abort(why: CompactAbort) {
-    COMPACT[4].fetch_add(1, Ordering::Relaxed);
+    noted(&COMPACT[4], 1);
     let idx = match why {
         CompactAbort::NotSubmitted => 7,
         CompactAbort::Unmap => 8,
         CompactAbort::Invalidated => 9,
         CompactAbort::Commit => 10,
     };
-    COMPACT_DIAG[idx].fetch_add(1, Ordering::Relaxed);
+    noted(&COMPACT_DIAG[idx], 1);
 }
 
 pub fn note_compact_skip_in_flight() {
-    COMPACT_DIAG[0].fetch_add(1, Ordering::Relaxed);
+    noted(&COMPACT_DIAG[0], 1);
 }
 
 pub fn note_compact_skip_no_prepared() {
-    COMPACT_DIAG[4].fetch_add(1, Ordering::Relaxed);
+    noted(&COMPACT_DIAG[4], 1);
 }
 
 pub fn note_compact_unmovable(bytes: u64) {
-    COMPACT_DIAG[11].fetch_add(1, Ordering::Relaxed);
-    COMPACT_DIAG[12].fetch_add(bytes, Ordering::Relaxed);
+    noted(&COMPACT_DIAG[11], 1);
+    noted(&COMPACT_DIAG[12], bytes);
 }
 
 pub fn note_compact_prep_fail() {
-    COMPACT_DIAG[13].fetch_add(1, Ordering::Relaxed);
+    noted(&COMPACT_DIAG[13], 1);
 }
 
 pub fn set_compact_in_flight(count: u64) {
-    COMPACT_DIAG[14].store(count, Ordering::Relaxed);
+    if pengvin_probe::ON {
+        COMPACT_DIAG[14].store(count, Ordering::Relaxed);
+    }
 }
 
 static GIVES: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
@@ -218,6 +226,7 @@ pub struct Allocation {
     unknown: Vec<(u64, u64)>,
     zeroed: bool,
     aliasable: bool,
+    used_for: Option<ImageUse>,
 }
 
 impl Allocation {
@@ -246,6 +255,7 @@ impl Allocation {
             unknown: Vec::new(),
             zeroed: false,
             aliasable,
+            used_for: None,
         }
     }
 
@@ -292,7 +302,18 @@ impl Allocation {
                 self.unknown.push((shifted, len));
             }
         }
+        let before = self.size;
         self.size += next.size;
+        if let Some(used_for) = self.used_for {
+            IN_USE.sub(used_for, before);
+        }
+        if let Some(used_for) = next.used_for {
+            IN_USE.sub(used_for, next.size);
+        }
+        self.used_for = self.used_for.or(next.used_for);
+        if let Some(used_for) = self.used_for {
+            IN_USE.add(used_for, self.size);
+        }
         self.zeroed &= next.zeroed;
         let kind = next.memory_type as usize;
         if let Some(heap) = HEAP.get() {
@@ -316,7 +337,13 @@ impl Allocation {
             unknown: theirs,
             zeroed: self.zeroed,
             aliasable: false,
+            used_for: self.used_for,
         };
+        if let Some(used_for) = self.used_for {
+            IN_USE.sub(used_for, self.size);
+            IN_USE.add(used_for, keep);
+            IN_USE.add(used_for, rest.size);
+        }
         self.unknown = mine;
         self.size = keep;
         if let Some(heap) = HEAP.get() {
@@ -326,8 +353,17 @@ impl Allocation {
     }
 }
 
+impl Allocation {
+    fn uncount(&mut self) {
+        if let Some(used_for) = self.used_for.take() {
+            IN_USE.sub(used_for, self.size);
+        }
+    }
+}
+
 impl Drop for Allocation {
     fn drop(&mut self) {
+        self.uncount();
         if let Some(heap) = HEAP.get() {
             heap.give_back(self);
         }
@@ -348,11 +384,6 @@ pub struct Usage {
     pub space_used: u64,
     pub blocks: u64,
     pub allocations: u64,
-    pub grown_on_caller: u64,
-    pub caller_grow_us_max: u64,
-    pub grow_us_max: u64,
-    pub grow_cost_us: u64,
-    pub growing: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -423,6 +454,7 @@ struct Kind {
     next: u64,
     taken: u64,
     spare: u64,
+    quiet_for: Duration,
     pace: Option<(Instant, u64)>,
     grow_cost: Duration,
     refused: Option<(u64, Instant, u64)>,
@@ -668,7 +700,11 @@ impl Kind {
 
     fn fit_packed(&mut self, size: u64, align: u64, piece_aware: bool, allow_gone: bool) -> Option<(u64, u64)> {
         let scan_limit = if piece_aware { 1024 } else { 512 };
-        let mut best: Option<((bool, bool, bool, std::cmp::Reverse<u64>, u128, u64), (u64, u64, u64, u64))> = None;
+        /// How good a fit is: the greatest wins.
+        type Rank = (bool, bool, bool, std::cmp::Reverse<u64>, u128, u64);
+        /// The range's length, block and offset, and where in it the allocation starts.
+        type Fit = (u64, u64, u64, u64);
+        let mut best: Option<(Rank, Fit)> = None;
         for (scanned, &(len, id, offset)) in self.ranges.range((size, 0, 0)..).enumerate() {
             if scanned >= scan_limit && best.is_some() {
                 break;
@@ -738,7 +774,11 @@ impl Kind {
     }
 
     fn fit_packed_chunk(&mut self, max_size: u64, min_size: u64, align: u64, allow_gone: bool) -> Option<(u64, u64, u64)> {
-        let mut best: Option<((bool, bool, bool, u64, bool, bool, std::cmp::Reverse<u64>, u64, u128), (u64, u64, u64, u64, u64))> = None;
+        /// How good a chunk is: the greatest wins.
+        type Rank = (bool, bool, bool, u64, bool, bool, std::cmp::Reverse<u64>, u64, u128);
+        /// The range's length, block and offset, and the chunk's start and size.
+        type Chunk = (u64, u64, u64, u64, u64);
+        let mut best: Option<(Rank, Chunk)> = None;
         let want_large = max_size.min(PIECE);
         for &(len, id, offset) in self.ranges.range((min_size, 0, 0)..).rev().take(512) {
             let Some(block) = self.blocks.get(&id) else {
@@ -789,12 +829,20 @@ impl Kind {
     }
 
     fn spare_wanted(&self, low_water: u64) -> u64 {
-        self.spare.max(low_water)
+        self.spare.max(if self.quiet_for >= GIVE_EVERY { low_water / 2 } else { low_water })
+    }
+
+    fn reserve(&self, pool: &super::host::PoolPolicy, limit: u64) -> u64 {
+        let floor = if self.quiet_for >= GIVE_EVERY { pool.low_water } else { pool.spare };
+        self.spare.max(floor).min(limit)
+    }
+
+    fn resident_free(&self) -> u64 {
+        self.capacity.saturating_sub(self.used).saturating_sub(self.given)
     }
 
     fn idle_runs(&mut self, most: u64, keep: u64) -> Vec<(u64, u64, u64)> {
-        let resident = self.capacity - self.used - self.given;
-        let mut left = most.min(resident.saturating_sub(keep)) / GIVE_PIECE;
+        let mut left = most.min(self.resident_free().saturating_sub(keep)) / GIVE_PIECE;
         let mut order: Vec<(u64, u64)> =
             self.blocks.iter().filter(|(_, b)| !b.whole && !b.draining && b.used != 0).map(|(&id, b)| (b.used, id)).collect();
         order.sort_unstable();
@@ -900,26 +948,36 @@ impl Kind {
     }
 
     fn ahead(&self, block_size: u64) -> u64 {
-        self.capacity - self.used + u64::from(self.growing) * block_size
+        self.resident_free() + u64::from(self.growing) * block_size
     }
 
     fn grown(&mut self, took: Duration) {
         self.grow_cost = took.max((self.grow_cost * 3 + took) / 4);
     }
 
-    fn pace(&mut self, most_spare: u64) {
+    fn pace(&mut self, most_spare: u64, quiet_below: u64) {
         let now = Instant::now();
         let Some((since, taken)) = self.pace else {
             self.pace = Some((now, self.taken));
             return;
         };
         let elapsed = now.duration_since(since);
+        let bytes = self.taken - taken;
+        let busy = self.wanted || self.growing != 0 || bytes >= quiet_below;
+        if busy {
+            self.quiet_for = Duration::ZERO;
+        }
         if elapsed < TEND_EVERY {
             return;
         }
-        let rate = (self.taken - taken) as f64 / elapsed.as_secs_f64();
+        let rate = bytes as f64 / elapsed.as_secs_f64();
         let lead = (rate * (self.grow_cost + TEND_EVERY).as_secs_f64()) as u64;
         self.spare = if lead > self.spare { lead } else { (self.spare + lead) / 2 }.min(most_spare);
+        if self.spare >= quiet_below {
+            self.quiet_for = Duration::ZERO;
+        } else if !busy {
+            self.quiet_for += elapsed;
+        }
         self.pace = Some((now, self.taken));
     }
 
@@ -1034,7 +1092,7 @@ impl Kind {
         let resident_cap = self.capacity.saturating_sub(self.given);
         let resident_free = resident_cap.saturating_sub(self.used);
         if resident_free <= policy.min_free || resident_free * policy.free_ratio_denom <= resident_cap {
-            COMPACT_DIAG[1].fetch_add(1, Ordering::Relaxed);
+            noted(&COMPACT_DIAG[1], 1);
             return Vec::new();
         }
         let mut non_draining_free: u64 = self
@@ -1195,7 +1253,7 @@ impl Kind {
         let resident_cap = self.capacity.saturating_sub(self.given);
         let resident_free = resident_cap.saturating_sub(self.used);
         if resident_free <= policy.min_free || resident_free * policy.free_ratio_denom <= resident_cap {
-            COMPACT_DIAG[1].fetch_add(1, Ordering::Relaxed);
+            noted(&COMPACT_DIAG[1], 1);
             return None;
         }
         let blocks = self.pick_drain_with_policy(max_block_move_bytes, policy);
@@ -1206,7 +1264,7 @@ impl Kind {
         if !pieces.is_empty() {
             return Some(DrainTarget::Pieces(pieces));
         }
-        COMPACT_DIAG[2].fetch_add(1, Ordering::Relaxed);
+        noted(&COMPACT_DIAG[2], 1);
         None
     }
 
@@ -1226,8 +1284,8 @@ impl Kind {
                     } else {
                         let left = b.used;
                         let progressed = left < b.drain_start_used;
-                        COMPACT_DIAG[5].fetch_add(1, Ordering::Relaxed);
-                        COMPACT_DIAG[6].fetch_add(left, Ordering::Relaxed);
+                        noted(&COMPACT_DIAG[5], 1);
+                        noted(&COMPACT_DIAG[6], left);
                         if had_invalid_aborts {
                             b.invalid_streak = b.invalid_streak.saturating_add(1).min(5);
                             b.churn_backoff_until = Some(now + compact_invalid_backoff(b.invalid_streak));
@@ -1287,16 +1345,15 @@ impl Kind {
 
     fn surplus(&mut self, keep_spare: u64, pressure_high: bool) -> Vec<Backing> {
         let mut gone = Vec::new();
-        let mut empty: Vec<(u64, u64, bool)> = self
+        let mut empty: Vec<_> = self
             .blocks
             .iter()
             .filter(|(_, b)| b.used == 0 && b.leaving.is_empty() && b.draining_pieces.is_empty())
-            .map(|(&id, b)| (id, b.size, b.whole))
+            .map(|(&id, b)| (id, b.size, b.size - b.gone.len() as u64 * GIVE_PIECE, b.whole))
             .collect();
-        empty.sort_unstable_by_key(|&(id, size, whole)| (!whole, size, std::cmp::Reverse(id)));
-        let keep = if pressure_high { 0 } else { keep_spare };
-        for (id, size, whole) in empty {
-            if !whole && !pressure_high && self.capacity - self.used < keep + size {
+        empty.sort_unstable_by_key(|&(id, _, resident, whole)| (!whole, resident, std::cmp::Reverse(id)));
+        for (id, size, resident, whole) in empty {
+            if !whole && !pressure_high && resident != 0 && self.resident_free() < keep_spare + resident {
                 self.undrain(id, None);
                 continue;
             }
@@ -1305,8 +1362,8 @@ impl Kind {
                     self.ranges.remove(&(size, id, 0));
                 }
                 if block.draining {
-                    COMPACT[2].fetch_add(1, Ordering::Relaxed);
-                    COMPACT[3].fetch_add(size, Ordering::Relaxed);
+                    noted(&COMPACT[2], 1);
+                    noted(&COMPACT[3], size);
                 }
                 self.capacity -= size;
                 note_freed(block.backing.address as u64, block.size);
@@ -1348,6 +1405,76 @@ impl ImageUse {
     fn index(self) -> usize {
         self as usize
     }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Target => "target",
+            Self::Depth => "depth",
+            Self::Storage => "storage",
+            Self::Sampled => "sampled",
+        }
+    }
+}
+
+const SIZE_CLASSES: [(&str, u64); 6] = [
+    ("under_64k", 64 << 10),
+    ("under_1m", 1 << 20),
+    ("under_4m", 4 << 20),
+    ("under_16m", 16 << 20),
+    ("under_64m", 64 << 20),
+    ("from_64m", u64::MAX),
+];
+
+/// Image allocations in card blocks as `[count, bytes]` by what the image is for and its size class.
+struct InUse([AtomicU64; ImageUse::ALL.len() * SIZE_CLASSES.len() * 2]);
+
+static IN_USE: InUse = InUse([const { AtomicU64::new(0) }; ImageUse::ALL.len() * SIZE_CLASSES.len() * 2]);
+
+impl InUse {
+    fn cell(what: ImageUse, class: usize) -> usize {
+        (what.index() * SIZE_CLASSES.len() + class) * 2
+    }
+
+    fn class(size: u64) -> usize {
+        SIZE_CLASSES.partition_point(|&(_, below)| size >= below)
+    }
+
+    fn add(&self, what: ImageUse, size: u64) {
+        let cell = Self::cell(what, Self::class(size));
+        self.0[cell].fetch_add(1, Ordering::Relaxed);
+        self.0[cell + 1].fetch_add(size, Ordering::Relaxed);
+    }
+
+    fn sub(&self, what: ImageUse, size: u64) {
+        let cell = Self::cell(what, Self::class(size));
+        self.0[cell].fetch_sub(1, Ordering::Relaxed);
+        self.0[cell + 1].fetch_sub(size, Ordering::Relaxed);
+    }
+
+    fn get(&self, what: ImageUse, class: usize) -> (u64, u64) {
+        let cell = Self::cell(what, class);
+        (self.0[cell].load(Ordering::Relaxed), self.0[cell + 1].load(Ordering::Relaxed))
+    }
+}
+
+pub(crate) fn tell_images(when: &str) {
+    for what in ImageUse::ALL {
+        let classes: Vec<_> = (0..SIZE_CLASSES.len()).map(|class| IN_USE.get(what, class)).collect();
+        let by_size = SIZE_CLASSES
+            .iter()
+            .zip(&classes)
+            .map(|(&(name, _), &(n, bytes))| format!("{name}_n={n} {name}_mb={}", bytes >> 20))
+            .collect::<Vec<_>>()
+            .join(" ");
+        tracing::info!(
+            when,
+            image_use = what.name(),
+            images = classes.iter().map(|c| c.0).sum::<u64>(),
+            mb = classes.iter().map(|c| c.1).sum::<u64>() >> 20,
+            by_size,
+            "card memory: image allocations in card blocks, by what the title asked the image for"
+        );
+    }
 }
 
 #[derive(Default)]
@@ -1373,12 +1500,7 @@ impl Spilled {
             .iter()
             .map(|&what| {
                 let i = what.index();
-                let name = match what {
-                    ImageUse::Target => "target",
-                    ImageUse::Depth => "depth",
-                    ImageUse::Storage => "storage",
-                    ImageUse::Sampled => "sampled",
-                };
+                let name = what.name();
                 format!(
                     "{name}_mb={} {name}_images={} {name}_largest_mb={}",
                     self.bytes[i].load(Ordering::Relaxed) >> 20,
@@ -1391,6 +1513,13 @@ impl Spilled {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Growth {
+    Existing,
+    Budgeted,
+    Required,
+}
+
 struct Heap {
     ctx: &'static VkContext,
     title: Option<u32>,
@@ -1398,12 +1527,11 @@ struct Heap {
     space: u32,
     kinds: Vec<Mutex<Kind>>,
     card_room: Vec<AtomicBool>,
+    card_growth: Mutex<()>,
     bell: (Mutex<bool>, Condvar),
     woke: Condvar,
     grown_on_caller: AtomicU64,
     spilled: Spilled,
-    caller_grow_us_max: AtomicU64,
-    grow_us_max: AtomicU64,
 }
 
 static HEAP: OnceLock<Heap> = OnceLock::new();
@@ -1422,6 +1550,7 @@ fn heap(ctx: &'static VkContext) -> &'static Heap {
             pages: count as u32,
             space: count as u32 + 1,
             kinds: (0..count + 2).map(|_| Mutex::new(Kind::default())).collect(),
+            card_growth: Mutex::new(()),
             card_room: (0..count as u32 + 2)
                 .map(|k| AtomicBool::new(k as usize >= count || !device_local(ctx, k) || ctx.device_local_fits(k, card_block)))
                 .collect(),
@@ -1429,8 +1558,6 @@ fn heap(ctx: &'static VkContext) -> &'static Heap {
             woke: Condvar::new(),
             grown_on_caller: AtomicU64::new(0),
             spilled: Spilled::default(),
-            caller_grow_us_max: AtomicU64::new(0),
-            grow_us_max: AtomicU64::new(0),
         };
         if let Err(why) = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Io, "image memory", 0, || {
             crate::topology::pin_background_worker();
@@ -1465,18 +1592,18 @@ pub fn allocate(ctx: &'static VkContext, reqs: &VkMemoryRequirements, what: Imag
             )));
         }
         return heap
-            .take(kind, size, align, true)
+            .take(kind, size, align, Growth::Required)
             .ok_or(VkError::Vulkan("image block in title memory", VK_ERROR_OUT_OF_DEVICE_MEMORY));
     }
     let card = ctx.find_memory_type(reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
     let spill = ctx.host().pool.spill_types.select(reqs.memoryTypeBits);
-    let room = card.is_some_and(|k| heap.card_room[k as usize].load(Ordering::Acquire));
-    let tries = [(card, room), (spill, true), (card, true)];
+    let first = if card.is_some_and(|k| heap.room(k)) { Growth::Required } else { Growth::Existing };
+    let tries = [(card, first), (spill, Growth::Required), (card, Growth::Required)];
     for (kind, grow) in tries {
         let Some(kind) = kind else {
             continue;
         };
-        if let Some(allocation) = heap.take(kind, size, align, grow) {
+        if let Some(allocation) = heap.take(kind, size, align, grow).map(|allocation| heap.counted(allocation, what)) {
             if Some(kind) == spill && spill != card {
                 heap.note_spill(size, what);
             }
@@ -1512,13 +1639,12 @@ pub fn is_card_only(ctx: &'static VkContext, kind: u32) -> bool {
 
 /// An image block in card-only memory (`dev.targets_on_card`), or None when there is no such type for the image
 /// or the card has no room: the caller then takes title memory as before. Never spills to RAM.
-pub fn allocate_card_only(ctx: &'static VkContext, reqs: &VkMemoryRequirements) -> Option<Allocation> {
+pub fn allocate_card_only(ctx: &'static VkContext, reqs: &VkMemoryRequirements, what: ImageUse) -> Option<Allocation> {
     let kind = card_only_type(ctx, reqs.memoryTypeBits)?;
     let heap = heap(ctx);
-    if !heap.card_room[kind as usize].load(Ordering::Acquire) {
-        return None;
-    }
-    heap.take(kind, granted(reqs.size), reqs.alignment.max(GRANULE).next_power_of_two(), true)
+    let align = reqs.alignment.max(GRANULE).next_power_of_two();
+    heap.take(kind, granted(reqs.size), align, Growth::Budgeted)
+        .map(|allocation| heap.counted(allocation, what))
 }
 
 pub fn sparse(ctx: &'static VkContext) -> bool {
@@ -1532,7 +1658,7 @@ pub fn sparse(ctx: &'static VkContext) -> bool {
 pub fn reserve(ctx: &'static VkContext, size: u64, align: u64) -> Option<Allocation> {
     let heap = heap(ctx);
     heap.title?;
-    heap.take(heap.space, size.next_multiple_of(PAGE), align.max(PAGE).next_power_of_two(), true)
+    heap.take(heap.space, size.next_multiple_of(PAGE), align.max(PAGE).next_power_of_two(), Growth::Required)
 }
 
 fn coalesce_runs(mut runs: Vec<Allocation>) -> Vec<Allocation> {
@@ -1665,7 +1791,7 @@ pub fn pages(ctx: &'static VkContext, bytes: u64) -> Option<Vec<Allocation>> {
         runs.push(run);
     }
     if left > 0 {
-        runs.push(heap.take(heap.pages, left, PAGE, true)?);
+        runs.push(heap.take(heap.pages, left, PAGE, Growth::Required)?);
     }
     Some(coalesce_runs(runs))
 }
@@ -1693,7 +1819,7 @@ pub fn pick_drain_target(max_block_move_bytes: u64, max_piece_move_bytes: u64) -
     let target = locked(&heap.kinds[heap.pages as usize])
         .pick_drain_target_with_policy(max_block_move_bytes, max_piece_move_bytes, policy);
     if target.is_some() {
-        COMPACT[0].fetch_add(1, Ordering::Relaxed);
+        noted(&COMPACT[0], 1);
     }
     target
 }
@@ -1749,16 +1875,9 @@ pub fn usage_peek() -> Usage {
     let Some(heap) = HEAP.get() else {
         return Usage::default();
     };
-    let mut usage = Usage {
-        grown_on_caller: heap.grown_on_caller.load(Ordering::Relaxed),
-        caller_grow_us_max: heap.caller_grow_us_max.load(Ordering::Relaxed),
-        grow_us_max: heap.grow_us_max.load(Ordering::Relaxed),
-        ..Usage::default()
-    };
+    let mut usage = Usage::default();
     for (kind, lock) in heap.kinds.iter().enumerate() {
         let k = locked(lock);
-        usage.grow_cost_us = usage.grow_cost_us.max(k.grow_cost.as_micros() as u64);
-        usage.growing += u64::from(k.growing);
         let (bytes, used) = if kind as u32 == heap.space {
             usage.space_bytes += k.capacity;
             usage.space_used += k.used;
@@ -1908,6 +2027,9 @@ fn piece_occupancy<'a>(blocks: impl IntoIterator<Item = (u64, &'a BTreeMap<u64, 
 }
 
 pub fn tell(when: &str) {
+    if !pengvin_probe::ON && when != crate::AT_DEVICE_LOSS {
+        return;
+    }
     let Some(heap) = HEAP.get() else {
         return;
     };
@@ -1965,8 +2087,8 @@ pub fn tell(when: &str) {
             capacity_mb = k.capacity >> 20,
             used_mb = k.used >> 20,
             free_mb = (k.capacity - k.used) >> 20,
-            resident_free_mb = k.capacity.saturating_sub(k.used).saturating_sub(k.given) >> 20,
-            reserve_mb = pool.spare.max(k.spare_wanted(pool.low_water)) >> 20,
+            resident_free_mb = k.resident_free() >> 20,
+            reserve_mb = k.reserve(&pool, heap.spare_limit(kind as u32)) >> 20,
             paced_spare_mb = k.spare >> 20,
             empty_blocks = empty,
             blocks_draining,
@@ -2078,6 +2200,18 @@ impl Heap {
         self.title == Some(kind) || kind >= self.pages
     }
 
+    fn spare_limit(&self, kind: u32) -> u64 {
+        let pool = self.ctx.host().pool;
+        let unified = kind == self.pages || self.title == Some(kind);
+        if (unified && crate::d3d12x::accounts::cached_budget_sample().vram_low())
+            || (crate::um::tight() && (unified || device_local(self.ctx, kind)))
+        {
+            pool.most_spare.min(pool.block)
+        } else {
+            pool.most_spare
+        }
+    }
+
     fn room(&self, kind: u32) -> bool {
         self.ours(kind) || self.card_room[kind as usize].load(Ordering::Acquire)
     }
@@ -2142,6 +2276,7 @@ impl Heap {
             memoryTypeIndex: kind,
         };
         let mut memory = VK_NULL_HANDLE;
+        crate::footprint::site(crate::footprint::Site::ImageBlock);
         let res = unsafe { (self.ctx.dev.allocate_memory)(self.ctx.device, &info, std::ptr::null(), &mut memory) };
         if res != VK_SUCCESS {
             tracing::warn!(kind, mb = size >> 20, res, "no image memory block");
@@ -2151,6 +2286,16 @@ impl Heap {
             return None;
         }
         Some(Backing { memory, base: 0, address: 0, window: 0 })
+    }
+
+    /// Counts an image allocation in card blocks (the memory `usage_peek` calls `card_`) by what the image is for.
+    fn counted(&self, mut allocation: Allocation, what: ImageUse) -> Allocation {
+        let kind = allocation.memory_type;
+        if crate::footprint::ON && kind != self.space && kind != self.pages && self.title != Some(kind) && device_local(self.ctx, kind) {
+            allocation.used_for = Some(what);
+            IN_USE.add(what, allocation.size);
+        }
+        allocation
     }
 
     fn release(&self, kind: u32, backing: Backing) {
@@ -2171,7 +2316,7 @@ impl Heap {
         let address = if backing.address != 0 { backing.address as u64 + at } else { 0 };
         let window = if backing.window != 0 { backing.window + at as usize } else { 0 };
         let zeroed = kind == self.pages && unknown.is_empty();
-        Some(Allocation { memory: backing.memory, offset: backing.base + at, size, memory_type: kind, address, window, block, unknown, zeroed, aliasable: false })
+        Some(Allocation { memory: backing.memory, offset: backing.base + at, size, memory_type: kind, address, window, block, unknown, zeroed, aliasable: false, used_for: None })
     }
 
     fn finish_packed_take(
@@ -2227,7 +2372,19 @@ impl Heap {
         self.finish_packed_take(k, kind, block, at, chunk, may_ring)
     }
 
-    fn take(&'static self, kind: u32, size: u64, align: u64, grow: bool) -> Option<Allocation> {
+    fn card_block(&self, kind: u32, bytes: u64, reclaim: bool) -> Option<Backing> {
+        let _growth = locked(&self.card_growth);
+        if !self.ctx.device_local_fits(kind, bytes) {
+            self.card_room[kind as usize].store(false, Ordering::Release);
+            let heap = self.ctx.memory_properties.memoryTypes[kind as usize].heapIndex;
+            if !reclaim || !crate::d3d12x::streamed::trim_heap(heap, true) || !self.ctx.device_local_fits(kind, bytes) {
+                return None;
+            }
+        }
+        self.make_block(kind, bytes)
+    }
+
+    fn take(&'static self, kind: u32, size: u64, align: u64, grow: Growth) -> Option<Allocation> {
         let lock = &self.kinds[kind as usize];
         let pool = self.ctx.host().pool;
         let block_size = self.block_size_for(kind);
@@ -2259,7 +2416,7 @@ impl Heap {
                 }
                 return allocation;
             }
-            if !grow {
+            if matches!(grow, Growth::Existing) {
                 return None;
             }
             let whole = size > block_size / 2;
@@ -2288,14 +2445,19 @@ impl Heap {
             drop(k);
             self.ring();
             self.grown_on_caller.fetch_add(1, Ordering::Relaxed);
-            let started = Instant::now();
             let made = {
                 let _growing = pengvin_probe::span!("image memory: a block grows on the thread that needs it");
-                self.make_block(kind, bytes)
+                if matches!(grow, Growth::Budgeted) {
+                    self.card_block(kind, bytes, true)
+                } else {
+                    self.make_block(kind, bytes)
+                }
             };
-            self.caller_grow_us_max.fetch_max(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             k = locked(lock);
             let Some(backing) = made else {
+                if matches!(grow, Growth::Budgeted) {
+                    return None;
+                }
                 let least = k
                     .refused
                     .filter(|&(_, _, then)| then == let_go)
@@ -2316,7 +2478,7 @@ impl Heap {
     }
 
     fn wake<'a>(&self, lock: &'a Mutex<Kind>, mut k: MutexGuard<'a, Kind>, block: u64, at: u64, size: u64) -> (MutexGuard<'a, Kind>, bool) {
-        let started = Instant::now();
+        let started = pengvin_probe::ON.then(Instant::now);
         let mut pieces = 0;
         let mut parts = [0u64; 3];
         loop {
@@ -2337,8 +2499,10 @@ impl Heap {
                 runs.iter()
                     .map(|&(offset, len)| {
                         let done = crate::um::take_image_pages(pool, offset, len);
-                        for (sum, part) in parts.iter_mut().zip(crate::um::last_take_parts()) {
-                            *sum += part;
+                        if pengvin_probe::ON {
+                            for (sum, part) in parts.iter_mut().zip(crate::um::last_take_parts()) {
+                                *sum += part;
+                            }
                         }
                         done
                     })
@@ -2356,12 +2520,14 @@ impl Heap {
             }
             self.woke.notify_all();
             if made.contains(&false) {
-                GIVES[3].fetch_add(1, Ordering::Relaxed);
+                noted(&GIVES[3], 1);
                 return (k, false);
             }
         }
-        if pieces != 0 {
-            GIVES[1].fetch_add(pieces, Ordering::Relaxed);
+        if pieces != 0
+            && let Some(started) = started
+        {
+            noted(&GIVES[1], pieces);
             let took = started.elapsed().as_micros() as u64;
             if GIVES[4].fetch_max(took, Ordering::Relaxed) < took {
                 GIVES[5].store(pieces, Ordering::Relaxed);
@@ -2382,35 +2548,41 @@ impl Heap {
             return;
         }
         let pool = self.ctx.host().pool;
-        let runs = {
+        let (keep, runs) = {
             let mut k = locked(lock);
             if k.scanned.is_some_and(|at| at.elapsed() < GIVE_EVERY) {
                 return;
             }
             k.scanned = Some(Instant::now());
-            let keep = pool.spare.max(k.spare_wanted(pool.low_water));
-            k.idle_runs(GIVE_MOST, keep)
+            let keep = k.reserve(&pool, self.spare_limit(self.pages));
+            (keep, k.idle_runs(GIVE_MOST, keep))
         };
+        let since = |at: Option<Instant>| at.map_or(0, |at| at.elapsed().as_micros() as u64);
         for (block, offset, len) in runs {
             let mut k = locked(lock);
-            let mut held = Instant::now();
+            if k.wanted || k.resident_free() < keep + len {
+                break;
+            }
+            let mut held = pengvin_probe::ON.then(Instant::now);
             let (pool, leaving) = k.leave(block, offset, len);
             drop(k);
-            let mut locked_us = held.elapsed().as_micros() as u64;
-            let began = Instant::now();
+            let mut locked_us = since(held);
+            let began = pengvin_probe::ON.then(Instant::now);
             for (in_pool, start, bytes) in leaving {
                 let done = crate::um::give_image_pages(pool as u32, in_pool, bytes);
                 let mut k = locked(lock);
-                held = Instant::now();
+                held = pengvin_probe::ON.then(Instant::now);
                 let given = k.left(block, start, bytes, done);
                 self.woke.notify_all();
                 drop(k);
-                locked_us = locked_us.max(held.elapsed().as_micros() as u64);
-                GIVES[0].fetch_add(given / GIVE_PIECE, Ordering::Relaxed);
-                GIVES[2].fetch_add(u64::from(!done), Ordering::Relaxed);
+                locked_us = locked_us.max(since(held));
+                noted(&GIVES[0], given / GIVE_PIECE);
+                noted(&GIVES[2], u64::from(!done));
             }
-            GIVES[9].fetch_max(locked_us, Ordering::Relaxed);
-            GIVES[10].fetch_max(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if pengvin_probe::ON {
+                GIVES[9].fetch_max(locked_us, Ordering::Relaxed);
+                GIVES[10].fetch_max(since(began), Ordering::Relaxed);
+            }
         }
     }
 
@@ -2433,6 +2605,7 @@ impl Heap {
         let pool = self.ctx.host().pool;
         let mut budget: HashMap<u32, bool> = HashMap::new();
         let mut pressure: HashMap<u32, bool> = HashMap::new();
+        let low = self.title.is_some() && crate::d3d12x::accounts::cached_budget_sample().vram_low();
         for (kind, lock) in self.kinds.iter().enumerate() {
             let kind = kind as u32;
             let block_size = self.block_size_for(kind);
@@ -2443,7 +2616,9 @@ impl Heap {
             if !active {
                 continue;
             }
-            let pressure_high = if pool.drop_spares_under_pressure
+            let pressure_high = if low && !self.ours(kind) && device_local(self.ctx, kind) {
+                true
+            } else if pool.drop_spares_under_pressure
                 && !self.ours(kind)
                 && device_local(self.ctx, kind)
             {
@@ -2459,10 +2634,14 @@ impl Heap {
                 if k.capacity == 0 && !k.wanted {
                     continue;
                 }
-                k.pace(pool.most_spare);
-                let keep_spare = pool.spare.max(k.spare_wanted(pool.low_water));
-                let gone = k.surplus(keep_spare, pressure_high);
-                let (ahead, want) = (k.ahead(block_size), k.spare_wanted(pool.low_water));
+                let limit = self.spare_limit(kind);
+                let physical = kind == self.pages || self.title == Some(kind) || device_local(self.ctx, kind);
+                let quiet_below = if self.ctx.host().unified_memory() && physical { pool.low_water / 2 } else { 0 };
+                k.pace(limit, quiet_below);
+                let want = k.spare_wanted(pool.low_water).min(limit);
+                let keep = k.reserve(&pool, limit);
+                let gone = k.surplus(keep, pressure_high);
+                let ahead = k.ahead(block_size);
                 let blocks = if !pressure_high && (k.wanted || k.spare > pool.low_water) && ahead < want {
                     (want - ahead).div_ceil(block_size)
                 } else {
@@ -2504,13 +2683,14 @@ impl Heap {
     fn grow(&self, kind: u32) {
         crate::topology::pin_background_worker();
         let block_size = self.block_size_for(kind);
-        let fits = self.ours(kind) || !device_local(self.ctx, kind) || self.ctx.device_local_fits(kind, block_size);
         let started = Instant::now();
-        let made = if fits {
+        let made = {
             let _growing = pengvin_probe::span!("image memory: a block grows ahead of use");
-            self.make_block(kind, block_size)
-        } else {
-            None
+            if self.ours(kind) || !device_local(self.ctx, kind) {
+                self.make_block(kind, block_size)
+            } else {
+                self.card_block(kind, block_size, false)
+            }
         };
         let zero = made.is_some_and(|b| kind == self.pages && b.window != 0);
         if let Some(backing) = made.filter(|_| zero) {
@@ -2519,19 +2699,14 @@ impl Heap {
             GROWN_ZEROED.fetch_add(block_size, Ordering::Relaxed);
         }
         let took = started.elapsed();
-        self.grow_us_max.fetch_max(took.as_micros() as u64, Ordering::Relaxed);
         let mut k = locked(&self.kinds[kind as usize]);
         k.growing -= 1;
-        match made {
-            Some(backing) => {
-                let id = k.add(backing, block_size, false);
-                if zero {
-                    k.put_zero(id, 0, block_size);
-                }
-                k.grown(took);
+        if let Some(backing) = made {
+            let id = k.add(backing, block_size, false);
+            if zero {
+                k.put_zero(id, 0, block_size);
             }
-            None if !fits => self.card_room[kind as usize].store(false, Ordering::Release),
-            None => {}
+            k.grown(took);
         }
     }
 }
@@ -3138,6 +3313,39 @@ mod zero_tests {
     }
 
     #[test]
+    fn image_counts_return_to_zero_through_split_merge_and_uncount() {
+        // Sizes in the largest class, which no lavapipe test allocates, and only split pieces are
+        // merged, so the heap's counts that other tests share are left as they were.
+        const BIG: u64 = 1 << 30;
+        let large = SIZE_CLASSES.len() - 1;
+        let counted = |what| {
+            let mut a = Allocation::for_test(2 * BIG, false);
+            a.used_for = Some(what);
+            IN_USE.add(what, a.size);
+            a
+        };
+        let what = ImageUse::Storage;
+        let mut a = counted(what);
+        let rest = a.split(BIG).unwrap();
+        assert_eq!(IN_USE.get(what, large), (2, 2 * BIG));
+        a.merge_adjacent(rest);
+        assert_eq!(IN_USE.get(what, large), (1, 2 * BIG));
+        a.uncount();
+        assert_eq!(IN_USE.get(what, large), (0, 0));
+
+        let other = ImageUse::Depth;
+        let mut plain = Allocation::for_test(2 * BIG, false);
+        let mut next = plain.split(BIG).unwrap();
+        next.used_for = Some(other);
+        IN_USE.add(other, next.size);
+        plain.merge_adjacent(next);
+        assert_eq!(IN_USE.get(other, large), (1, 2 * BIG));
+        plain.uncount();
+        assert_eq!(IN_USE.get(other, large), (0, 0));
+        let _fake = [a, plain].map(std::mem::ManuallyDrop::new);
+    }
+
+    #[test]
     fn split_unknown_moves_the_part_after_keep_to_zero() {
         let (mine, theirs) = split_unknown(&[(0, 4), (6, 6), (14, 2)], 8);
         assert_eq!(mine, vec![(0, 4), (6, 2)]);
@@ -3173,7 +3381,7 @@ mod zero_tests {
 
     #[test]
     fn a_split_allocation_keeps_its_unknown_bytes_and_zeroed_mark_per_part() {
-        let mut a = Allocation { memory: 1, offset: 0, size: 8 * PAGE, memory_type: 0, address: 0, window: 0x1000_0000, block: 0, unknown: vec![(PAGE, 2 * PAGE), (6 * PAGE, PAGE)], zeroed: false, aliasable: false };
+        let mut a = Allocation { memory: 1, offset: 0, size: 8 * PAGE, memory_type: 0, address: 0, window: 0x1000_0000, block: 0, unknown: vec![(PAGE, 2 * PAGE), (6 * PAGE, PAGE)], zeroed: false, aliasable: false, used_for: None };
         let mut rest = a.split(4 * PAGE).unwrap();
         assert_eq!(a.window, 0x1000_0000);
         assert_eq!(rest.window, 0x1000_0000 + (4 * PAGE) as usize);
@@ -3198,6 +3406,7 @@ mod zero_tests {
             unknown: vec![(2 * PAGE, 2 * PAGE)],
             zeroed: false,
             aliasable: false,
+            used_for: None,
         };
         let b = Allocation {
             memory: 7,
@@ -3210,6 +3419,7 @@ mod zero_tests {
             unknown: vec![(0, PAGE), (3 * PAGE, PAGE)],
             zeroed: false,
             aliasable: false,
+            used_for: None,
         };
         assert!(a.can_merge_with(&b));
         a.merge_adjacent(b);

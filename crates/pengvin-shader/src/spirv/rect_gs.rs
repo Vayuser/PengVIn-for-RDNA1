@@ -542,29 +542,11 @@ pub fn pixel_reads(ps_words: &[u32]) -> Result<PixelReads, RectGsError> {
 mod tests {
     use super::super::builder::encode_string;
     use super::*;
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+    use crate::spirv::tests::{assert_spirv_valid, count_op, words_to_bytes};
 
+    #[track_caller]
     fn spirv_val(words: &[u32]) {
-        let Ok(mut child) = Command::new("spirv-val")
-            .arg("--target-env")
-            .arg("vulkan1.3")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        else {
-            return;
-        };
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        child.stdin.take().unwrap().write_all(&bytes).unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "spirv-val failed:\n{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert_spirv_valid(&words_to_bytes(words));
     }
 
     fn vertex_stage(locations: &[(u32, bool)], clip: u32, cull: u32, position: bool) -> Vec<u32> {
@@ -612,22 +594,7 @@ mod tests {
     }
 
     fn instructions(words: &[u32]) -> Vec<&[u32]> {
-        let mut out = Vec::new();
-        let mut at = 5;
-        while at < words.len() {
-            let n = (words[at] >> 16) as usize;
-            assert!(n >= 1 && at + n <= words.len(), "a malformed instruction");
-            out.push(&words[at..at + n]);
-            at += n;
-        }
-        out
-    }
-
-    fn count_op(words: &[u32], op: u32) -> usize {
-        instructions(words)
-            .iter()
-            .filter(|w| w[0] & 0xFFFF == op)
-            .count()
+        crate::spirv::tests::instructions(words).collect()
     }
 
     fn results_of(words: &[u32], op: u32) -> HashSet<u32> {

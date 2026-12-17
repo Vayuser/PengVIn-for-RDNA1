@@ -10,6 +10,7 @@ use super::{
 };
 use crate::d3d12x::streamed_textures::{Landed, Premise};
 use crate::vk::context::VkBufferAlloc;
+use crate::vk::retile::{make_retile_views, writes_directly};
 
 pub struct Staged {
     owner: Arc<HostTextures>,
@@ -20,6 +21,19 @@ pub struct Staged {
     pub(super) layout: Arc<Layout>,
     pub(super) shift: u32,
     pub(super) runs: Vec<Run>,
+}
+
+impl HostTexture {
+    pub fn make_retile_views(&self, upload: &Staged) {
+        let Some(image) = self.image().filter(|image| writes_directly(image)) else {
+            return;
+        };
+        for run in &upload.runs {
+            if let Some(mip) = run.level.checked_sub(self.first()) {
+                let _ = make_retile_views(image, mip, run.slice, run.count);
+            }
+        }
+    }
 }
 
 impl Drop for Staged {
@@ -41,6 +55,9 @@ impl HostTextures {
         layout: &Arc<Layout>,
         shift: u32,
     ) {
+        if landed.texture.image().is_none() {
+            return model.unstaged(landed);
+        }
         let bytes = landed.bytes();
         let len = bytes.len() as u64;
         let mut held = pieces::held(layout, shift, landed.new, landed.offset, len);
@@ -61,7 +78,10 @@ impl HostTextures {
             return model.detiled(landed, std::iter::empty(), None);
         }
         match self.staged(bytes, landed.offset, layout, shift, &held.pieces) {
-            Some(staged) => model.detiled(landed, held.pieces, Some(staged)),
+            Some(staged) => {
+                landed.texture.make_retile_views(&staged);
+                model.detiled(landed, held.pieces, Some(staged))
+            }
             None => model.unstaged(landed),
         }
     }

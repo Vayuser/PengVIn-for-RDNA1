@@ -1,22 +1,27 @@
 
-use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use pengvin_probe::Mutex;
+use smallvec::SmallVec;
 
 use super::HandleView;
 use crate::clock::Instant;
 use crate::d3d12x::descriptors::ImageSlotWords;
+use crate::d3d12x::slot_map::FastMap;
 use crate::d3d12x::textures::ImageViewKey;
 
-pub(crate) trait Card: Send + Sync + 'static {
+pub(crate) trait Card: Sized + Send + Sync + 'static {
     type Texture: Send + Sync + 'static;
     type View: Copy + Eq + Hash + Debug + Send + 'static;
 
     fn levels(&self, texture: &Self::Texture) -> u32;
     fn make(&self, texture: &Self::Texture, key: &ImageViewKey) -> Option<Self::View>;
+    fn make_ready(&self, _texture: &Self::Texture, _keys: &[ImageViewKey]) {}
+    fn unused_ready(&self, _texture: &Self::Texture) -> Vec<Self::View> {
+        Vec::new()
+    }
     fn placeholder(&self, key: &ImageViewKey) -> Option<Self::View>;
     fn words(
         &self,
@@ -42,8 +47,12 @@ pub(crate) trait Card: Send + Sync + 'static {
         texture: &Arc<Self::Texture>,
     ) -> usize;
     fn unregister(&self, handle: u64, view: Self::View);
-    fn begin(&self, _handle: u64, _since: u64) {}
-    fn end(&self, _handle: u64, _old_texture: Option<&Arc<Self::Texture>>) {}
+    fn begin(&self, _handle: u64) {}
+    fn end(&self, _handle: u64, _gone: &mut Gone<Self>) {}
+    fn pinned_handles(&self) -> Vec<u64> {
+        Vec::new()
+    }
+    fn released(&self, _handle: u64) {}
     fn arm_counts(&self) -> Vec<(&'static str, u64)> {
         Vec::new()
     }
@@ -108,16 +117,16 @@ const RELEASED_UNSHOWN: usize = 10;
 struct Entry<C: Card> {
     shown: Option<(u32, Arc<C::Texture>)>,
     order: u64,
-    views: HashMap<ImageViewKey, C::View>,
+    views: Vec<(ImageViewKey, C::View)>,
     waiting: Option<Instant>,
     since: u64,
 }
 
 pub(crate) struct Gone<C: Card> {
     card: Arc<C>,
-    views: Vec<C::View>,
-    textures: Vec<Arc<C::Texture>>,
-    since: u64,
+    pub(super) views: SmallVec<[C::View; 1]>,
+    pub(super) textures: SmallVec<[Arc<C::Texture>; 1]>,
+    pub(super) since: u64,
 }
 
 impl<C: Card> Gone<C> {
@@ -142,7 +151,7 @@ impl<C: Card> Drop for Gone<C> {
 const SHARDS: usize = 64;
 
 #[repr(align(64))]
-struct Shard<C: Card>(Mutex<HashMap<u64, Entry<C>>>);
+struct Shard<C: Card>(Mutex<FastMap<u64, Entry<C>>>);
 
 #[inline]
 fn shard_index(handle: u64) -> usize {
@@ -162,7 +171,7 @@ impl<C: Card> HandleViews<C> {
         Self {
             card: Arc::new(card),
             retire: Box::new(retire),
-            handles: std::array::from_fn(|_| Shard(Mutex::new(HashMap::new()))),
+            handles: std::array::from_fn(|_| Shard(Mutex::new(FastMap::default()))),
             counts: std::array::from_fn(|_| AtomicU64::new(0)),
             clock: crate::d3d12x::sync::now,
         }
@@ -196,8 +205,8 @@ impl<C: Card> HandleViews<C> {
     fn gone(&self, since: u64) -> Gone<C> {
         Gone {
             card: self.card.clone(),
-            views: Vec::new(),
-            textures: Vec::new(),
+            views: SmallVec::new(),
+            textures: SmallVec::new(),
             since,
         }
     }
@@ -208,7 +217,7 @@ impl<C: Card> HandleViews<C> {
         }
     }
 
-    fn locked(&self, handle: u64) -> pengvin_probe::MutexGuard<'_, HashMap<u64, Entry<C>>> {
+    fn locked(&self, handle: u64) -> pengvin_probe::MutexGuard<'_, FastMap<u64, Entry<C>>> {
         self.handles[shard_index(handle)]
             .0
             .lock()
@@ -220,7 +229,7 @@ impl<C: Card> HandleViews<C> {
         self.locked(handle).entry(handle).or_insert_with(|| Entry {
             shown: None,
             order: 0,
-            views: HashMap::new(),
+            views: Vec::new(),
             waiting: None,
             since,
         });
@@ -233,21 +242,38 @@ impl<C: Card> HandleViews<C> {
                 self.count(RELEASED_UNSHOWN, 1);
             }
             gone.since = entry.since;
-            self.card.begin(handle, entry.since);
+            self.card.begin(handle);
             for (_, view) in entry.views {
                 self.card.unregister(handle, view);
                 gone.views.push(view);
             }
-            let old_texture = entry.shown.map(|(_, t)| t);
-            self.card.end(handle, old_texture.as_ref());
-            gone.textures.extend(old_texture);
+            if let Some((_, old)) = entry.shown {
+                gone.textures.push(old);
+            }
+            self.card.end(handle, &mut gone);
+            self.card.released(handle);
         }
         self.let_go(gone);
     }
 
+    pub(crate) fn retry_pins(&self) {
+        for handle in self.card.pinned_handles() {
+            let mut gone = self.gone((self.clock)());
+            {
+                let handles = self.locked(handle);
+                self.card.end(handle, &mut gone);
+                if !handles.contains_key(&handle) {
+                    self.card.released(handle);
+                }
+            }
+            self.let_go(gone);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn view(&self, view: &HandleView) -> Option<C::View> {
-        self.resolve(&mut self.locked(view.handle), view)
+        let mut handles = self.locked(view.handle);
+        self.resolve(self.entry(&mut handles, view)?, view)
     }
 
     pub(crate) fn publish(
@@ -257,10 +283,9 @@ impl<C: Card> HandleViews<C> {
         write: impl FnOnce(ImageSlotWords, &mut dyn FnMut(&mut dyn FnMut())) -> [u32; 8],
     ) -> Option<[u32; 8]> {
         let mut handles = self.locked(view.handle);
-        let host = self.resolve(&mut handles, view)?;
-        let texture = handles
-            .get(&view.handle)
-            .and_then(|e| e.shown.as_ref().map(|(_, t)| t));
+        let entry = self.entry(&mut handles, view)?;
+        let host = self.resolve(entry, view)?;
+        let texture = entry.shown.as_ref().map(|(_, t)| t);
         let words = self.card.words(host, texture, view, at)?;
         let card = &self.card;
         Some(write(words, &mut |store: &mut dyn FnMut()| {
@@ -322,12 +347,20 @@ impl<C: Card> HandleViews<C> {
         (count, stuck)
     }
 
-    fn resolve(&self, handles: &mut HashMap<u64, Entry<C>>, view: &HandleView) -> Option<C::View> {
-        let Some(entry) = handles.get_mut(&view.handle) else {
+    fn entry<'a>(
+        &self,
+        handles: &'a mut FastMap<u64, Entry<C>>,
+        view: &HandleView,
+    ) -> Option<&'a mut Entry<C>> {
+        let entry = handles.get_mut(&view.handle);
+        if entry.is_none() {
             self.count(STALE_VIEWS, 1);
-            return None;
-        };
-        if let Some(&made) = entry.views.get(&view.key) {
+        }
+        entry
+    }
+
+    fn resolve(&self, entry: &mut Entry<C>, view: &HandleView) -> Option<C::View> {
+        if let Some(&(_, made)) = entry.views.iter().find(|(key, _)| *key == view.key) {
             return Some(made);
         }
         let made = match &entry.shown {
@@ -342,8 +375,24 @@ impl<C: Card> HandleViews<C> {
                 made
             }
         };
-        entry.views.insert(view.key, made);
+        if entry.views.is_empty() {
+            entry.views.reserve_exact(1);
+        }
+        entry.views.push((view.key, made));
         Some(made)
+    }
+
+    pub(crate) fn make_ready(&self, handle: u64, first: u32, texture: &C::Texture) {
+        let levels = self.card.levels(texture);
+        let keys: SmallVec<[ImageViewKey; 1]> = match self.locked(handle).get(&handle) {
+            Some(entry) => entry
+                .views
+                .iter()
+                .map(|(key, _)| host_key(key, first, levels).0)
+                .collect(),
+            None => return,
+        };
+        self.card.make_ready(texture, &keys);
     }
 
     fn make(&self, texture: &C::Texture, first: u32, key: &ImageViewKey) -> Option<C::View> {
@@ -387,8 +436,8 @@ impl<C: Card> HandleViews<C> {
             gone.since = std::mem::replace(&mut entry.since, (self.clock)());
             let mut repointed = 0;
             let old_texture = entry.shown.as_ref().map(|(_, t)| t);
-            self.card.begin(handle, gone.since);
-            entry.views.retain(|key, view| {
+            self.card.begin(handle);
+            entry.views.retain_mut(|(key, view)| {
                 let old = *view;
                 gone.views.push(old);
                 match self.make(texture, first, key) {
@@ -403,7 +452,7 @@ impl<C: Card> HandleViews<C> {
                     }
                 }
             });
-            self.card.end(handle, old_texture);
+            gone.views.extend(self.card.unused_ready(texture));
             self.count(REPOINTED, repointed as u64);
             if pending {
                 self.count(REPOINTED_PENDING, repointed as u64);
@@ -411,6 +460,7 @@ impl<C: Card> HandleViews<C> {
             if let Some((_, old)) = entry.shown.replace((first, texture.clone())) {
                 gone.textures.push(old);
             }
+            self.card.end(handle, &mut gone);
             entry.waiting = None;
         }
         self.let_go(gone);
@@ -420,6 +470,7 @@ impl<C: Card> HandleViews<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[derive(Debug)]
     struct Tex {
@@ -532,14 +583,14 @@ mod tests {
             self.slots.lock().unwrap().remove(&view);
         }
 
-        fn begin(&self, handle: u64, _since: u64) {
+        fn begin(&self, handle: u64) {
             let made = self.of.lock().unwrap().len();
             self.brackets.lock().unwrap().push((handle, None, made));
         }
 
-        fn end(&self, handle: u64, old_texture: Option<&Arc<Tex>>) {
+        fn end(&self, handle: u64, gone: &mut Gone<Self>) {
             let made = self.of.lock().unwrap().len();
-            let old = old_texture.map_or(0, |t| t.id);
+            let old = gone.textures.first().map_or(0, |t| t.id);
             self.brackets.lock().unwrap().push((handle, Some(old), made));
         }
 
@@ -807,7 +858,7 @@ mod tests {
             let live: Vec<u64> = views
                 .locked(H)
                 .get(&H)
-                .map(|e| e.views.values().copied().collect())
+                .map(|e| e.views.iter().map(|&(_, v)| v).collect())
                 .unwrap_or_default();
             let slots = views.card().slots.lock().unwrap().clone();
             for (&v, &n) in &slots {

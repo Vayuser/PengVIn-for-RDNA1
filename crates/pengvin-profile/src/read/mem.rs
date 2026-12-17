@@ -146,7 +146,7 @@ fn held(recording: &Recording, ask: &Mem<'_>, from: u64, to: u64) -> Result<Stri
         *sums.entry((places[i], owners[i])).or_default() += bytes[i];
         last.insert((places[i], owners[i]), bytes[i]);
     }
-    let count = (rows.len() as u64 / (2 * Owner::NAMES.len() as u64)).max(1);
+    let count = owners.iter().zip(places).filter(|&(&owner, &place)| owner == Owner::Kernel as u64 && place == Place::Vram as u64).count().max(1) as u64;
     let kernel = Owner::Kernel as u64;
     let mut out = String::new();
     let mut json_rows = Vec::new();

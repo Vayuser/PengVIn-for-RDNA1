@@ -52,6 +52,47 @@ fn pq10(c: [u8; 3]) -> [u32; 3] {
     })
 }
 
+/// Premultiplied RGBA at `opacity`, times each pixel's own alpha where the canvas has one. On a panel that
+/// tells its background apart (`Canvas::surface`), the background's share of a pixel is also times `background`.
+pub(super) fn plane_pixels(
+    canvas: &super::paint::Canvas,
+    opacity: u8,
+    background: u8,
+    alpha: Option<&[u8]>,
+) -> Vec<[u8; 4]> {
+    let scaled = |component: u8, by: u8| ((u16::from(component) * u16::from(by) + 127) / 255) as u8;
+    let surface = canvas.surface.as_deref();
+    canvas.pixels.iter().enumerate().map(|(at, &[r, g, b])| {
+        let mut a = alpha.map_or(opacity, |alpha| scaled(alpha[at], opacity));
+        if let Some(surface) = surface {
+            // The drawn share stays, the background's share is cut by `background`.
+            a = scaled(a, 255 - scaled(surface[at], 255 - background));
+        }
+        [scaled(r, a), scaled(g, a), scaled(b, a), a]
+    }).collect()
+}
+
+/// The stretches of each row an `alpha` draws at least half of, for a copy onto the picture, which cannot
+/// blend: the rest of the picture is left as it is.
+pub(super) fn drawn_runs(alpha: &[u8], width: usize) -> Vec<super::Run> {
+    let mut runs = Vec::new();
+    for (y, row) in alpha.chunks_exact(width).enumerate() {
+        let mut x = 0;
+        while x < width {
+            if row[x] < 128 {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < width && row[x] >= 128 {
+                x += 1;
+            }
+            runs.push(super::Run { x: start as u32, y: y as u32, width: (x - start) as u32 });
+        }
+    }
+    runs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,6 +110,54 @@ mod tests {
         let white = encoder(VK_FORMAT_A2B10G10R10_UNORM_PACK32, true).unwrap()([255; 3]);
         // ST 2084 of 203 nits is 0.5807.
         assert_eq!([white & 0x3ff, white >> 10 & 0x3ff, white >> 20 & 0x3ff], [594; 3]);
+    }
+
+    #[test]
+    fn a_pixel_alpha_scales_the_opacity_and_the_runs_skip_what_it_leaves_out() {
+        let atlas = super::super::font::atlas_for_rows(1080);
+        let canvas = super::super::paint::Canvas::new(4, 2, super::super::paint::Colour(200, 100, 50, 255), atlas);
+        let alpha = [0, 255, 255, 64, 128, 0, 0, 255];
+        let pixels = plane_pixels(&canvas, 128, 255, Some(&alpha));
+        let cases = [
+            ("a pixel the alpha leaves out is transparent", 0, [0, 0, 0, 0]),
+            ("a drawn pixel takes the opacity", 1, [100, 50, 25, 128]),
+            ("a quarter-drawn pixel takes a quarter of it", 3, [25, 13, 6, 32]),
+        ];
+        for (name, at, want) in cases {
+            assert_eq!(pixels[at], want, "case {name}");
+        }
+        assert_eq!(plane_pixels(&canvas, 128, 255, None)[0], [100, 50, 25, 128], "no alpha: the opacity alone");
+        let runs = drawn_runs(&alpha, 4);
+        let run = |x, y, width| super::super::Run { x, y, width };
+        assert_eq!(runs, [run(1, 0, 2), run(0, 1, 1), run(3, 1, 1)]);
+    }
+
+    #[test]
+    fn the_background_opacity_cuts_only_the_background_share_of_each_pixel() {
+        use super::super::paint::{Canvas, Colour};
+        // Arrange: a 4 x 1 panel of grey ground; a white bar over pixel 1, a half-covering one over pixel 2, and a
+        // well filled over the bar at pixel 3, which makes it background again.
+        let atlas = super::super::font::atlas_for_rows(1080);
+        let mut canvas = Canvas::panel(4, 1, Colour(100, 100, 100, 255), atlas);
+        canvas.rect(1, 0, 1, 1, Colour(255, 255, 255, 255));
+        canvas.rect(2, 0, 1, 1, Colour(255, 255, 255, 128));
+        canvas.rect(3, 0, 1, 1, Colour(255, 255, 255, 255));
+        canvas.fill(3, 0, 1, 1, Colour(10, 10, 10, 255));
+        let cases = [
+            ("the ground at background 0 is see-through", 255, 0, 0, 0),
+            ("a drawn pixel at background 0 keeps the opacity", 255, 0, 1, 255),
+            ("a half-drawn pixel at background 0 keeps half of it", 255, 0, 2, 128),
+            ("a well filled over a drawing is background", 255, 0, 3, 0),
+            ("the ground at background 0.5 takes half the opacity", 200, 128, 0, 100),
+            ("a drawn pixel at background 0.5 keeps the whole opacity", 200, 128, 1, 200),
+            ("background 1 leaves the ground at the opacity", 200, 255, 0, 200),
+        ];
+        for (name, opacity, background, at, want) in cases {
+            // Act
+            let pixels = plane_pixels(&canvas, opacity, background, None);
+            // Assert
+            assert_eq!(pixels[at][3], want, "case {name}");
+        }
     }
 
     #[test]

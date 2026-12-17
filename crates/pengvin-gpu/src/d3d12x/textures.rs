@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 use pengvin_probe::Mutex;
@@ -32,12 +30,6 @@ pub(crate) struct ImageViewKey {
 pub(crate) struct Claim {
     pub call: &'static str,
     pub mip: u32,
-}
-
-impl Claim {
-    fn told(&self) -> String {
-        format!("{}, which touched mip {}", self.call, self.mip)
-    }
 }
 
 pub(crate) fn mip_of(desc: &ResourceDesc, subresource: u32) -> u32 {
@@ -248,11 +240,18 @@ mod retile_reach_stats {
         pub parked_cleared: u64,
     }
 
+    const ON: bool = cfg!(feature = "diagnostics");
+
     pub(super) fn note_whole() {
-        WHOLE.fetch_add(1, Ordering::Relaxed);
+        if ON {
+            WHOLE.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn note_not_whole(at: u64, len: u64) {
+        if !ON {
+            return;
+        }
         let (shown, total) = crate::um::shown_page_counts(at as usize, len.max(1) as usize);
         if shown == 0 {
             UNSHOWN.fetch_add(1, Ordering::Relaxed);
@@ -267,23 +266,33 @@ mod retile_reach_stats {
     }
 
     pub(super) fn note_parked() {
-        PARKED.fetch_add(1, Ordering::Relaxed);
+        if ON {
+            PARKED.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn note_parked_cleared() {
-        PARKED_CLEARED.fetch_add(1, Ordering::Relaxed);
+        if ON {
+            PARKED_CLEARED.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn note_kept_whole_unshown() {
-        KEPT_WHOLE_UNSHOWN.fetch_add(1, Ordering::Relaxed);
+        if ON {
+            KEPT_WHOLE_UNSHOWN.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn note_gap_retiled(levels: u64) {
-        GAP_RETILED.fetch_add(levels, Ordering::Relaxed);
+        if ON {
+            GAP_RETILED.fetch_add(levels, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn note_gap_unshown(levels: u64) {
-        GAP_UNSHOWN.fetch_add(levels, Ordering::Relaxed);
+        if ON {
+            GAP_UNSHOWN.fetch_add(levels, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn snapshot() -> Snapshot {
@@ -330,16 +339,10 @@ pub(crate) struct TrackedTexture {
     born: u64,
     made_in: u64,
     retiles: u64,
-    retiled_in: u64,
     first: u32,
     reach: u64,
     whole: bool,
-    named: std::sync::atomic::AtomicU64,
-    refreshes: std::sync::atomic::AtomicU64,
     stored: std::sync::atomic::AtomicBool,
-    over_store: std::sync::atomic::AtomicU64,
-    retiled: std::sync::atomic::AtomicBool,
-    claim: Option<Claim>,
     covered: std::sync::atomic::AtomicBool,
     evicted: std::sync::atomic::AtomicBool,
     seq: std::sync::atomic::AtomicU64,
@@ -368,9 +371,8 @@ pub(crate) struct TrackedTexture {
 impl TrackedTexture {
     fn new(va: u64, desc: &ResourceDesc) -> TrackedTexture {
         let console_layout = resource::texture_layout(desc);
-        let size = compute_size(desc, &console_layout);
-        let spans = console_layout.as_ref().and_then(Spans::of);
-        let console_layout = console_layout.map(Arc::new);
+        let size = compute_size(desc, console_layout.as_deref());
+        let spans = console_layout.as_deref().and_then(Spans::of);
         let mut t = TrackedTexture {
             va,
             size,
@@ -400,16 +402,10 @@ impl TrackedTexture {
             born: 0,
             made_in: 0,
             retiles: 0,
-            retiled_in: 0,
             first: 0,
             reach: size,
             whole: false,
-            named: std::sync::atomic::AtomicU64::new(named_now()),
-            refreshes: std::sync::atomic::AtomicU64::new(0),
             stored: std::sync::atomic::AtomicBool::new(false),
-            over_store: std::sync::atomic::AtomicU64::new(0),
-            retiled: std::sync::atomic::AtomicBool::new(false),
-            claim: None,
             covered: std::sync::atomic::AtomicBool::new(false),
             evicted: std::sync::atomic::AtomicBool::new(false),
             seq: std::sync::atomic::AtomicU64::new(liveness::next_seq()),
@@ -531,10 +527,6 @@ impl TrackedTexture {
             && !self.evicted.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn reaches(&self, at: u64, end: u64) -> bool {
-        self.va < end && self.va.saturating_add(self.reach) > at
-    }
-
     fn told_rewritten(&self, at: u64, len: u64, seq: u64) {
         if !self.live_reaches(at, at.saturating_add(len.max(1))) {
             return;
@@ -577,10 +569,6 @@ impl TrackedTexture {
             && !self.depth
             && self.shape.samples <= 1
             && !self.bound_in_place()
-    }
-
-    fn bound_target(&self) -> bool {
-        (self.written_by_gpu() || self.desc.flags & 0x4 != 0) && self.bound_in_place()
     }
 
     fn storage_view_asked(&self) {
@@ -1045,11 +1033,68 @@ impl GpuWriteGuard {
 pub(crate) struct RetileHold {
     _images: Vec<Arc<NativeImage>>,
     _gpu_write: Option<GpuWriteGuard>,
+    _sources: Vec<SourceCopy>,
+}
+
+/// A retile's source copied by the CPU into a buffer the card reads, held until the submission that reads it retires.
+struct SourceCopy {
+    ctx: &'static crate::vk::VkContext,
+    buffer: Option<crate::vk::VkBufferAlloc>,
+}
+
+impl Drop for SourceCopy {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take() {
+            self.ctx.destroy_buffer_alloc(buffer);
+        }
+    }
+}
+
+/// Title memory asked for without GPU access is left out of the card's page table (`cpu_only`), yet the title
+/// makes textures there (the phone's photos): the CPU copies such a source into a buffer the card reads.
+fn source_from_cpu_only(ctx: &'static crate::vk::VkContext, src_va: u64, len: u64) -> Option<SourceCopy> {
+    use crate::vk::ffi::{
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+    };
+    static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if len > isize::MAX as u64 || !crate::um::mapped(src_va as usize, len as usize) {
+        return None;
+    }
+    let buffer = ctx
+        .create_buffer(
+            len,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            true,
+        )
+        .ok()?;
+    let copy = SourceCopy { ctx, buffer: Some(buffer) };
+    let buffer = copy.buffer.as_ref()?;
+    if buffer.mapped.is_null() || buffer.device_address == 0 {
+        return None;
+    }
+    let dst = unsafe {
+        buffer.mapped.write_bytes(0, len as usize);
+        std::slice::from_raw_parts_mut(buffer.mapped, len as usize)
+    };
+    if !read(src_va, dst) {
+        return None;
+    }
+    let times = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if times <= 8 || times.is_power_of_two() {
+        tracing::info!(
+            at = format_args!("{src_va:#x}"),
+            len = format_args!("{len:#x}"),
+            times,
+            "a retile's source is in title memory asked for without GPU access: retiled from a CPU copy"
+        );
+    }
+    Some(copy)
 }
 
 impl RetileHold {
     pub(crate) fn is_empty(&self) -> bool {
-        self._images.is_empty() && self._gpu_write.is_none()
+        self._images.is_empty() && self._gpu_write.is_none() && self._sources.is_empty()
     }
 }
 
@@ -1193,14 +1238,6 @@ impl Store {
         false
     }
 
-    fn targets_over(&self, id: u64, at: u64, len: u64, drawn: impl Fn(&TrackedTexture) -> bool) -> usize {
-        self.overlapping(at, len)
-            .into_iter()
-            .filter(|&o| o != id)
-            .filter(|o| self.entries.get(o).is_some_and(&drawn))
-            .count()
-    }
-
     fn gpu_write_runs(
         &self,
         spans: impl IntoIterator<Item = (u64, u64)>,
@@ -1341,7 +1378,6 @@ impl Store {
                         level,
                         ticket,
                         va: e.va,
-                        evicted: true,
                         guarded_id: None,
                     }),
                     e.born,
@@ -1494,7 +1530,7 @@ impl Store {
             return false;
         }
         e.set_first(first);
-        e.claim = Some(claim);
+        tracing::trace!(id, first, call = claim.call, mip = claim.mip, "texture claim widened");
         e.vk_image.is_some() && e.from_memory() && e.reachable_dirty() && e.try_queue()
     }
 
@@ -1617,7 +1653,7 @@ impl Store {
         crate::d3d12x::slot_map::gone(&images_of(&gone.1, &gone.2, &gone.3));
         sync::retire_since((gone, pins), born);
         if held == 0 {
-            crate::d3d12x::slot_map::res_pass(|r| r.husks_empty += 1);
+            crate::d3d12x::slot_map::res_note(|r| r.husks_empty += 1);
         }
         held
     }
@@ -1632,7 +1668,9 @@ impl Store {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&id);
         }
-        if let Some(native) = e.native {
+        if cfg!(feature = "diagnostics")
+            && let Some(native) = e.native
+        {
             crate::d3d12x::slot_map::destroyed_any(native.image, &why());
         }
         crate::d3d12x::slot_map::gone(&images_of(&e.vk_image, &e.twin, &e.stencil_twin));
@@ -1662,7 +1700,7 @@ impl Store {
                 entry.first = first.min(entry.shape.mips.saturating_sub(1));
                 entry.reach = entry.reach_from(entry.first);
                 entry.named_from(entry.first);
-                entry.claim = Some(claim);
+                tracing::trace!(va, first = entry.first, call = claim.call, mip = claim.mip, "texture claim registered");
                 (self.insert(entry), false)
             }
         }
@@ -1714,7 +1752,6 @@ fn extend_pending_retiles(notices: impl IntoIterator<Item = (u64, u64, u64)>) {
         PENDING_RETILES_ANY.store(true, std::sync::atomic::Ordering::Release);
     }
 }
-static PAGE_OWNERS: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
 static ALIAS_FIND_WOULD_REFUSE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ALIAS_FIND_MISSING_STORAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ALIAS_FIND_MISSING_COLOR_RT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1768,7 +1805,9 @@ fn note_alias_parted(va: u64, entry_desc: &ResourceDesc, want_desc: &ResourceDes
         want_desc.flags,
         want_desc.sample_count,
     );
-    static SEEN: std::sync::LazyLock<Mutex<std::collections::HashSet<(u32, u32, u32, u32, u32, u32, u32, u32)>>> =
+    /// The two descriptions' dimension, format, flags and sample count.
+    type AliasShape = (u32, u32, u32, u32, u32, u32, u32, u32);
+    static SEEN: std::sync::LazyLock<Mutex<std::collections::HashSet<AliasShape>>> =
         std::sync::LazyLock::new(Mutex::default);
     let newly_seen = {
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -1831,7 +1870,7 @@ fn visit_entries_chunked(step: usize, mut visit: impl FnMut(u64, &TrackedTexture
     }
 }
 
-fn compute_size(desc: &ResourceDesc, layout: &Option<texture::Texture>) -> u64 {
+fn compute_size(desc: &ResourceDesc, layout: Option<&texture::Texture>) -> u64 {
     let base = if let Some(t) = layout {
         t.size.max(4096)
     } else {
@@ -2200,11 +2239,6 @@ fn allocate_native_image(
     Some((handle, img, init))
 }
 
-#[cfg(test)]
-pub(crate) fn created(va: u64, desc: &ResourceDesc) {
-    created_with_size(va, desc, None);
-}
-
 pub(crate) fn created_with_size(va: u64, desc: &ResourceDesc, allocated_size: Option<u64>) {
     if va == 0 || desc.dimension < 2 {
         return;
@@ -2243,7 +2277,7 @@ pub(crate) fn created_with_size(va: u64, desc: &ResourceDesc, allocated_size: Op
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&id);
-            crate::d3d12x::slot_map::res_pass(|r| r.adopted += 1);
+            crate::d3d12x::slot_map::res_note(|r| r.adopted += 1);
         }
         if e.native.is_none() && wants_depth(desc) && !e.depth {
             e.depth = true;
@@ -2329,19 +2363,18 @@ pub(crate) fn destroyed(va: u64, desc: &ResourceDesc) {
             && claim_entry(e, e.seq.load(std::sync::atomic::Ordering::Relaxed))
                 != super::slot_map::Verdict::Go;
         if held {
-            if e.vk_image.as_ref().is_some_and(|i| !i.owns_memory()) {
-                let n =
-                    super::slot_map::counts_of(&images_of(&e.vk_image, &e.twin, &e.stencil_twin))
-                        .into_iter()
-                        .max()
-                        .unwrap_or(0);
-                super::slot_map::res_pass(|r| {
-                    r.released_borrowed_kept += 1;
-                    r.borrowed_named_max = r.borrowed_named_max.max(n);
-                });
-            }
-            if !title_mapped(e) {
-                super::slot_map::res_pass(|r| r.released_unmapped_at_release += 1);
+            if cfg!(feature = "diagnostics") {
+                if e.vk_image.as_ref().is_some_and(|i| !i.owns_memory()) {
+                    let images = images_of(&e.vk_image, &e.twin, &e.stencil_twin);
+                    let n = super::slot_map::counts_of(&images).into_iter().max().unwrap_or(0);
+                    super::slot_map::res_pass(|r| {
+                        r.released_borrowed_kept += 1;
+                        r.borrowed_named_max = r.borrowed_named_max.max(n);
+                    });
+                }
+                if !title_mapped(e) {
+                    super::slot_map::res_pass(|r| r.released_unmapped_at_release += 1);
+                }
             }
             let e = store.entries.get_mut(&id).unwrap();
             e.released = true;
@@ -2350,7 +2383,7 @@ pub(crate) fn destroyed(va: u64, desc: &ResourceDesc) {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(id);
-            super::slot_map::res_pass(|r| r.released_kept += 1);
+            super::slot_map::res_note(|r| r.released_kept += 1);
             return;
         }
         store.retire(id, &|| "its last resource was released".into());
@@ -2447,27 +2480,6 @@ static RELEASED: Mutex<std::collections::BTreeSet<u64>> =
 
 fn title_mapped(e: &TrackedTexture) -> bool {
     crate::um::shown_page_counts(e.va as usize, e.live_reach().max(1) as usize).0 > 0
-}
-
-pub(crate) fn whose(va: u64, desc: &ResourceDesc) -> String {
-    if desc.dimension < 2 {
-        return "a buffer".into();
-    }
-    let store = read_store();
-    let Some(e) = store.find(va, desc).and_then(|id| store.entries.get(&id)) else {
-        return "NO TEXTURE OF THIS SHAPE IS TRACKED THERE NOW".into();
-    };
-    let image = match e.vk_image.as_ref().map(|i| i.address()) {
-        Some(Some((at, len))) => format!("its image owns {at:#x}+{len:#x}"),
-        Some(None) => "its image is bound at the title's address".into(),
-        None => "it has no image".into(),
-    };
-    let retiled = match (e.retiles, e.from_memory()) {
-        (_, false) => "never retiled: the card writes it".to_owned(),
-        (0, true) => format!("made in frame {}, never retiled from title memory", e.made_in),
-        (n, true) => format!("made in frame {}, retiled from title memory {n} times, the last in frame {}", e.made_in, e.retiled_in),
-    };
-    format!("tracked now with {} owners, born at clock {}, first mip {}, {image}, {retiled}", e.owners, e.born, e.first)
 }
 
 fn enqueue(id: u64) {
@@ -2667,7 +2679,7 @@ fn ensure_reaching_urgent(
         None => (None, None),
     };
     if store.un_husk(id) {
-        crate::d3d12x::slot_map::res_pass(|r| r.husks_remade += 1);
+        crate::d3d12x::slot_map::res_note(|r| r.husks_remade += 1);
     }
     let e = store.entries.get_mut(&id)?;
     e.born = sync::now();
@@ -2702,10 +2714,7 @@ fn ensure_reaching_urgent(
         sync::init_image(init);
     }
     let urgent = if want_urgent {
-        match take_urgent(id, e, || Some(primary_init)) {
-            Some(urgent) => Some(urgent),
-            None => None,
-        }
+        take_urgent(id, e, || Some(primary_init))
     } else {
         sync::init_image(primary_init);
         None
@@ -2751,47 +2760,7 @@ fn take_urgent(
     }
     image.set_urgent_init_pending(true);
     e.retiles += 1;
-    e.retiled_in = crate::frame::current();
     Some((init, RetileJob { va: e.va, desc: e.desc, image, layout, runs, gpu_write: None }))
-}
-
-pub(crate) struct Tracked {
-    pub va: u64,
-    pub desc: ResourceDesc,
-    pub size: u64,
-    pub image: Option<(u64, u64)>,
-    pub has_image: bool,
-    pub owns: bool,
-    pub twin: Option<(u64, u64)>,
-    pub twin_owns: bool,
-    pub gpu_written: bool,
-    pub owners: u32,
-    pub first: u32,
-    pub queued: bool,
-    pub dirty: Vec<u64>,
-}
-
-pub(crate) fn tracked() -> Vec<Tracked> {
-    let store = read_store();
-    store
-        .entries
-        .values()
-        .map(|e| Tracked {
-            va: e.va,
-            desc: e.desc,
-            size: e.size,
-            image: e.vk_image.as_ref().and_then(|i| i.address()),
-            has_image: e.vk_image.is_some(),
-            owns: e.vk_image.as_ref().is_some_and(|i| i.owns_memory()),
-            twin: e.twin.as_ref().and_then(|(_, t)| t.address()),
-            twin_owns: e.twin.as_ref().is_some_and(|(_, t)| t.owns_memory()),
-            gpu_written: !e.from_memory(),
-            owners: e.owners,
-            first: e.first,
-            queued: e.queued(),
-            dirty: e.dirty_words(),
-        })
-        .collect()
 }
 
 pub(crate) fn image_memory() -> Vec<(u64, u64)> {
@@ -2834,42 +2803,6 @@ pub(crate) fn target_memory(va: u64, image: VkImage) -> Option<(u64, u64)> {
         (None, false) => Some((va, native.memory_size)),
         (None, true) => None,
     }
-}
-
-pub(crate) struct OwnImage {
-    pub start: u64,
-    pub bytes: u64,
-    pub held: u64,
-    pub id: u64,
-    pub owned: bool,
-    pub shown: (usize, usize),
-}
-
-pub(crate) fn own_images() -> Vec<OwnImage> {
-    let store = read_store();
-    let mut out = Vec::new();
-    for (&id, e) in &store.entries {
-        let shown = crate::um::shown_page_counts(e.va as usize, e.reach.max(1) as usize);
-        let images = e
-            .vk_image
-            .iter()
-            .chain(e.twin.iter().map(|(_, t)| t))
-            .chain(e.stencil_twin.iter().map(|(_, t)| t));
-        for image in images.filter(|i| i.owns_memory()) {
-            if let Some((start, bytes)) = image.address() {
-                out.push(OwnImage { start, bytes, held: image.held(), id, owned: e.owners != 0, shown });
-            }
-        }
-    }
-    drop(store);
-    out.sort_unstable_by_key(|i| i.start);
-    out
-}
-
-static NAMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-pub(crate) fn named_now() -> u64 {
-    NAMED.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
 }
 
 pub(crate) fn sweep_unmapped(budget: usize, idle_frames: u64) -> usize {
@@ -2961,12 +2894,6 @@ pub(crate) fn with_view_urgent<R>(
         give_back_urgent(urgent);
     }
     out
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn has_native(va: u64, desc: &ResourceDesc) -> bool {
-    let store = read_store();
-    store.find(va, desc).and_then(|id| store.entries.get(&id)).is_some_and(|e| e.native.is_some())
 }
 
 pub(crate) fn give_back_urgent((init, job): UrgentRetile) {
@@ -3265,7 +3192,10 @@ struct Zero {
     views: HashMap<ImageViewKey, View>,
 }
 
-static ZEROS: std::sync::LazyLock<Mutex<HashMap<(u32, u32, bool), Option<Zero>>>> = std::sync::LazyLock::new(Mutex::default);
+/// By format, dimension and whether it is depth.
+type Zeros = HashMap<(u32, u32, bool), Option<Zero>>;
+
+static ZEROS: std::sync::LazyLock<Mutex<Zeros>> = std::sync::LazyLock::new(Mutex::default);
 
 fn make_zero(desc: &ResourceDesc, depth: bool) -> Option<Zero> {
     let side = resource::element(desc.format).map_or(1, |(_, block)| block.max(1));
@@ -3356,10 +3286,6 @@ impl TrackedTexture {
             .fetch_or(1u8 << u8::from(stencil), std::sync::atomic::Ordering::Release);
     }
 
-    fn twin_uav_bits(&self) -> u8 {
-        self.twin_uav_mask.load(std::sync::atomic::Ordering::Acquire)
-    }
-
     fn select_twin_for_descriptor(
         &self,
         descriptor_va: u64,
@@ -3414,88 +3340,6 @@ pub(crate) fn native_at(va: u64, image: VkImage) -> Option<(Arc<NativeImage>, u6
     let store = read_store();
     let e = store.at.get(&va)?.iter().filter_map(|id| store.entries.get(id)).find(|e| e.native.is_some_and(|n| n.image == image))?;
     Some((e.vk_image.clone()?, e.size))
-}
-
-pub(crate) fn resolve_base(base: u64) -> (String, Option<(Arc<NativeImage>, u64)>) {
-    use std::fmt::Write as _;
-    let store = read_store();
-    let start = |image: &Arc<NativeImage>, va: u64| image.address().map_or(va, |(at, _)| at);
-    let mut found: Vec<(&'static str, &TrackedTexture, Arc<NativeImage>)> = Vec::new();
-    for e in store.entries.values() {
-        let images = [("own", e.vk_image.as_ref()), ("depth twin", e.twin.as_ref().map(|t| &t.1)), ("stencil twin", e.stencil_twin.as_ref().map(|t| &t.1))];
-        for (which, image) in images {
-            if let Some(image) = image.filter(|i| start(i, e.va) == base) {
-                found.push((which, e, image.clone()));
-            }
-        }
-    }
-    let Some((which, e, image)) = found.first().cloned() else {
-        return (format!("no image of ours starts at {base:#x}"), None);
-    };
-    let first = store.at.get(&e.va).and_then(|ids| ids.iter().filter_map(|id| store.entries.get(id)).find_map(|t| t.vk_image.clone()));
-    let same = first.as_ref().is_some_and(|f| Arc::ptr_eq(f, &image));
-    let d = &e.desc;
-    let mut text = format!(
-        "our {which} image {:#x} at {base:#x} of the texture at title {:#x} (dxgi {} {}x{} mips {} flags {:#x}), {} the image the end-of-frame capture takes there (-0)",
-        image.image, e.va, d.format, d.width, d.height, d.mip_levels, d.flags, if same { "the same as" } else { "NOT" }
-    );
-    if found.len() > 1 {
-        let _ = write!(text, ", and {} more images start at {base:#x}", found.len() - 1);
-    }
-    let ids = store.at.get(&e.va).map_or(&[][..], |v| &v[..]);
-    let _ = write!(text, "; {} textures at {:#x}:", ids.len(), e.va);
-    for (k, t) in ids.iter().filter_map(|id| store.entries.get(id)).enumerate() {
-        let d = &t.desc;
-        let at = t.vk_image.as_ref().map_or("no image".to_owned(), |i| match i.address() {
-            Some((at, _)) => format!("image {:#x} in our memory at {at:#x}", i.image),
-            None => format!("image {:#x} bound at the title address", i.image),
-        });
-        let _ = write!(
-            text,
-            " [{k}] dxgi {} {}x{} mips {} flags {:#x}, {at}, born at clock {}, made in frame {}, retiled from title memory {} times (last in frame {});",
-            d.format, d.width, d.height, d.mip_levels, d.flags, t.born, t.made_in, t.retiles, t.retiled_in
-        );
-    }
-    (text, Some((image, e.va)))
-}
-
-/// The texture of the title's that holds the address `at`, as it was made, with the address the
-/// runtime knows it by: one known by that address, else one that spans it (a record may name where
-/// a part of a texture begins).
-pub(crate) fn tracked_spanning(at: u64) -> Option<(u64, ResourceDesc)> {
-    let store = read_store();
-    let at_key = |ids: &Vec<u64>| ids.iter().filter_map(|id| store.entries.get(id)).find(|e| at >= e.va && at - e.va < e.size.max(1));
-    if let Some(ids) = store.at.get(&at) {
-        if let Some(e) = at_key(ids).or_else(|| ids.iter().find_map(|id| store.entries.get(id))) {
-            return Some((at, e.desc));
-        }
-    }
-    for (&va, ids) in store.at.range(..at).rev().take(256) {
-        if let Some(e) = at_key(ids) {
-            return Some((va, e.desc));
-        }
-    }
-    None
-}
-
-/// What the runtime knows nearest below and nearest above the address `at`: of each, the address,
-/// the size, the format (DXGI), the width and the height.
-pub(crate) fn tracked_around(at: u64) -> [(u64, u64, u32, u64, u32); 2] {
-    let store = read_store();
-    let none = (0, 0, 0, 0, 0);
-    let one = |ids: Option<&Vec<u64>>| {
-        ids.and_then(|ids| ids.iter().find_map(|id| store.entries.get(id)))
-            .map_or(none, |e| (e.va, e.size, e.desc.format, e.desc.width, e.desc.height))
-    };
-    [one(store.at.range(..at).rev().next().map(|(_, ids)| ids)), one(store.at.range(at..).next().map(|(_, ids)| ids))]
-}
-
-pub(crate) fn natives_at(va: u64) -> Vec<(Arc<NativeImage>, u64)> {
-    let store = read_store();
-    let Some(ids) = store.at.get(&va) else {
-        return Vec::new();
-    };
-    ids.iter().filter_map(|id| store.entries.get(id)).filter_map(|e| Some((e.vk_image.clone()?, e.size))).collect()
 }
 
 pub(crate) fn lookup(va: u64, desc: &ResourceDesc) -> Option<(NativeImageHandle, ResourceDesc)> {
@@ -3731,7 +3575,6 @@ pub(crate) fn take_promoted() -> Vec<RetileJob> {
         } else {
             took.add(retile_take::JOB);
             entry.retiles += 1;
-            entry.retiled_in = crate::frame::current();
             jobs.push(RetileJob { va: entry.va, desc: entry.desc, image, layout, runs, gpu_write: None });
         }
     }
@@ -3878,7 +3721,6 @@ pub(crate) fn take_pending() -> (Vec<RetileJob>, bool) {
         } else {
             took.add(retile_take::JOB);
             entry.retiles += 1;
-            entry.retiled_in = crate::frame::current();
             jobs.push(RetileJob { va: entry.va, desc: entry.desc, image, layout, runs, gpu_write: None });
         }
     }
@@ -3917,11 +3759,12 @@ pub(crate) fn gpu_write_jobs(spans: impl IntoIterator<Item = (u64, u64)>) -> Vec
 pub(crate) struct RetileBatchHold {
     _images: Vec<Arc<NativeImage>>,
     _gpu_writes: Vec<GpuWriteGuard>,
+    _sources: Vec<SourceCopy>,
 }
 
 impl RetileBatchHold {
     pub(crate) fn with_capacity(cap: usize) -> Self {
-        Self { _images: Vec::with_capacity(cap), _gpu_writes: Vec::new() }
+        Self { _images: Vec::with_capacity(cap), _gpu_writes: Vec::new(), _sources: Vec::new() }
     }
 }
 
@@ -3929,7 +3772,7 @@ pub(crate) fn record_retile(cmd: VkCommandBuffer, job: RetileJob) -> RetileHold 
     let mut hold = RetileBatchHold::with_capacity(1);
     let mut last_pipeline = crate::vk::ffi::VK_NULL_HANDLE;
     record_retile_batched(cmd, job, &mut last_pipeline, &mut hold);
-    RetileHold { _images: hold._images, _gpu_write: hold._gpu_writes.pop() }
+    RetileHold { _images: hold._images, _gpu_write: hold._gpu_writes.pop(), _sources: hold._sources }
 }
 
 pub(crate) fn record_retile_batched(
@@ -3980,7 +3823,17 @@ fn record_retile_job(
     }
     let reach_source = |at: u64, len: u64| crate::um::reach("a retile's source", at, len);
     let mut unshown_span: Option<(u64, u64)> = None;
-    if three_d {
+    let copy_source = job.gpu_write.is_none() && src_va != 0
+        && crate::um::cpu_only_holds(src_va as usize, source_len as usize);
+    let mut copied = None;
+    if copy_source {
+        let Some(copy) = source_from_cpu_only(vk.ctx, src_va, source_len) else {
+            requeue_runs(job.va, &job.image, &job.runs);
+            return;
+        };
+        copied = copy.buffer.as_ref().map(|b| b.device_address);
+        hold._sources.push(copy);
+    } else if three_d {
         let total_checks = job.runs.len() as u64;
         if total_checks > 0 {
             if reach_source(src_va, source_len) {
@@ -4082,7 +3935,7 @@ fn record_retile_job(
         crate::um::used("an image a retile or copy job writes", at, len);
     }
     let direct = crate::vk::retile::writes_directly(&job.image);
-    let card_src = crate::um::to_gpu_va(src_va);
+    let card_src = copied.unwrap_or_else(|| crate::um::to_gpu_va(src_va));
     let mut flips_va = None;
     let min_mip = job.runs.iter().map(|r| r.0).min();
     let uncovered = min_mip.and_then(|m| job.image.reach_uncovering(m));
@@ -4107,42 +3960,28 @@ fn record_retile_job(
     let mut i = 0;
     while i < job.runs.len() {
         if can_multi_2d {
-            let mut batch = [0u32; crate::vk::retile::MULTI_MAX_MIPS];
-            let mut batch_len = 0usize;
-            let mut batch_wgs = 0u32;
-            let mut j = i;
-            while j < job.runs.len() && batch_len < crate::vk::retile::MULTI_MAX_MIPS {
-                let (mip, layer, count) = job.runs[j];
-                if layer != 0 || count != 1 {
-                    break;
-                }
-                let Some(wgs) = crate::vk::retile::GpuRetiler::multi_2d_mip_wgs(&plane.layout, mip) else {
-                    break;
-                };
-                if batch_wgs + wgs > 65_535 {
-                    break;
-                }
-                batch[batch_len] = mip;
-                batch_len += 1;
-                batch_wgs += wgs;
-                j += 1;
-            }
-            if batch_len >= 2 {
-                let mips = &batch[..batch_len];
+            let batch = crate::vk::retile::MultiBatch::gather(
+                &plane.layout,
+                job.runs[i..]
+                    .iter()
+                    .map(|&(mip, layer, count)| (layer == 0 && count == 1).then_some((mip, mip))),
+            );
+            let levels = batch.levels();
+            if levels.len() >= 2 {
                 let done = retiler.record_retile_multi_2d(
                     cmd,
                     card_src,
                     &job.image,
-                    mips,
+                    levels,
                     &plane.layout,
                     &mut flips_va,
                     last_pipeline,
                 );
                 if let Err(why) = done {
-                    tracing::warn!(%why, va = format_args!("{:#x}", job.va), ?mips, "multi retile not recorded");
+                    tracing::warn!(%why, va = format_args!("{:#x}", job.va), ?levels, "multi retile not recorded");
                     break;
                 }
-                i = j;
+                i += levels.len();
                 continue;
             }
         }
@@ -4274,6 +4113,7 @@ fn notify_mapped_at(at: u64, len: u64, seq: u64) -> [u64; 2] {
 }
 
 impl Store {
+    #[cfg(test)]
     fn notify_mapped_spans(&self, spans: &[(u64, u64, u64)]) -> Vec<u64> {
         self.notify_mapped_spans_counted(spans, &mut 0)
     }
@@ -4973,7 +4813,6 @@ fn settle_unmapped() {
                     level,
                     ticket,
                     va: e.va,
-                    evicted: false,
                     guarded_id: None,
                 }),
                 e.born,
@@ -5099,7 +4938,6 @@ fn service_trims() {
             level,
             ticket,
             va: e.va,
-            evicted: false,
             guarded_id: Some(id),
         };
         let born = e.born;
@@ -5482,7 +5320,7 @@ fn husk_emptied(va: u64, image: &Arc<NativeImage>) {
         return;
     }
     store.husk(id, crate::frame::current());
-    slot_map::res_pass(|r| r.husks_other += 1);
+    slot_map::res_note(|r| r.husks_other += 1);
 }
 
 #[derive(Clone)]
@@ -5491,7 +5329,6 @@ struct ReleaseJob {
     level: u32,
     ticket: u64,
     va: u64,
-    evicted: bool,
     guarded_id: Option<u64>,
 }
 
@@ -5554,7 +5391,10 @@ fn let_go() -> &'static LetGo {
     queue
 }
 
-pub(crate) fn notify_unmapped(at: u64, len: u64) {
+/// Tells our images that `[at, at + len)` of title memory stopped being shown or handed out: a
+/// paged image there gives its levels back, and one whole in memory of its own whose range shows no
+/// page is judged by the death rule (applied at the next settle).
+pub fn notify_unmapped(at: u64, len: u64) {
     if len != 0 {
         let mut unmapped = UNMAPPED.lock().unwrap_or_else(|e| e.into_inner());
         unmapped.push((at, len));
@@ -5728,13 +5568,10 @@ pub fn landed_unchanged(at: u64, len: u64) {
     }
 }
 
-pub fn page_landed(number: u64, shown: &[(usize, usize)]) -> [u64; 2] {
-    let mut guard = PAGE_OWNERS.lock().unwrap_or_else(|e| e.into_inner());
-    let owners = guard.get_or_insert_with(HashMap::new);
+pub fn page_landed(_number: u64, shown: &[(usize, usize)]) -> [u64; 2] {
     let mut counts = [0, 0];
     for &(at, len) in shown {
         let va = at as u64;
-        owners.insert(number, va);
         let [marked, queued] = notify_mapped(va, len.max(PAGE as usize) as u64);
         counts[0] += marked;
         counts[1] += queued;
@@ -5775,6 +5612,7 @@ thread_local! {
 
 pub(crate) struct HeldNotices(Vec<(u64, u64, u64)>);
 
+#[cfg(test)]
 impl HeldNotices {
     pub(crate) fn publish(self) {}
 }
@@ -5872,16 +5710,6 @@ pub(crate) mod liveness {
 
     pub(crate) fn counts() -> [u64; COUNTS] {
         std::array::from_fn(|k| COUNT[k].load(Ordering::Relaxed))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn releases() -> (u64, u64, u64) {
-        let k = counts();
-        (
-            k[EVICTIONS_NEWEST_BYTES] + k[EVICTIONS_OLDER_BYTES],
-            k[COMEBACKS_REWRITTEN],
-            k[COMEBACKS_SAME],
-        )
     }
 
     pub(super) fn classify_took(took: std::time::Duration) {
@@ -6001,6 +5829,7 @@ pub(crate) mod liveness {
         out
     }
 
+    #[cfg(test)]
     pub(super) fn newest_of(spans: &[(u64, u64, u64)]) -> Vec<bool> {
         latest_over(spans)
             .iter()
@@ -6119,12 +5948,12 @@ pub(crate) mod liveness {
         else {
             return;
         };
-        if let crate::d3d12x::accounts::Given::Gone(()) = sweeper.give(()) {
-            if !ENDED.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    "texture deaths: the sweep's thread ended (its work panicked), so no texture is found dead any more"
-                );
-            }
+        if let crate::d3d12x::accounts::Given::Gone(()) = sweeper.give(())
+            && !ENDED.swap(true, Ordering::Relaxed)
+        {
+            tracing::warn!(
+                "texture deaths: the sweep's thread ended (its work panicked), so no texture is found dead any more"
+            );
         }
     }
 
@@ -6393,6 +6222,9 @@ mod retile_take {
         }
 
         pub(super) fn tally(self, queue: usize) {
+            if !cfg!(feature = "diagnostics") {
+                return;
+            }
             for (count, n) in COUNTS[queue].iter().zip(self.0.into_iter().chain([self.1])) {
                 if n != 0 {
                     count.fetch_add(n, Ordering::Relaxed);
@@ -6453,8 +6285,10 @@ mod defer_finer {
         [const { AtomicU64::new(0) }; (2 + NOT_DEFERRED.len()) * 2];
 
     fn add(pair: usize, bytes: u64) {
-        COUNTS[pair * 2].fetch_add(1, Ordering::Relaxed);
-        COUNTS[pair * 2 + 1].fetch_add(bytes, Ordering::Relaxed);
+        if cfg!(feature = "diagnostics") {
+            COUNTS[pair * 2].fetch_add(1, Ordering::Relaxed);
+            COUNTS[pair * 2 + 1].fetch_add(bytes, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn note_deferred(bytes: u64) {
@@ -7529,13 +7363,11 @@ mod retile_ownership_tests {
     #[test]
     fn a_reach_past_unheld_coarser_levels_retiles_them_in_the_same_job() {
         let _isolation = isolate();
-        let before = retile_reach_stats::snapshot().gap_retiled;
         assert_eq!(with_uncovered_levels(&[(0, 0, 1)], 0..2, |_| true), vec![(0, 0, 1), (1, 0, 1)]);
         assert_eq!(
             with_uncovered_levels(&[(0, 0, 1), (3, 0, 1)], 0..5, |_| true),
             vec![(0, 0, 1), (1, 0, 1), (2, 0, 1), (3, 0, 1), (4, 0, 1)]
         );
-        assert_eq!(retile_reach_stats::snapshot().gap_retiled - before, 4);
         assert_eq!(with_uncovered_levels(&[(0, 0, 1), (1, 0, 1)], 0..2, |_| true), vec![(0, 0, 1), (1, 0, 1)]);
         assert_eq!(with_uncovered_levels(&[(2, 0, 1)], 2..2, |_| true), vec![(2, 0, 1)]);
     }

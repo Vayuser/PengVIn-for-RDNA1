@@ -106,7 +106,7 @@ impl Default for NgxFeatureRequirement {
 }
 
 #[repr(C)]
-struct NgxParams {
+pub(super) struct NgxParams {
     vtable: *const usize,
 }
 
@@ -143,7 +143,7 @@ struct NgxResourceVk {
     read_write: bool,
 }
 
-struct ParamMap<'a> {
+pub(super) struct ParamMap<'a> {
     params: *mut NgxParams,
     _owner: PhantomData<&'a NgxParams>,
 }
@@ -152,7 +152,7 @@ impl<'a> ParamMap<'a> {
     /// # Safety
     /// `params` must point to a valid, non-null `NVSDK_NGX_Parameter` object alive for `'a`
     /// whose vtable follows the Itanium C++ ABI declaration order of `nvsdk_ngx_params.h`.
-    unsafe fn from_raw(params: *mut NgxParams) -> Self {
+    pub(super) unsafe fn from_raw(params: *mut NgxParams) -> Self {
         debug_assert!(!params.is_null());
         Self {
             params,
@@ -165,19 +165,19 @@ impl<'a> ParamMap<'a> {
         unsafe { (*self.params).vtable.add(index).read() }
     }
 
-    fn set_f32(&self, name: &CStr, value: f32) {
+    pub(super) fn set_f32(&self, name: &CStr, value: f32) {
         let f: unsafe extern "C" fn(*mut NgxParams, *const c_char, f32) =
             unsafe { std::mem::transmute(self.slot(SLOT_SET_F32)) };
         unsafe { f(self.params, name.as_ptr(), value) };
     }
 
-    fn set_u32(&self, name: &CStr, value: u32) {
+    pub(super) fn set_u32(&self, name: &CStr, value: u32) {
         let f: unsafe extern "C" fn(*mut NgxParams, *const c_char, u32) =
             unsafe { std::mem::transmute(self.slot(SLOT_SET_U32)) };
         unsafe { f(self.params, name.as_ptr(), value) };
     }
 
-    fn set_i32(&self, name: &CStr, value: i32) {
+    pub(super) fn set_i32(&self, name: &CStr, value: i32) {
         let f: unsafe extern "C" fn(*mut NgxParams, *const c_char, i32) =
             unsafe { std::mem::transmute(self.slot(SLOT_SET_I32)) };
         unsafe { f(self.params, name.as_ptr(), value) };
@@ -186,13 +186,13 @@ impl<'a> ParamMap<'a> {
     /// # Safety
     /// If NGX dereferences `value` for the given key (for example a pointer to `NgxResourceVk`),
     /// `value` must remain valid and properly aligned until NGX finishes reading it.
-    unsafe fn set_ptr(&self, name: &CStr, value: *const c_void) {
+    pub(super) unsafe fn set_ptr(&self, name: &CStr, value: *const c_void) {
         let f: unsafe extern "C" fn(*mut NgxParams, *const c_char, *const c_void) =
             unsafe { std::mem::transmute(self.slot(SLOT_SET_PTR)) };
         unsafe { f(self.params, name.as_ptr(), value) };
     }
 
-    fn get_f32(&self, name: &CStr) -> Option<f32> {
+    pub(super) fn get_f32(&self, name: &CStr) -> Option<f32> {
         let mut out = 0f32;
         let f: unsafe extern "C" fn(*const NgxParams, *const c_char, *mut f32) -> u32 =
             unsafe { std::mem::transmute(self.slot(SLOT_GET_F32)) };
@@ -200,7 +200,7 @@ impl<'a> ParamMap<'a> {
         ngx_succeeded(res).then_some(out)
     }
 
-    fn get_u32(&self, name: &CStr) -> Option<u32> {
+    pub(super) fn get_u32(&self, name: &CStr) -> Option<u32> {
         let mut out = 0u32;
         let f: unsafe extern "C" fn(*const NgxParams, *const c_char, *mut u32) -> u32 =
             unsafe { std::mem::transmute(self.slot(SLOT_GET_U32)) };
@@ -208,7 +208,7 @@ impl<'a> ParamMap<'a> {
         ngx_succeeded(res).then_some(out)
     }
 
-    fn get_i32(&self, name: &CStr) -> Option<i32> {
+    pub(super) fn get_i32(&self, name: &CStr) -> Option<i32> {
         let mut out = 0i32;
         let f: unsafe extern "C" fn(*const NgxParams, *const c_char, *mut i32) -> u32 =
             unsafe { std::mem::transmute(self.slot(SLOT_GET_I32)) };
@@ -216,7 +216,7 @@ impl<'a> ParamMap<'a> {
         ngx_succeeded(res).then_some(out)
     }
 
-    fn get_ptr(&self, name: &CStr) -> Option<*mut c_void> {
+    pub(super) fn get_ptr(&self, name: &CStr) -> Option<*mut c_void> {
         let mut out: *mut c_void = std::ptr::null_mut();
         let f: unsafe extern "C" fn(*const NgxParams, *const c_char, *mut *mut c_void) -> u32 =
             unsafe { std::mem::transmute(self.slot(SLOT_GET_PTR)) };

@@ -1,16 +1,12 @@
 #![allow(unsafe_code)]
 
+use crate::resolution;
 use std::ffi::c_void;
 use std::sync::atomic::AtomicUsize;
 
 mod rva {
     pub const PRESET_TABLE: usize = 0x615C0C0; // 5 entries of (w, h, fps, 1)
-    pub const OUTPUT_BLOCK: usize = 0x224352B;
-    pub const SCREEN_HEIGHT: usize = 0xA9438D0;
-    pub const SET_SCREEN_SIZE: usize = 0x2478130;
-    pub const HEIGHT_CHANGED: usize = 0x0D8C3A0;
     pub const POOL_ASSERT_JBE: usize = 0x247AF2B;
-    pub const BACK_BUFFER_POOLS: usize = 0x247AD45;
     pub const RT_HEAP_TABLE: usize = 0x6186250;
     pub const RT_ALLOC_BRANCH1: usize = 0x193E1E3;
     pub const RT_ALLOC_BRANCH2: usize = 0x193E202;
@@ -128,8 +124,10 @@ mod rva {
     ];
 }
 
+const HUD_SIZE_OFFSET: usize = 0x20;
 const HUD_MEM: usize = 0x2000;
 const PAGES_MEM: usize = 0x10_0000;
+pub const STOCK_POOL_PAGES: usize = 0x2c60;
 
 static MENU_STATE: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 static LIVE_UI_HEIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -290,24 +288,6 @@ fn alloc_near_image(base: usize, bytes: usize) -> Option<usize> {
             None
         }
     })
-}
-
-fn output_code(rx: u32, ry: u32) -> Vec<u8> {
-    let at = rva::OUTPUT_BLOCK;
-    const LEN: usize = 61;
-    let mut c = vec![0xb8];
-    c.extend(rx.to_le_bytes());
-    c.extend(hex("898604020000bf"));
-    c.extend(ry.to_le_bytes());
-    c.extend(hex("89be080200008b2d"));
-    c.extend(rel(rva::SCREEN_HEIGHT, at + c.len() + 4));
-    c.extend(hex("89c189fae8"));
-    c.extend(rel(rva::SET_SCREEN_SIZE, at + c.len() + 4));
-    c.extend([0x39, 0xfd, 0x74, (LEN - (c.len() + 4)) as u8, 0xb1, 0x01, 0xe8]);
-    c.extend(rel(rva::HEIGHT_CHANGED, at + c.len() + 4));
-    c.extend([0xeb, (LEN - (c.len() + 2)) as u8]);
-    c.resize(LEN, 0xcc);
-    c
 }
 
 fn ui_proj_cave(w: f64, h: f64) -> Vec<u8> {
@@ -596,10 +576,10 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
 }
 
 fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
-    let (tids, gs, off) = (at, at + 0x20, at + 0x28);
+    let (tids, gs, off) = (at, at + HUD_SIZE_OFFSET, at + HUD_SIZE_OFFSET + 8);
     let r = |v: f64| v.round() as u32;
     let (sw, sh) = (r(w as f64 * k), r(h as f64 * k));
-    let mut a = Asm { at, c: vec![0; 0x20], labels: Vec::new(), fix: Vec::new() };
+    let mut a = Asm { at, c: vec![0; HUD_SIZE_OFFSET], labels: Vec::new(), fix: Vec::new() };
     a.d(sw).d(sh).c.resize(0x80, 0);
     a.l("chk").b("50").b("658b042548000000");
     for i in 0..8 {
@@ -781,12 +761,8 @@ pub fn apply_boot_patches(
         patches.push((rva::POOL_ASSERT_JBE, hex("7601"), hex("eb01")));
     }
 
-    let orig_output = hex("8b0d9b0370088b860402000039c1750d8b9608020000e8ea4b2300eb208bbe080200008b2d7c03700889c189fae8d34b230039fd7407b101e8388eb4fe");
-    let new_output = output_code(rx, ry);
-    let Some(cur_output) = read_img(base, rva::OUTPUT_BLOCK, 61) else { return false };
-    if cur_output != new_output {
-        patches.push((rva::OUTPUT_BLOCK, orig_output, new_output));
-    }
+    let separate = crate::settings::settings().separate_ui;
+    let mut ui_size_at = resolution::FOUR_K_MODE.at;
 
     let render_px = (rx as u64) * (ry as u64) * if native_render { 9 } else { 4 } / 4;
     let ui_px = hud_k.map_or(0, |k| (w * k * h * k) as u64);
@@ -813,7 +789,7 @@ pub fn apply_boot_patches(
     if let Some(px) = pool_px {
         if let Some(pages_addr) = alloc_near_image(base, PAGES_MEM) {
             let pages_rva = pages_addr.wrapping_sub(base);
-            let pages = (0x2c60u64 * px / (3840 * 2160)).min(PAGES_MEM as u64 / 8) as u32;
+            let pages = (STOCK_POOL_PAGES as u64 * px / (3840 * 2160)).min(PAGES_MEM as u64 / 8) as u32;
             let mut c = vec![0x90; 7];
             c.push(0xbe);
             c.extend(pages.to_le_bytes());
@@ -852,7 +828,12 @@ pub fn apply_boot_patches(
     let mut pool_s = ((((rx as u64) * (ry as u64) + (uw as u64) * (uh as u64)) * 12 + 0x200000 + 0xffff) & !0xffff)
         .max(0x5200000) as u32;
     let mut pool_x = if pool > 0x4000000 { pool.max(0x5200000) } else { 0x4000000 };
-    let Some(cur_pool) = read_img(base, rva::BACK_BUFFER_POOLS, 10) else { return false };
+    if separate {
+        let Ok(bytes) = u32::try_from(resolution::tiled_pool((rx, ry), (uw, uh))) else { return false };
+        pool_x = pool_x.max(bytes);
+        pool_s = pool_s.max(bytes);
+    }
+    let Some(cur_pool) = read_img(base, resolution::BACK_BUFFER_POOLS.at, 10) else { return false };
     let expected_pool = if cur_pool[0] == 0xb8 && cur_pool[5] == 0xb9 {
         let cur_x = u32::from_le_bytes(cur_pool[6..10].try_into().unwrap());
         pool_s = pool_s.max(u32::from_le_bytes(cur_pool[1..5].try_into().unwrap()));
@@ -862,14 +843,16 @@ pub fn apply_boot_patches(
         }
         cur_pool
     } else {
-        hex("b800002005b900000004")
+        resolution::BACK_BUFFER_POOLS.bytes.to_vec()
     };
-    let new_pool = [&[0xb8], &pool_s.to_le_bytes()[..], &[0xb9], &pool_x.to_le_bytes()[..]].concat();
+    let new_pool = resolution::pool_code(pool_s, pool_x);
     if new_pool != expected_pool {
-        patches.push((rva::BACK_BUFFER_POOLS, expected_pool, new_pool));
+        patches.push((resolution::BACK_BUFFER_POOLS.at, expected_pool, new_pool));
     }
 
-    patches.push((rva::UI_SIZE_SELECT, hex("490f44c7490f44f6"), hex("4c89f8904c89f690")));
+    if !separate {
+        patches.push((rva::UI_SIZE_SELECT, hex("490f44c7490f44f6"), hex("4c89f8904c89f690")));
+    }
     let ui_cave = ui_proj_cave(w, h);
     patches.push((rva::UI_PROJ_CAVE, vec![0xcc; ui_cave.len()], ui_cave));
     let mut j_ui = vec![0xe9];
@@ -985,6 +968,7 @@ pub fn apply_boot_patches(
     if let Some(k) = hud_k {
         if let Some(hud_addr) = alloc_near_image(base, HUD_MEM) {
             let hud_rva = hud_addr.wrapping_sub(base);
+            ui_size_at = hud_rva + HUD_SIZE_OFFSET;
             let (code, mut sites) = hud_stubs(rx, ry, k, hud_rva);
             patches.push((hud_rva, vec![0; code.len()], code));
             patches.append(&mut sites);
@@ -1002,7 +986,22 @@ pub fn apply_boot_patches(
             );
         } else {
             tracing::warn!("ultrawide: alloc_near_image failed for HUD scale stubs");
+            if separate { return false; }
         }
+    }
+
+    if resolution::three_by_two((rx, ry)) && let Some(scale) = resolution::asked_render_scale() {
+        let site = &resolution::OWN_SCALE;
+        patches.push((site.at, site.bytes.to_vec(), resolution::own_scale_code(scale)));
+    }
+    let output = if separate {
+        resolution::output_overlay_code(Some((rx, ry)), ui_size_at)
+    } else {
+        resolution::output_code(rx, ry)
+    };
+    let site = &resolution::OUTPUT;
+    if read_img(base, site.at, site.bytes.len()).as_ref() != Some(&output) {
+        patches.push((site.at, site.bytes.to_vec(), output));
     }
 
     // Note: `.text` tail padding beyond VirtualSize (0x5F40966..0x5F409FF) is 0xCC on Windows
@@ -1035,6 +1034,7 @@ pub fn apply_boot_patches(
         }
     }
     tracing::info!(
+        separate,
         "ultrawide: applied {} patches for {rx}x{ry} (aspect={aspect:.4}, ui={uw}x{uh}, hud_k={hud_k:?}, native_pool={}, fsr={fsr_active})",
         patches.len(),
         pool_px.is_some()

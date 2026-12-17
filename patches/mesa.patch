@@ -277,11 +277,188 @@ index 43ee0c4..9939de9 100644
     /* When exec_val and exec_copy are non-adjacent, check whether there are any
      * instructions inbetween (besides p_logical_end) which may inhibit the optimization.
      */
+diff --git a/src/amd/compiler/aco_register_allocation.cpp b/src/amd/compiler/aco_register_allocation.cpp
+index b6e2e7f..466fadc 100644
+--- a/src/amd/compiler/aco_register_allocation.cpp
++++ b/src/amd/compiler/aco_register_allocation.cpp
+@@ -56,6 +56,7 @@ struct assignment {
+          bool assigned : 1;
+          bool precolor_affinity : 1;
+          bool renamed : 1;
++         bool valu_read : 1;
+          uint8_t weight : 2;
+       };
+       uint8_t _ = 0;
+@@ -161,6 +162,7 @@ struct ra_ctx {
+    uint16_t max_used_vgpr = 0;
+    RegisterDemand limit;
+    std::bitset<512> war_hint;
++   std::bitset<128> valu_pairs;
+    PhysRegIterator rr_sgpr_it;
+    PhysRegIterator rr_vgpr_it;
+    BITSET_DECLARE(preserved, 512) = {};
+@@ -1935,6 +1937,17 @@ get_reg(ra_ctx& ctx, const RegisterFile& reg_file, Temp temp,
+          return *res;
+    }
+
++   if (ctx.program->gfx_level == GFX12 && operand_index == -1 &&
++       temp.type() == RegType::sgpr && temp.size() <= 2 && instr->isSALU()) {
++      bool vector_src = ctx.assignments[temp.id()].valu_read;
++      DefInfo info(ctx, instr, temp.regClass(), operand_index);
++      for (PhysReg reg : info.bounds) {
++         if (!reg_file[reg] && ctx.valu_pairs[reg.reg() / 2] == vector_src &&
++             get_reg_specified(ctx, reg_file, temp.regClass(), instr, reg, -1))
++            return reg;
++      }
++   }
++
+    if (temp.size() == 1 && operand_index == -1) {
+       for (const Operand& op : instr->operands) {
+          if (op.isTemp() && op.isFirstKillBeforeDef() && op.regClass() == temp.regClass()) {
+@@ -3228,6 +3241,8 @@ get_affinities(ra_ctx& ctx)
+          for (Operand op : instr->operands) {
+             if (op.isTemp() && op.isPrecolored())
+                ctx.assignments[op.tempId()].set_precolor_affinity(op.physReg());
++            if (op.isTemp() && op.isOfType(RegType::sgpr) && instr->isVALU())
++               ctx.assignments[op.tempId()].valu_read = true;
+          }
+
+          auto tied_defs = get_tied_defs(instr.get());
+@@ -3987,6 +4002,12 @@ register_allocation(Program* program, ra_test_policy policy)
+          optimize_encoding(ctx, register_file, instr);
+
+          assign_weights(ctx, instr);
++         if (program->gfx_level == GFX12 && instr->isVALU()) {
++            for (const Operand& op : instr->operands) {
++               if (op.isFixed() && op.physReg() < m0)
++                  ctx.valu_pairs.set(op.physReg().reg() / 2);
++            }
++         }
+
+          auto tied_defs = get_tied_defs(instr.get());
+          handle_operands_tied_to_definitions(ctx, parallelcopy, instr, register_file, tied_defs);
 diff --git a/src/amd/compiler/aco_spill.cpp b/src/amd/compiler/aco_spill.cpp
-index 21afe26..ec5e38e 100644
+index 21afe26..ce7a07f 100644
 --- a/src/amd/compiler/aco_spill.cpp
 +++ b/src/amd/compiler/aco_spill.cpp
-@@ -1395,7 +1395,9 @@ spill_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& inst
+@@ -56,9 +56,15 @@ struct loop_info {
+    IDSet live_in;
+ };
+
++struct use_site {
++   uint32_t remaining;
++   uint32_t next;
++};
++
+ struct use_info {
+    uint32_t num_uses = 0;
+    uint32_t last_use = 0;
++   uint32_t next = 0;
+    float score() { return static_cast<float>(last_use) / static_cast<float>(num_uses); }
+ };
+
+@@ -75,6 +81,8 @@ struct spill_ctx {
+    std::vector<loop_info> loop;
+
+    std::vector<use_info> ssa_infos;
++   std::vector<use_site> sgpr_uses;
++   uint32_t remaining = 0;
+    std::vector<std::pair<RegClass, std::unordered_set<uint32_t>>> interferences;
+    std::vector<std::vector<uint32_t>> affinities;
+    std::vector<bool> is_reloaded;
+@@ -166,10 +174,22 @@ struct spill_ctx {
+       return next_spill_id++;
+    }
+
++   float score(Temp var)
++   {
++      use_info& info = ssa_infos[var.id()];
++      if (sgpr_uses.empty() || var.type() != RegType::sgpr)
++         return info.score();
++      while (info.next && sgpr_uses[info.next].remaining > remaining)
++         info.next = sgpr_uses[info.next].next;
++      if (!info.next)
++         return UINT32_MAX;
++      return static_cast<float>(remaining - sgpr_uses[info.next].remaining + 1) / var.size();
++   }
++
+    std::pair<int, float> get_score(Temp var, RegisterDemand spills_needed)
+    {
+       int wasted = MAX2((int)var.size() - spills_needed[var.type()], 0);
+-      return {-wasted, ssa_infos[var.id()].score()};
++      return {-wasted, score(var)};
+    }
+
+    uint32_t next_spill_id = 0;
+@@ -182,16 +202,30 @@ struct spill_ctx {
+  * Phi definitions are added to live-ins.
+  */
+ void
+-gather_ssa_use_info(spill_ctx& ctx)
++gather_ssa_use_info(spill_ctx& ctx, bool track_sgprs)
+ {
+    unsigned instruction_idx = 0;
+-   for (Block& block : ctx.program->blocks) {
++   for (Block& block : ctx.program->blocks)
++      instruction_idx += block.instructions.size();
++   if (track_sgprs) {
++      ctx.sgpr_uses.reserve(instruction_idx);
++      ctx.sgpr_uses.push_back({0, 0});
++   }
++   for (auto it = ctx.program->blocks.rbegin(); it != ctx.program->blocks.rend(); ++it) {
++      Block& block = *it;
++      instruction_idx -= block.instructions.size();
+       for (int i = block.instructions.size() - 1; i >= 0; i--) {
+          aco_ptr<Instruction>& instr = block.instructions[i];
++         if (!is_phi(instr))
++            ++ctx.remaining;
+          for (const Operand& op : instr->operands) {
+             if (op.isTemp()) {
+                use_info& info = ctx.ssa_infos[op.tempId()];
+                info.num_uses++;
++               if (track_sgprs && op.regClass().type() == RegType::sgpr) {
++                  ctx.sgpr_uses.push_back({ctx.remaining, info.next});
++                  info.next = ctx.sgpr_uses.size() - 1;
++               }
+                info.last_use = std::max(info.last_use, instruction_idx + i);
+             }
+          }
+@@ -206,8 +240,6 @@ gather_ssa_use_info(spill_ctx& ctx)
+          for (unsigned t : ctx.program->live.live_in[block.index])
+             ctx.ssa_infos[t].num_uses++;
+       }
+-
+-      instruction_idx += block.instructions.size();
+    }
+ }
+
+@@ -919,6 +951,7 @@ process_block(spill_ctx& ctx, unsigned block_idx, Block* block, RegisterDemand s
+    std::vector<Temp> call_spills;
+
+    while (idx < block->instructions.size()) {
++      --ctx.remaining;
+       aco_ptr<Instruction>& instr = block->instructions[idx];
+
+       /* Spilling is handled as part of phis (they should always have the same or higher register
+@@ -1014,7 +1047,7 @@ process_block(spill_ctx& ctx, unsigned block_idx, Block* block, RegisterDemand s
+                   continue;
+
+                if (can_rematerialize > do_rematerialize || loop_variable > avoid_respill ||
+-                   ctx.ssa_infos[t].score() > score) {
++                   ctx.score(var) > score) {
+                   bool is_operand = false;
+                   bool is_clobbered = false;
+                   bool can_spill = true;
+@@ -1062,7 +1095,7 @@ process_block(spill_ctx& ctx, unsigned block_idx, Block* block, RegisterDemand s
+                   bool is_spilled_operand = is_operand && reloads.count(var);
+
+                   to_spill = var;
+-                  score = ctx.ssa_infos[t].score();
++                  score = ctx.score(var);
+                   do_rematerialize = can_rematerialize;
+                   avoid_respill = loop_variable || is_spilled_operand;
+                   spill_is_operand = is_operand;
+@@ -1395,7 +1428,9 @@ spill_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& inst
        for (unsigned i = 0; i < temp.size(); i++) {
           Temp elem = split->definitions[i].getTemp();
           if (i < lds_slots) {
@@ -292,7 +469,7 @@ index 21afe26..ec5e38e 100644
              lds_offset += workgroup_size * 4;
           } else if (ctx.program->gfx_level >= GFX9) {
              bld.scratch(aco_opcode::scratch_store_dword, Operand(v1), ctx.scratch_rsrc, elem,
-@@ -1410,7 +1412,9 @@ spill_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& inst
+@@ -1410,7 +1445,9 @@ spill_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& inst
           }
        }
     } else if (lds_slots) {
@@ -303,7 +480,7 @@ index 21afe26..ec5e38e 100644
     } else if (ctx.program->gfx_level >= GFX9) {
        bld.scratch(aco_opcode::scratch_store_dword, Operand(v1), ctx.scratch_rsrc, temp, offset,
                    memory_sync_info(storage_vgpr_spill, semantic_private));
-@@ -1458,8 +1462,9 @@ reload_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& ins
+@@ -1458,8 +1495,9 @@ reload_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& ins
           Temp tmp = bld.tmp(v1.resize(MIN2(def.bytes() - i * 4, 4)));
           vec->operands[i] = Operand(tmp);
           if (i < lds_slots) {
@@ -315,7 +492,7 @@ index 21afe26..ec5e38e 100644
              lds_offset += workgroup_size * 4;
           } else if (ctx.program->gfx_level >= GFX9) {
              bld.scratch(aco_opcode::scratch_load_dword, Definition(tmp), Operand(v1),
-@@ -1477,7 +1482,9 @@ reload_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& ins
+@@ -1477,7 +1515,9 @@ reload_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& ins
        }
        bld.insert(vec);
     } else if (lds_slots) {
@@ -326,6 +503,15 @@ index 21afe26..ec5e38e 100644
     } else if (ctx.program->gfx_level >= GFX9) {
        bld.scratch(aco_opcode::scratch_load_dword, def, Operand(v1), ctx.scratch_rsrc, offset,
                    memory_sync_info(storage_vgpr_spill, semantic_private));
+@@ -1938,7 +1978,7 @@ spill(Program* program)
+
+    /* initialize ctx */
+    spill_ctx ctx(target, program, extra_vgprs, max_lds_spill_slots);
+-   gather_ssa_use_info(ctx);
++   gather_ssa_use_info(ctx, (program->gfx_level == GFX10_3 || program->gfx_level == GFX11 || program->gfx_level == GFX12) && sgpr_spills);
+    get_rematerialize_info(ctx);
+
+    /* create spills and reloads */
 diff --git a/src/amd/compiler/instruction_selection/aco_isel_setup.cpp b/src/amd/compiler/instruction_selection/aco_isel_setup.cpp
 index a55dad3..2307dae 100644
 --- a/src/amd/compiler/instruction_selection/aco_isel_setup.cpp
@@ -558,18 +744,32 @@ index 0234b4e..53c8748 100644
    'radv_cp_dma.c',
    'radv_cp_dma.h',
 diff --git a/src/amd/vulkan/meta/radv_meta.c b/src/amd/vulkan/meta/radv_meta.c
-index ea978fc..23fb6e4 100644
+index ea978fc..0eb70cc 100644
 --- a/src/amd/vulkan/meta/radv_meta.c
 +++ b/src/amd/vulkan/meta/radv_meta.c
-@@ -118,6 +118,7 @@ radv_meta_begin(struct radv_cmd_buffer *cmd_buffer)
+@@ -118,6 +118,11 @@ radv_meta_begin(struct radv_cmd_buffer *cmd_buffer)
  
     assert(!state->inside_meta_op);
     state->inside_meta_op = true;
 +   radv_pv_scope_begin(cmd_buffer, PV_COMMAND_INTERNAL);
++
++   /* PA_SC_AA_MASK leaves the title's quad mask out of meta draws only once it is emitted again. */
++   if (cmd_buffer->state.um_quad_hidden)
++      cmd_buffer->state.dirty |= RADV_CMD_DIRTY_MSAA_STATE;
  }
  
  void
-@@ -260,6 +261,9 @@ radv_meta_end(struct radv_cmd_buffer *cmd_buffer)
+@@ -175,6 +180,9 @@ radv_meta_end(struct radv_cmd_buffer *cmd_buffer)
+    assert(state->inside_meta_op);
+    state->inside_meta_op = false;
+ 
++   if (cmd_buffer->state.um_quad_hidden)
++      cmd_buffer->state.dirty |= RADV_CMD_DIRTY_MSAA_STATE;
++
+    if (state->flags & RADV_META_SAVE_GRAPHICS_PIPELINE) {
+       if (state->old_graphics_pipeline) {
+          radv_CmdBindPipeline(radv_cmd_buffer_to_handle(cmd_buffer), VK_PIPELINE_BIND_POINT_GRAPHICS,
+@@ -260,6 +268,9 @@ radv_meta_end(struct radv_cmd_buffer *cmd_buffer)
     }
  
     radv_resume_queries(state, cmd_buffer);
@@ -744,20 +944,47 @@ index 5053bf4..4331b20 100644
     VkImageLayout dst_image_layout = pResolveImageInfo->dstImageLayout;
  
 diff --git a/src/amd/vulkan/nir/radv_nir_lower_descriptors.c b/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
-index 163399e..cc940a7 100644
+index 163399e..2444595 100644
 --- a/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
 +++ b/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
-@@ -630,6 +630,9 @@ lower_descriptors_intrin(nir_builder *b, lower_descriptors_state *state, nir_int
+@@ -570,6 +570,23 @@ lower_descriptors_early_intrin(nir_builder *b, nir_intrinsic_instr *intrin, void
+    return true;
+ }
+ 
++/* Image loads from raw T#s don't go through get_sampler_desc, so apply its image load DCC
++ * workaround here: WRITE_COMPRESS_ENABLE must be 0.
++ */
++static bool
++lower_raw_image_load(nir_builder *b, lower_descriptors_state *state, nir_intrinsic_instr *intrin)
++{
++   nir_def *desc = intrin->src[0].ssa;
++
++   if (!state->has_image_load_dcc_bug || nir_intrinsic_image_dim(intrin) == GLSL_SAMPLER_DIM_BUF ||
++       desc->num_components != 8)
++      return false;
++
++   nir_def *rsrc6 = nir_iand_imm(b, nir_channel(b, desc, 6), C_00A018_WRITE_COMPRESS_ENABLE);
++   nir_src_rewrite(&intrin->src[0], nir_vector_insert_imm(b, desc, rsrc6, 6));
++   return true;
++}
++
+ static bool
+ lower_descriptors_intrin(nir_builder *b, lower_descriptors_state *state, nir_intrinsic_instr *intrin)
+ {
+@@ -630,6 +647,12 @@ lower_descriptors_intrin(nir_builder *b, lower_descriptors_state *state, nir_int
     case nir_intrinsic_image_heap_descriptor_amd:
        lower_image_heap_intrinsic(b, state, intrin);
        break;
 +   case nir_intrinsic_bindless_image_descriptor_amd:
 +      nir_def_replace(&intrin->def, intrin->src[0].ssa);
 +      break;
++   case nir_intrinsic_bindless_image_load:
++   case nir_intrinsic_bindless_image_sparse_load:
++      return lower_raw_image_load(b, state, intrin);
     default:
        return false;
     }
-@@ -662,6 +665,9 @@ lower_descriptors_tex(nir_builder *b, lower_descriptors_state *state, nir_tex_in
+@@ -662,6 +685,9 @@ lower_descriptors_tex(nir_builder *b, lower_descriptors_state *state, nir_tex_in
        case nir_tex_src_plane:
           plane = nir_src_as_int(tex->src[i].src);
           break;
@@ -767,7 +994,7 @@ index 163399e..cc940a7 100644
        case nir_tex_src_sampler_handle:
           sampler = tex->src[i].src.ssa;
           break;
-@@ -676,20 +682,22 @@ lower_descriptors_tex(nir_builder *b, lower_descriptors_state *state, nir_tex_in
+@@ -676,20 +702,22 @@ lower_descriptors_tex(nir_builder *b, lower_descriptors_state *state, nir_tex_in
        }
     }
  
@@ -821,17 +1048,17 @@ index cca6e08..cd70843 100644
  nir_def *
 diff --git a/src/amd/vulkan/pengvin_probe.h b/src/amd/vulkan/pengvin_probe.h
 new file mode 100644
-index 0000000..baf02bd
+index 0000000..6754338
 --- /dev/null
 +++ b/src/amd/vulkan/pengvin_probe.h
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,369 @@
 +/* made by `pengvin profiling schema --c` from crates/pengvin-probe/src/facts.rs */
 +#ifndef PENGVIN_PROBE_H
 +#define PENGVIN_PROBE_H
 +
 +#include <stdint.h>
 +
-+#define PV_SCHEMA 0x0fbf1d0309fb6a96ull
++#define PV_SCHEMA 0x0fc1a66896554b43ull
 +#define PV_PACK_KIND 56
 +#define PV_PACK_STATE 32
 +#define PV_STATE_MASK 0xffffffull
@@ -839,10 +1066,11 @@ index 0000000..baf02bd
 +/* a deep list's slot, in 64-bit words: the stamp when the command ended, the card's pipeline statistics as
 + * SAMPLE_PIPELINESTAT writes them, the stamp when the next command began, then each card counter's room of
 + * one 64-bit value an instance, left zero past the card's instances */
-+#define PV_DEEP_WORDS 512
++#define PV_DEEP_WORDS 1024
 +#define PV_DEEP_COUNTS 14
 +#define PV_DEEP_START 15
 +#define PV_DEEP_CARD 16
++#define PV_DEEP_END 1023
 +/* a command's detail: an image's width, height, format, layers and levels for clears, copies, blits and resolves;
 + * the flush bits of a cache flush; the bytes of a buffer copy, fill or update; the groups of a dispatch;
 + * the vertices and instances of a draw */
@@ -854,27 +1082,77 @@ index 0000000..baf02bd
 +#define PV_DETAIL_LEVELS 52
 +#define PV_DETAIL_LEVELS_MASK 0xfull
 +#define PV_CARD_L0_REQUESTS 16
-+#define PV_CARD_L0_REQUESTS_ROOM 128
-+#define PV_CARD_L0_MISSES 144
-+#define PV_CARD_L0_MISSES_ROOM 128
-+#define PV_CARD_L2_REQUESTS 272
++#define PV_CARD_L0_REQUESTS_ROOM 64
++#define PV_CARD_L0_MISSES 80
++#define PV_CARD_L0_MISSES_ROOM 64
++#define PV_CARD_L2_REQUESTS 144
 +#define PV_CARD_L2_REQUESTS_ROOM 32
-+#define PV_CARD_L2_MISSES 304
++#define PV_CARD_L2_MISSES 176
 +#define PV_CARD_L2_MISSES_ROOM 32
-+#define PV_CARD_BUSY 336
++#define PV_CARD_BUSY 208
 +#define PV_CARD_BUSY_ROOM 1
-+#define PV_CARD_PRE_RASTER_BUSY 337
++#define PV_CARD_PRE_RASTER_BUSY 209
 +#define PV_CARD_PRE_RASTER_BUSY_ROOM 8
-+#define PV_CARD_PIXEL_BUSY_0 345
++#define PV_CARD_PIXEL_BUSY_0 217
 +#define PV_CARD_PIXEL_BUSY_0_ROOM 8
-+#define PV_CARD_PIXEL_BUSY_1 353
++#define PV_CARD_PIXEL_BUSY_1 225
 +#define PV_CARD_PIXEL_BUSY_1_ROOM 8
-+#define PV_CARD_PIXEL_BUSY_2 361
++#define PV_CARD_PIXEL_BUSY_2 233
 +#define PV_CARD_PIXEL_BUSY_2_ROOM 8
-+#define PV_CARD_PIXEL_BUSY_3 369
++#define PV_CARD_PIXEL_BUSY_3 241
 +#define PV_CARD_PIXEL_BUSY_3_ROOM 8
-+#define PV_CARD_COMPUTE_BUSY 377
++#define PV_CARD_COMPUTE_BUSY 249
 +#define PV_CARD_COMPUTE_BUSY_ROOM 8
++#define PV_CARD_WAVES 257
++#define PV_CARD_WAVES_ROOM 8
++#define PV_CARD_VALU 265
++#define PV_CARD_VALU_ROOM 48
++#define PV_CARD_SALU 313
++#define PV_CARD_SALU_ROOM 48
++#define PV_CARD_VALUCYCLES 361
++#define PV_CARD_VALUCYCLES_ROOM 48
++#define PV_CARD_VMEMLOADS 409
++#define PV_CARD_VMEMLOADS_ROOM 48
++#define PV_CARD_VMEMSTORES 457
++#define PV_CARD_VMEMSTORES_ROOM 48
++#define PV_CARD_SMEM 505
++#define PV_CARD_SMEM_ROOM 48
++#define PV_CARD_LDS 553
++#define PV_CARD_LDS_ROOM 48
++#define PV_CARD_READS32 601
++#define PV_CARD_READS32_ROOM 32
++#define PV_CARD_READS64 633
++#define PV_CARD_READS64_ROOM 32
++#define PV_CARD_READS128 665
++#define PV_CARD_READS128_ROOM 32
++#define PV_CARD_READS256 697
++#define PV_CARD_READS256_ROOM 32
++#define PV_CARD_WRITES 729
++#define PV_CARD_WRITES_ROOM 32
++#define PV_CARD_WRITES64 761
++#define PV_CARD_WRITES64_ROOM 32
++#define PV_CARD_WAVES32 793
++#define PV_CARD_WAVES32_ROOM 8
++#define PV_CARD_WAVES64 801
++#define PV_CARD_WAVES64_ROOM 8
++#define PV_CARD_ITEMS 809
++#define PV_CARD_ITEMS_ROOM 8
++#define PV_CARD_WAVECYCLES 817
++#define PV_CARD_WAVECYCLES_ROOM 8
++#define PV_CARD_SQCYCLES 825
++#define PV_CARD_SQCYCLES_ROOM 8
++#define PV_CARD_SQBUSY 833
++#define PV_CARD_SQBUSY_ROOM 8
++#define PV_CARD_VALUITEMS 841
++#define PV_CARD_VALUITEMS_ROOM 48
++#define PV_CARD_READS 889
++#define PV_CARD_READS_ROOM 32
++#define PV_CARD_WRITES32 921
++#define PV_CARD_WRITES32_ROOM 32
++#define PV_CARD_WRITES128 953
++#define PV_CARD_WRITES128_ROOM 32
++#define PV_CARD_WRITES256 985
++#define PV_CARD_WRITES256_ROOM 32
 +
 +#define PV_STAGE_VERTEX 0
 +#define PV_STAGE_HULL 1
@@ -1000,6 +1278,31 @@ index 0000000..baf02bd
 +#define PV_COUNTED_PRE_RASTER_BUSY 19
 +#define PV_COUNTED_PIXEL_BUSY 20
 +#define PV_COUNTED_COMPUTE_BUSY 21
++#define PV_COUNTED_WAVES 22
++#define PV_COUNTED_VALU 23
++#define PV_COUNTED_SALU 24
++#define PV_COUNTED_VALU_CYCLES 25
++#define PV_COUNTED_VMEM_LOADS 26
++#define PV_COUNTED_VMEM_STORES 27
++#define PV_COUNTED_SMEM 28
++#define PV_COUNTED_LDS 29
++#define PV_COUNTED_READS32 30
++#define PV_COUNTED_READS64 31
++#define PV_COUNTED_READS128 32
++#define PV_COUNTED_READS256 33
++#define PV_COUNTED_WRITES 34
++#define PV_COUNTED_WRITES64 35
++#define PV_COUNTED_WAVES32 36
++#define PV_COUNTED_WAVES64 37
++#define PV_COUNTED_ITEMS 38
++#define PV_COUNTED_WAVE_CYCLES 39
++#define PV_COUNTED_SQ_CYCLES 40
++#define PV_COUNTED_SQ_BUSY 41
++#define PV_COUNTED_VALU_ITEMS 42
++#define PV_COUNTED_READS 43
++#define PV_COUNTED_WRITES32 44
++#define PV_COUNTED_WRITES128 45
++#define PV_COUNTED_WRITES256 46
 +
 +#define PV_BINDING_DESCRIPTORS 0
 +#define PV_BINDING_BUFFER 1
@@ -1017,6 +1320,8 @@ index 0000000..baf02bd
 +#define PV_OWNER_IMAGES 4
 +#define PV_OWNER_OURS 5
 +#define PV_OWNER_DRIVER 6
++#define PV_OWNER_IMAGE_ALLOCATIONS 7
++#define PV_OWNER_IMAGE_RESERVE 8
 +
 +#define PV_DEEP_WHY_EVERY 0
 +#define PV_DEEP_WHY_KEY 1
@@ -1040,19 +1345,16 @@ index 0000000..baf02bd
 +#define PV_LEDGER_CARD 1
 +#define PV_LEDGER_BYTES 2
 +
-+/* what the driver had bound for a command: its pipeline and programs */
 +#define PV_FACT_STATES 13
 +#define PV_FACT_STATES_FIELDS 2
 +#define PV_FACT_STATES_ID 0
 +#define PV_FACT_STATES_PIPELINE 1
 +
-+/* commands of a list as the driver recorded them: kind, state and the title's call */
 +#define PV_FACT_COMMANDS 14
 +#define PV_FACT_COMMANDS_FIELDS 2
 +#define PV_FACT_COMMANDS_LIST 0
 +#define PV_FACT_COMMANDS_FIRST 1
 +
-+/* memory the driver made or let go */
 +#define PV_FACT_DRIVER_MEMORY 26
 +#define PV_FACT_DRIVER_MEMORY_FIELDS 5
 +#define PV_FACT_DRIVER_MEMORY_HANDLE 0
@@ -1061,17 +1363,45 @@ index 0000000..baf02bd
 +#define PV_FACT_DRIVER_MEMORY_MADE 3
 +#define PV_FACT_DRIVER_MEMORY_FLAGS 4
 +
-+/* who issued each command of a list: the frame, plus one, of the call in our code that reached Vulkan, and above it the slot, plus one, of the title's call it was under */
 +#define PV_FACT_ORIGINS 48
 +#define PV_FACT_ORIGINS_FIELDS 2
 +#define PV_FACT_ORIGINS_LIST 0
 +#define PV_FACT_ORIGINS_FIRST 1
 +
-+/* what each command of a list worked on: an image's size and format, a flush's bits, a count */
 +#define PV_FACT_DETAILS 49
 +#define PV_FACT_DETAILS_FIELDS 2
 +#define PV_FACT_DETAILS_LIST 0
 +#define PV_FACT_DETAILS_FIRST 1
++
++#define PV_FACT_SILICON 53
++#define PV_FACT_SILICON_FIELDS 8
++#define PV_FACT_SILICON_UNITS 0
++#define PV_FACT_SILICON_SIMD 1
++#define PV_FACT_SILICON_WAVES 2
++#define PV_FACT_SILICON_MHZ 3
++#define PV_FACT_SILICON_GBPS 4
++#define PV_FACT_SILICON_PCIE_MBPS 5
++#define PV_FACT_SILICON_BUS_BITS 6
++#define PV_FACT_SILICON_GFX12 7
++
++#define PV_FACT_NATIVE 54
++#define PV_FACT_NATIVE_FIELDS 11
++#define PV_FACT_NATIVE_STATE 0
++#define PV_FACT_NATIVE_STAGE 1
++#define PV_FACT_NATIVE_WAVE 2
++#define PV_FACT_NATIVE_VGPRS 3
++#define PV_FACT_NATIVE_SGPRS 4
++#define PV_FACT_NATIVE_SPILLED_V 5
++#define PV_FACT_NATIVE_SPILLED_S 6
++#define PV_FACT_NATIVE_SCRATCH 7
++#define PV_FACT_NATIVE_LDS 8
++#define PV_FACT_NATIVE_CODE 9
++#define PV_FACT_NATIVE_WAVES 10
++
++#define PV_FACT_BANKS 55
++#define PV_FACT_BANKS_FIELDS 2
++#define PV_FACT_BANKS_LIST 0
++#define PV_FACT_BANKS_MASK 1
 +
 +struct pv_hooks {
 +   uint64_t schema;
@@ -1151,7 +1481,7 @@ index 06dcc25..1c4ebb7 100644
  
        radv_rmv_log_buffer_bind(device, pBindInfos[i].buffer);
 diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
-index 6abb751..548abcb 100644
+index 6abb751..1265061 100644
 --- a/src/amd/vulkan/radv_cmd_buffer.c
 +++ b/src/amd/vulkan/radv_cmd_buffer.c
 @@ -9,6 +9,7 @@
@@ -1548,7 +1878,8 @@ index 6abb751..548abcb 100644
 +   return true;
 +}
 +
-+static bool
+ static bool
+-can_skip_buffer_l2_flushes(struct radv_device *device)
 +radv_lazy_l2_writeback(void)
 +{
 +   static int on = -1;
@@ -1559,8 +1890,7 @@ index 6abb751..548abcb 100644
 +   return on;
 +}
 +
- static bool
--can_skip_buffer_l2_flushes(struct radv_device *device)
++static bool
 +can_skip_buffer_l2_flushes(const struct radv_device *device)
  {
     const struct radv_physical_device *pdev = radv_device_physical(device);
@@ -1736,7 +2066,51 @@ index 6abb751..548abcb 100644
  }
  
  VKAPI_ATTR void VKAPI_CALL
-@@ -14450,6 +14882,9 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
+@@ -13685,6 +14117,10 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
+    const struct radv_rendering_state *render = &cmd_buffer->state.render;
+    const struct radv_dynamic_state *d = &cmd_buffer->state.dynamic;
+    const uint32_t sample_mask = d->vk.ms.sample_mask | ((uint32_t)d->vk.ms.sample_mask << 16);
++   /* A meta draw covers every pixel it is given: the title's mask is for the title's own draws. */
++   const uint64_t quad_hidden = cmd_buffer->state.meta.inside_meta_op ? 0 : cmd_buffer->state.um_quad_hidden;
++   const uint32_t sample_mask_x0y0 = sample_mask & ~(uint32_t)quad_hidden;
++   const uint32_t sample_mask_x0y1 = sample_mask & ~(uint32_t)(quad_hidden >> 32);
+    const bool enable_1x_user_sample_locs =
+       d->vk.ms.sample_locations_enable && d->sample_location.count > 0 && d->sample_location.per_pixel == 1;
+    const VkLineRasterizationModeEXT line_rast_mode = cmd_buffer->state.line_rast_mode;
+@@ -13800,8 +14236,8 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
+    radeon_begin(cmd_buffer->cs);
+    if (pdev->info.gfx_level >= GFX12) {
+       gfx12_begin_context_regs();
+-      gfx12_opt_set_context_reg2(R_028C38_PA_SC_AA_MASK_X0Y0_X1Y0, AC_TRACKED_PA_SC_AA_MASK_X0Y0_X1Y0, sample_mask,
+-                                 sample_mask);
++      gfx12_opt_set_context_reg2(R_028C38_PA_SC_AA_MASK_X0Y0_X1Y0, AC_TRACKED_PA_SC_AA_MASK_X0Y0_X1Y0, sample_mask_x0y0,
++                                 sample_mask_x0y1);
+       gfx12_opt_set_context_reg(R_028BE0_PA_SC_AA_CONFIG, AC_TRACKED_PA_SC_AA_CONFIG, pa_sc_aa_config);
+       gfx12_opt_set_context_reg(
+          R_028A48_PA_SC_MODE_CNTL_0, AC_TRACKED_PA_SC_MODE_CNTL_0,
+@@ -13816,8 +14252,8 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
+       gfx12_end_context_regs();
+    } else if (pdev->info.has_set_context_pairs_packed) {
+       gfx11_begin_packed_context_regs();
+-      gfx11_opt_set_context_reg2(R_028C38_PA_SC_AA_MASK_X0Y0_X1Y0, AC_TRACKED_PA_SC_AA_MASK_X0Y0_X1Y0, sample_mask,
+-                                 sample_mask);
++      gfx11_opt_set_context_reg2(R_028C38_PA_SC_AA_MASK_X0Y0_X1Y0, AC_TRACKED_PA_SC_AA_MASK_X0Y0_X1Y0, sample_mask_x0y0,
++                                 sample_mask_x0y1);
+       gfx11_opt_set_context_reg(R_028BE0_PA_SC_AA_CONFIG, AC_TRACKED_PA_SC_AA_CONFIG, pa_sc_aa_config);
+       gfx11_opt_set_context_reg(
+          R_028A48_PA_SC_MODE_CNTL_0, AC_TRACKED_PA_SC_MODE_CNTL_0,
+@@ -13831,8 +14267,8 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
+          gfx11_opt_set_context_reg(R_028040_DB_Z_INFO, AC_TRACKED_DB_Z_INFO, gfx11_null_db_z_info);
+       gfx11_end_packed_context_regs();
+    } else {
+-      radeon_opt_set_context_reg2(R_028C38_PA_SC_AA_MASK_X0Y0_X1Y0, AC_TRACKED_PA_SC_AA_MASK_X0Y0_X1Y0, sample_mask,
+-                                  sample_mask);
++      radeon_opt_set_context_reg2(R_028C38_PA_SC_AA_MASK_X0Y0_X1Y0, AC_TRACKED_PA_SC_AA_MASK_X0Y0_X1Y0, sample_mask_x0y0,
++                                  sample_mask_x0y1);
+       radeon_opt_set_context_reg(R_028BE0_PA_SC_AA_CONFIG, AC_TRACKED_PA_SC_AA_CONFIG, pa_sc_aa_config);
+       radeon_opt_set_context_reg(
+          R_028A48_PA_SC_MODE_CNTL_0, AC_TRACKED_PA_SC_MODE_CNTL_0,
+@@ -14450,6 +14886,9 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
  
     ASSERTED const unsigned cdw_max = radeon_check_space(device->ws, cs->b, 4096 + 128 * (drawCount - 1));
  
@@ -1746,7 +2120,7 @@ index 6abb751..548abcb 100644
     if (likely(!info->indirect_va)) {
        /* GFX6-GFX7 treat instance_count==0 as instance_count==1. There is
         * no workaround for indirect draws, but we can at least skip
-@@ -14466,6 +14901,9 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
+@@ -14466,6 +14905,9 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
           return false;
     }
  
@@ -1756,7 +2130,7 @@ index 6abb751..548abcb 100644
     if (!info->indexed && pdev->info.gfx_level >= GFX7) {
        /* On GFX7 and later, non-indexed draws overwrite VGT_INDEX_TYPE,
         * so the state must be re-emitted before the next indexed
-@@ -14484,19 +14922,19 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
+@@ -14484,19 +14926,19 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
      * to draw before prefetches because we want to start fetching indices before shaders. The idea
      * is to minimize the time when the CUs are idle.
      */
@@ -1780,7 +2154,7 @@ index 6abb751..548abcb 100644
  
     /* A graphics draw consumes this flush, so the PWS acquire point may defer to PRE_DEPTH. DGC is
      * excluded because the pending flush also makes the generated commands visible to the CP, which
-@@ -14508,7 +14946,7 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
+@@ -14508,7 +14950,7 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
     /* <-- CUs are idle here if shaders are synchronized. */
  
     /* Only prefetch the vertex shader in order to start the draw as soon as possible. */
@@ -1789,7 +2163,7 @@ index 6abb751..548abcb 100644
  
     if (device->sqtt.bo && !dgc)
        radv_describe_draw(cmd_buffer, *info, false);
-@@ -14525,6 +14963,7 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
+@@ -14525,6 +14967,7 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
     }
     assert(cs->b->cdw <= cdw_max);
  
@@ -1797,7 +2171,7 @@ index 6abb751..548abcb 100644
     return true;
  }
  
-@@ -14535,12 +14974,17 @@ radv_before_taskmesh_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_
+@@ -14535,12 +14978,17 @@ radv_before_taskmesh_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_
     const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
     struct radv_cmd_stream *cs = cmd_buffer->cs;
  
@@ -1815,7 +2189,7 @@ index 6abb751..548abcb 100644
     if (cmd_buffer->state.dirty & RADV_CMD_DIRTY_GRAPHICS_SHADERS) {
        radv_bind_graphics_shaders(cmd_buffer);
     }
-@@ -14557,11 +15001,13 @@ radv_before_taskmesh_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_
+@@ -14557,11 +15005,13 @@ radv_before_taskmesh_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_
     ASSERTED const unsigned cdw_max = radeon_check_space(device->ws, cs->b, 4096);
     ASSERTED const unsigned ace_cdw_max = !ace_cs ? 0 : radeon_check_space(device->ws, ace_cs->b, 4096);
  
@@ -1830,7 +2204,7 @@ index 6abb751..548abcb 100644
     if (descriptors_state->dirty) {
        radv_flush_descriptors(cmd_buffer, stages, VK_PIPELINE_BIND_POINT_GRAPHICS);
        descriptors_state->dirty = 0;
-@@ -14580,18 +15026,24 @@ radv_before_taskmesh_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_
+@@ -14580,18 +15030,24 @@ radv_before_taskmesh_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_
     const VkShaderStageFlags pc_stages = radv_must_flush_constants(cmd_buffer, stages, VK_PIPELINE_BIND_POINT_GRAPHICS);
     if (pc_stages)
        radv_flush_constants(cmd_buffer, pc_stages, VK_PIPELINE_BIND_POINT_GRAPHICS);
@@ -1857,7 +2231,7 @@ index 6abb751..548abcb 100644
  
     /* The mesh shader reaches the fragment/depth stage, so PRE_DEPTH deferral is legal here. DGC is
      * excluded because the pending flush also makes the generated commands visible to the CP, which
-@@ -14627,6 +15079,7 @@ radv_before_taskmesh_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_
+@@ -14627,6 +15083,7 @@ radv_before_taskmesh_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_
  
     cmd_buffer->state.last_index_type = -1;
  
@@ -1865,7 +2239,7 @@ index 6abb751..548abcb 100644
     return true;
  }
  
-@@ -14639,7 +15092,9 @@ radv_after_draw(struct radv_cmd_buffer *cmd_buffer)
+@@ -14639,7 +15096,9 @@ radv_after_draw(struct radv_cmd_buffer *cmd_buffer)
     /* Start prefetches after the draw has been started. Both will run in parallel, but starting the
      * draw first is more important.
      */
@@ -1875,7 +2249,7 @@ index 6abb751..548abcb 100644
  
     /* Workaround for a VGT hang when streamout is enabled.
      * It must be done after drawing.
-@@ -14650,6 +15105,8 @@ radv_after_draw(struct radv_cmd_buffer *cmd_buffer)
+@@ -14650,6 +15109,8 @@ radv_after_draw(struct radv_cmd_buffer *cmd_buffer)
  
     if (device->debug_after_draw)
        radv_cmd_buffer_debug_after_draw(cmd_buffer, AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS);
@@ -1884,7 +2258,7 @@ index 6abb751..548abcb 100644
  }
  
  VKAPI_ATTR void VKAPI_CALL
-@@ -15106,6 +15563,7 @@ radv_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer, VkBool32 isPr
+@@ -15106,6 +15567,7 @@ radv_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer, VkBool32 isPr
     VK_FROM_HANDLE(radv_indirect_command_layout, layout, pGeneratedCommandsInfo->indirectCommandsLayout);
     VK_FROM_HANDLE(radv_indirect_execution_set, ies, pGeneratedCommandsInfo->indirectExecutionSet);
     VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
@@ -1892,7 +2266,7 @@ index 6abb751..548abcb 100644
     const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
     const struct radv_physical_device *pdev = radv_device_physical(device);
     const bool use_predication = radv_use_dgc_predication(cmd_buffer, pGeneratedCommandsInfo);
-@@ -15610,18 +16068,21 @@ radv_before_dispatch(struct radv_cmd_buffer *cmd_buffer, struct radv_compute_pip
+@@ -15610,18 +16072,21 @@ radv_before_dispatch(struct radv_cmd_buffer *cmd_buffer, struct radv_compute_pip
     const bool pipeline_is_dirty = !!(cmd_buffer->state.dirty & RADV_CMD_DIRTY_COMPUTE_PIPELINE);
     const struct radv_shader *compute_shader = cmd_buffer->state.shaders[MESA_SHADER_COMPUTE];
  
@@ -1917,7 +2291,7 @@ index 6abb751..548abcb 100644
  
     if (cs == cmd_buffer->cs)
        radv_emit_cache_flush(cmd_buffer, false);
-@@ -15642,6 +16103,8 @@ radv_before_dispatch(struct radv_cmd_buffer *cmd_buffer, struct radv_compute_pip
+@@ -15642,6 +16107,8 @@ radv_before_dispatch(struct radv_cmd_buffer *cmd_buffer, struct radv_compute_pip
        cmd_buffer->push_constant_stages |= RADV_RT_STAGE_BITS;
        cmd_buffer->state.dirty |= RADV_CMD_DIRTY_RAY_TRACING_PIPELINE;
     }
@@ -1926,7 +2300,7 @@ index 6abb751..548abcb 100644
  }
  
  static void
-@@ -15655,8 +16118,11 @@ radv_after_dispatch(struct radv_cmd_buffer *cmd_buffer)
+@@ -15655,8 +16122,11 @@ radv_after_dispatch(struct radv_cmd_buffer *cmd_buffer)
     /* Start prefetches after the dispatch has been started. Both will run in parallel, but
      * starting the dispatch first is more important.
      */
@@ -1939,7 +2313,7 @@ index 6abb751..548abcb 100644
  
     if (device->debug_after_draw)
        radv_cmd_buffer_debug_after_draw(cmd_buffer, AC_BARRIER_SYNC_CS);
-@@ -15674,6 +16140,9 @@ radv_compute_dispatch(struct radv_cmd_buffer *cmd_buffer, const struct radv_disp
+@@ -15674,6 +16144,9 @@ radv_compute_dispatch(struct radv_cmd_buffer *cmd_buffer, const struct radv_disp
     radv_before_dispatch(cmd_buffer, compute_pipeline, info, &params);
     radv_emit_dispatch_packets(cmd_buffer, compute_shader, info, &params);
     radv_after_dispatch(cmd_buffer);
@@ -1949,7 +2323,7 @@ index 6abb751..548abcb 100644
  }
  
  static void
-@@ -15965,6 +16434,7 @@ radv_trace_rays(struct radv_cmd_buffer *cmd_buffer, VkTraceRaysIndirectCommand2K
+@@ -15965,6 +16438,7 @@ radv_trace_rays(struct radv_cmd_buffer *cmd_buffer, VkTraceRaysIndirectCommand2K
     radv_before_trace_rays(cmd_buffer, rt_pipeline, &info, &params);
     radv_emit_dispatch_packets(cmd_buffer, rt_prolog, &info, &params);
     radv_after_trace_rays(cmd_buffer);
@@ -1957,7 +2331,7 @@ index 6abb751..548abcb 100644
  
     radv_resume_conditional_rendering(cmd_buffer);
  }
-@@ -16489,8 +16959,8 @@ radv_handle_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_ima
+@@ -16489,8 +16963,8 @@ radv_handle_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_ima
     radv_utrace_end_image_transition(cmd_buffer);
  }
  
@@ -1968,7 +2342,7 @@ index 6abb751..548abcb 100644
  {
     struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
     const struct radv_physical_device *pdev = radv_device_physical(device);
-@@ -16530,12 +17000,21 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
+@@ -16530,12 +17004,21 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
                              cmd_buffer->state.flush_bits, &cmd_buffer->state.rgp_flush_bits, pws_acquire_point,
                              cmd_buffer->eop_bug_va);
  
@@ -1990,7 +2364,7 @@ index 6abb751..548abcb 100644
     /* Clear the caches that have been flushed to avoid syncing too much
      * when there is some pending active queries.
      */
-@@ -16552,6 +17031,23 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
+@@ -16552,6 +17035,23 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
     radv_describe_barrier_end_delayed(cmd_buffer);
  }
  
@@ -2014,7 +2388,7 @@ index 6abb751..548abcb 100644
  static enum ac_barrier_flags
  radv_get_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2 src_stage_mask,
                            VkAccessFlags2 src_access_mask, const struct radv_image *image,
-@@ -16732,6 +17228,7 @@ VKAPI_ATTR void VKAPI_CALL
+@@ -16732,6 +17232,7 @@ VKAPI_ATTR void VKAPI_CALL
  radv_CmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo *pDependencyInfo)
  {
     VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
@@ -2022,7 +2396,7 @@ index 6abb751..548abcb 100644
     enum rgp_barrier_reason barrier_reason;
  
     if (cmd_buffer->vk.runtime_rp_barrier) {
-@@ -17553,6 +18050,9 @@ radv_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer, const VkMemoryMark
+@@ -17553,6 +18054,9 @@ radv_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer, const VkMemoryMark
        return;
     }
  
@@ -2032,7 +2406,7 @@ index 6abb751..548abcb 100644
     radv_emit_cache_flush(cmd_buffer, false);
  
     ASSERTED unsigned cdw_max = radeon_check_space(device->ws, cs->b, 12);
-@@ -17569,6 +18069,106 @@ radv_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer, const VkMemoryMark
+@@ -17569,6 +18073,120 @@ radv_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer, const VkMemoryMark
     assert(cs->b->cdw <= cdw_max);
  }
  
@@ -2105,6 +2479,20 @@ index 6abb751..548abcb 100644
 +   return VK_SUCCESS;
 +}
 +
++/* The console's PA_SC_AA_MASK as the title writes it: 16 samples for each pixel of a 2x2 quad, the
++ * pixel at (x & 1) + 2 * (y & 1) in bits 16 * pixel. It is ANDed with the dynamic sample mask, which
++ * fills every pixel's field alike, and holds until it is set again or the command buffer begins. */
++void VKAPI_CALL
++radv_CmdSetQuadMaskPENGVIN(VkCommandBuffer commandBuffer, uint64_t sampleMask)
++{
++   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
++
++   if (cmd_buffer->state.um_quad_hidden == ~sampleMask)
++      return;
++   cmd_buffer->state.um_quad_hidden = ~sampleMask;
++   cmd_buffer->state.dirty |= RADV_CMD_DIRTY_MSAA_STATE;
++}
++
 +VkResult
 +radv_um_write_timestamp(struct radv_cmd_buffer *cmd_buffer, const VkUmTimestampTagRADV *tag)
 +{
@@ -2140,7 +2528,7 @@ index 6abb751..548abcb 100644
  VKAPI_ATTR void VKAPI_CALL
  radv_CmdBindDescriptorBuffersEXT(VkCommandBuffer commandBuffer, uint32_t bufferCount,
 diff --git a/src/amd/vulkan/radv_cmd_buffer.h b/src/amd/vulkan/radv_cmd_buffer.h
-index 5d2ebc6..a71a319 100644
+index 5d2ebc6..7289857 100644
 --- a/src/amd/vulkan/radv_cmd_buffer.h
 +++ b/src/amd/vulkan/radv_cmd_buffer.h
 @@ -11,6 +11,7 @@
@@ -2151,7 +2539,19 @@ index 5d2ebc6..a71a319 100644
  #include "ac_barrier.h"
  #include "ac_cmdbuf.h"
  #include "ac_vcn.h"
-@@ -347,6 +348,8 @@ struct radv_cmd_state {
+@@ -299,6 +300,11 @@ struct radv_cmd_state {
+    uint64_t dirty;
+    uint64_t dirty_dynamic;
+ 
++   /* vkCmdSetQuadMaskPENGVIN's samples, inverted so that a zeroed state hides none: bits 0-31 clear
++    * PA_SC_AA_MASK_X0Y0_X1Y0, bits 32-63 PA_SC_AA_MASK_X0Y1_X1Y1. radv_reset_cmd_buffer zeroes it with
++    * the rest of the state, and vkBeginCommandBuffer resets a used command buffer, so a recording starts with none. */
++   uint64_t um_quad_hidden;
++
+    VkShaderStageFlags active_stages;
+    struct radv_shader *shaders[MESA_VULKAN_SHADER_STAGES];
+    struct radv_shader_object *shader_objs[MESA_VULKAN_SHADER_STAGES];
+@@ -347,6 +353,8 @@ struct radv_cmd_state {
  
     /* Whether any images that are not L2 coherent are dirty from the CB. */
     bool rb_noncoherent_dirty;
@@ -2160,7 +2560,7 @@ index 5d2ebc6..a71a319 100644
  
     /* Inheritance info. */
     VkQueryPipelineStatisticFlags inherited_pipeline_statistics;
-@@ -474,6 +477,8 @@ struct radv_cmd_buffer_queue_state {
+@@ -474,6 +482,8 @@ struct radv_cmd_buffer_queue_state {
  struct radv_cmd_buffer {
     struct vk_command_buffer vk;
  
@@ -2169,7 +2569,7 @@ index 5d2ebc6..a71a319 100644
     struct {
        struct u_trace *trace;
        uint32_t last_cdw;
-@@ -487,6 +492,9 @@ struct radv_cmd_buffer {
+@@ -487,6 +497,9 @@ struct radv_cmd_buffer {
  
     uint8_t push_constants[MAX_PUSH_CONSTANTS_SIZE];
     VkShaderStageFlags push_constant_stages;
@@ -2179,7 +2579,7 @@ index 5d2ebc6..a71a319 100644
  
     struct radv_descriptor_state descriptors[MAX_BIND_POINTS];
  
-@@ -783,6 +791,7 @@ uint32_t radv_init_fmask(struct radv_cmd_buffer *cmd_buffer, struct radv_image *
+@@ -783,6 +796,7 @@ uint32_t radv_init_fmask(struct radv_cmd_buffer *cmd_buffer, struct radv_image *
  uint32_t radv_init_display_dcc(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, uint32_t value);
  
  void radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed);
@@ -2187,12 +2587,13 @@ index 5d2ebc6..a71a319 100644
  
  void radv_emit_set_predication_state(struct radv_cmd_buffer *cmd_buffer, bool draw_visible, unsigned pred_op,
                                       uint64_t va);
-@@ -791,6 +800,9 @@ void radv_begin_conditional_rendering(struct radv_cmd_buffer *cmd_buffer, uint64
+@@ -791,6 +805,10 @@ void radv_begin_conditional_rendering(struct radv_cmd_buffer *cmd_buffer, uint64
  
  void radv_end_conditional_rendering(struct radv_cmd_buffer *cmd_buffer);
  
 +VkResult radv_um_wait_memory(struct radv_cmd_buffer *cmd_buffer, const VkUmWaitTagRADV *wait);
 +VkResult radv_um_write_timestamp(struct radv_cmd_buffer *cmd_buffer, const VkUmTimestampTagRADV *tag);
++void VKAPI_CALL radv_CmdSetQuadMaskPENGVIN(VkCommandBuffer commandBuffer, uint64_t sampleMask);
 +
  struct radv_vbo_info {
     uint64_t va;
@@ -2267,7 +2668,7 @@ index da2a20c..e085368 100644
  VKAPI_ATTR VkResult VKAPI_CALL
  radv_GetMemoryFdPropertiesKHR(VkDevice _device, VkExternalMemoryHandleTypeFlagBits handleType, int fd,
 diff --git a/src/amd/vulkan/radv_device_memory.c b/src/amd/vulkan/radv_device_memory.c
-index dcc1717..dedfd7e 100644
+index dcc1717..30628c7 100644
 --- a/src/amd/vulkan/radv_device_memory.c
 +++ b/src/amd/vulkan/radv_device_memory.c
 @@ -13,8 +13,11 @@
@@ -2482,6 +2883,7 @@ index dcc1717..dedfd7e 100644
 +      {"vkCmdBeginStampsPENGVIN", (PFN_vkVoidFunction)radv_CmdBeginStampsPENGVIN},
 +      {"vkCmdTagPENGVIN", (PFN_vkVoidFunction)radv_CmdTagPENGVIN},
 +      {"vkCmdEndStampsPENGVIN", (PFN_vkVoidFunction)radv_CmdEndStampsPENGVIN},
++      {"vkCmdSetQuadMaskPENGVIN", (PFN_vkVoidFunction)radv_CmdSetQuadMaskPENGVIN},
 +   };
 +
 +   if (pName && strstr(pName, "PENGVIN")) {
@@ -2546,7 +2948,7 @@ index dcc1717..dedfd7e 100644
  VKAPI_ATTR VkResult VKAPI_CALL
  radv_MapMemory2(VkDevice _device, const VkMemoryMapInfo *pMemoryMapInfo, void **ppData)
  {
-@@ -335,7 +587,7 @@ VKAPI_ATTR uint64_t VKAPI_CALL
+@@ -335,7 +588,7 @@ VKAPI_ATTR uint64_t VKAPI_CALL
  radv_GetDeviceMemoryOpaqueCaptureAddress(VkDevice device, const VkDeviceMemoryOpaqueCaptureAddressInfo *pInfo)
  {
     VK_FROM_HANDLE(radv_device_memory, mem, pInfo->memory);
@@ -2591,10 +2993,10 @@ index 91eaeec..f6fc79f 100644
              if (status)
 diff --git a/src/amd/vulkan/radv_pengvin_probe.c b/src/amd/vulkan/radv_pengvin_probe.c
 new file mode 100644
-index 0000000..30ee0c3
+index 0000000..d33239f
 --- /dev/null
 +++ b/src/amd/vulkan/radv_pengvin_probe.c
-@@ -0,0 +1,606 @@
+@@ -0,0 +1,686 @@
 +/*
 + * Copyright © 2026 PengVIn
 + *
@@ -2614,6 +3016,7 @@ index 0000000..30ee0c3
 +#include "radv_pipeline.h"
 +#include "radv_query.h"
 +#include "radv_shader_object.h"
++#include "radv_shader.h"
 +#include "sid.h"
 +
 +#include "ac_cmdbuf_cp.h"
@@ -2632,13 +3035,20 @@ index 0000000..30ee0c3
 +VKAPI_ATTR VkResult VKAPI_CALL
 +radv_SetProbeHooksPENGVIN(VkDevice device, const struct pv_hooks *hooks)
 +{
-+   (void)device;
++   VK_FROM_HANDLE(radv_device, dev, device);
 +   if (!hooks) {
 +      __atomic_store_n(&radv_pv_hooks, NULL, __ATOMIC_RELEASE);
 +      return VK_SUCCESS;
 +   }
 +   if (hooks->schema != PV_SCHEMA || !hooks->fact || !hooks->state || !hooks->room || !hooks->deep || !hooks->origin)
 +      return VK_ERROR_INCOMPATIBLE_DRIVER;
++   const struct radeon_info *info = &radv_device_physical(dev)->info;
++   const uint64_t silicon[PV_FACT_SILICON_FIELDS] = {
++      info->num_cu, info->compiler_info.num_simd_per_compute_unit, info->compiler_info.max_waves_per_simd,
++      info->max_gpu_freq_mhz, info->memory_bandwidth_gbps, info->pcie_bandwidth_mbps, info->memory_bus_width,
++      info->gfx_level == GFX12,
++   };
++   pv_fact(hooks, PV_FACT_SILICON, silicon, ARRAY_SIZE(silicon));
 +   radv_pv_stored = *hooks;
 +   __atomic_store_n(&radv_pv_hooks, &radv_pv_stored, __ATOMIC_RELEASE);
 +   return VK_SUCCESS;
@@ -2649,13 +3059,14 @@ index 0000000..30ee0c3
 +   unsigned select;
 +   unsigned at;
 +   unsigned room;
++   unsigned bank;
 +};
 +
 +static const struct radv_pv_counter radv_pv_gfx12[] = {
 +   {TCP, 9, PV_CARD_L0_REQUESTS, PV_CARD_L0_REQUESTS_ROOM},
 +   {TCP, 17, PV_CARD_L0_MISSES, PV_CARD_L0_MISSES_ROOM},
-+   {GL2C, 3, PV_CARD_L2_REQUESTS, PV_CARD_L2_REQUESTS_ROOM},
-+   {GL2C, 42, PV_CARD_L2_MISSES, PV_CARD_L2_MISSES_ROOM},
++   {GL2C, 3, PV_CARD_L2_REQUESTS, PV_CARD_L2_REQUESTS_ROOM, 1},
++   {GL2C, 42, PV_CARD_L2_MISSES, PV_CARD_L2_MISSES_ROOM, 1},
 +   {CPF, 24, PV_CARD_BUSY, PV_CARD_BUSY_ROOM},
 +   {SPI, 2, PV_CARD_PRE_RASTER_BUSY, PV_CARD_PRE_RASTER_BUSY_ROOM},
 +   {SPI, 57, PV_CARD_PIXEL_BUSY_0, PV_CARD_PIXEL_BUSY_0_ROOM},
@@ -2663,6 +3074,31 @@ index 0000000..30ee0c3
 +   {SPI, 59, PV_CARD_PIXEL_BUSY_2, PV_CARD_PIXEL_BUSY_2_ROOM},
 +   {SPI, 60, PV_CARD_PIXEL_BUSY_3, PV_CARD_PIXEL_BUSY_3_ROOM},
 +   {SPI, 38, PV_CARD_COMPUTE_BUSY, PV_CARD_COMPUTE_BUSY_ROOM},
++   {SQ, 0x13, PV_CARD_WAVES, PV_CARD_WAVES_ROOM},
++   {SQ_WGP, 0x32, PV_CARD_VALU, PV_CARD_VALU_ROOM},
++   {SQ_WGP, 0x2e, PV_CARD_SALU, PV_CARD_SALU_ROOM},
++   {SQ_WGP, 0x63, PV_CARD_VALUCYCLES, PV_CARD_VALUCYCLES_ROOM},
++   {SQ_WGP, 0x36, PV_CARD_VMEMLOADS, PV_CARD_VMEMLOADS_ROOM},
++   {SQ_WGP, 0x37, PV_CARD_VMEMSTORES, PV_CARD_VMEMSTORES_ROOM},
++   {SQ_WGP, 0x2f, PV_CARD_SMEM, PV_CARD_SMEM_ROOM},
++   {SQ_WGP, 0x2d, PV_CARD_LDS, PV_CARD_LDS_ROOM},
++   {GL2C, 0x92, PV_CARD_READS32, PV_CARD_READS32_ROOM, 2},
++   {GL2C, 0x93, PV_CARD_READS64, PV_CARD_READS64_ROOM, 2},
++   {GL2C, 0x94, PV_CARD_READS128, PV_CARD_READS128_ROOM, 2},
++   {GL2C, 0x95, PV_CARD_READS256, PV_CARD_READS256_ROOM, 2},
++   {GL2C, 0x6c, PV_CARD_WRITES, PV_CARD_WRITES_ROOM, 1},
++   {GL2C, 0x72, PV_CARD_WRITES64, PV_CARD_WRITES64_ROOM, 3},
++   {SQ, 0x14, PV_CARD_WAVES32, PV_CARD_WAVES32_ROOM},
++   {SQ, 0x15, PV_CARD_WAVES64, PV_CARD_WAVES64_ROOM},
++   {SQ, 0x16, PV_CARD_ITEMS, PV_CARD_ITEMS_ROOM},
++   {SQ, 0x10, PV_CARD_WAVECYCLES, PV_CARD_WAVECYCLES_ROOM},
++   {SQ, 0x0e, PV_CARD_SQCYCLES, PV_CARD_SQCYCLES_ROOM},
++   {SQ, 0x0f, PV_CARD_SQBUSY, PV_CARD_SQBUSY_ROOM},
++   {SQ_WGP, 0xb3, PV_CARD_VALUITEMS, PV_CARD_VALUITEMS_ROOM},
++   {GL2C, 0x8c, PV_CARD_READS, PV_CARD_READS_ROOM, 1},
++   {GL2C, 0x71, PV_CARD_WRITES32, PV_CARD_WRITES32_ROOM, 3},
++   {GL2C, 0x73, PV_CARD_WRITES128, PV_CARD_WRITES128_ROOM, 3},
++   {GL2C, 0x74, PV_CARD_WRITES256, PV_CARD_WRITES256_ROOM, 3},
 +};
 +
 +struct radv_pv_shape {
@@ -2727,6 +3163,7 @@ index 0000000..30ee0c3
 +   unsigned selects[ARRAY_SIZE(radv_pv_gfx12)];
 +   bool done[ARRAY_SIZE(radv_pv_gfx12)] = {0};
 +
++   uint64_t mask = 0;
 +   pv->card_dwords = 16;
 +   radeon_check_space(device->ws, cs->b, 512);
 +   radv_pc_wait_idle(cmd_buffer);
@@ -2746,12 +3183,24 @@ index 0000000..30ee0c3
 +         if (radv_pv_gfx12[same].block != radv_pv_gfx12[at].block)
 +            continue;
 +         done[same] = true;
-+         if (count < block->b->b->num_counters)
++         const unsigned bank = radv_pv_gfx12[same].bank;
++         if ((!bank || bank == pv->deep) && count < (radv_pv_gfx12[at].block == SQ_WGP ? 8 : block->b->b->num_counters)) {
 +            selects[count++] = radv_pv_gfx12[same].select;
++            mask |= BITFIELD64_BIT(same);
++         }
 +      }
-+      radv_emit_select(cmd_buffer, block, count, selects);
++      if (radv_pv_gfx12[at].block == SQ_WGP) {
++         unsigned paired[16] = {0};
++         for (unsigned i = 0; i < count; ++i)
++            paired[2 * i] = selects[i];
++         radv_emit_select(cmd_buffer, block, 2 * count, paired);
++      } else {
++         radv_emit_select(cmd_buffer, block, count, selects);
++      }
 +      pv->card_dwords += radv_pv_reach(radv_pv_shape(pdev, block)) * (3 + 6 * count);
 +   }
++   const uint64_t fields[PV_FACT_BANKS_FIELDS] = {pv->list, mask};
++   pv_fact(radv_pv_get(), PV_FACT_BANKS, fields, ARRAY_SIZE(fields));
 +   pv->counting = true;
 +}
 +
@@ -2763,7 +3212,7 @@ index 0000000..30ee0c3
 +   struct radv_cmd_stream *cs = cmd_buffer->cs;
 +   bool done[ARRAY_SIZE(radv_pv_gfx12)] = {0};
 +
-+   radeon_check_space(device->ws, cs->b, cmd_buffer->pv.card_dwords + 320);
++   radeon_check_space(device->ws, cs->b, cmd_buffer->pv.card_dwords + 320 + 16 * pdev->info.max_se);
 +   {
 +      radeon_begin(cs);
 +      radeon_event_write(V_028A90_PERFCOUNTER_SAMPLE);
@@ -2778,6 +3227,7 @@ index 0000000..30ee0c3
 +                             S_036020_PERFMON_STATE(V_036020_CP_PERFMON_STATE_STOP_COUNTING) | S_036020_PERFMON_SAMPLE_ENABLE(1));
 +      radeon_end();
 +   }
++   radv_gfx12_emit_sq_sync_wa(cmd_buffer, true);
 +   for (unsigned at = 0; at < ARRAY_SIZE(radv_pv_gfx12); at++) {
 +      struct ac_pc_block *block = radv_pv_block(pdev, at);
 +      if (done[at] || !block)
@@ -2790,14 +3240,16 @@ index 0000000..30ee0c3
 +         if (radv_pv_gfx12[same].block != radv_pv_gfx12[at].block)
 +            continue;
 +         done[same] = true;
-+         if (count < regs->num_counters)
++         const unsigned bank = radv_pv_gfx12[same].bank;
++         if ((!bank || bank == cmd_buffer->pv.deep) && count < (radv_pv_gfx12[at].block == SQ_WGP ? 8 : regs->num_counters))
 +            counters[count++] = same;
 +      }
 +      unsigned reached = 0;
 +      for (unsigned engine = 0; engine < MAX2(shape.engines, 1); engine++) {
 +         for (unsigned array = 0; array < MAX2(shape.arrays, 1); array++) {
 +            for (unsigned instance = 0; instance < shape.instances; instance++, reached++) {
-+               radv_pv_index(cs, shape.engines ? (int)engine : -1, shape.arrays ? (int)array : -1, instance);
++               const unsigned index = radv_pv_gfx12[at].block == SQ_WGP ? ((instance / 4) << 5) | ((instance % 4) << 2) : instance;
++               radv_pv_index(cs, shape.engines ? (int)engine : -1, shape.arrays ? (int)array : -1, index);
 +               for (unsigned k = 0; k < count; k++) {
 +                  const unsigned reg = regs->counters ? regs->counters[k] : regs->counter0_lo + 8 * k;
 +                  ac_emit_cp_copy_data(cs->b, COPY_DATA_PERF, COPY_DATA_TC_L2, reg >> 2,
@@ -2832,13 +3284,14 @@ index 0000000..30ee0c3
 +   const struct radv_physical_device *pdev = radv_device_physical(device);
 +   struct radv_cmd_stream *cs = cmd_buffer->cs;
 +
-+   radeon_check_space(device->ws, cs->b, 256);
++   radeon_check_space(device->ws, cs->b, 256 + 16 * pdev->info.max_se);
 +   radv_pc_wait_idle(cmd_buffer);
 +   radv_pv_index(cs, -1, -1, -1);
 +   ac_emit_cp_update_windowed_counters(cs->b, &pdev->info, cs->hw_ip, false);
 +   radeon_begin(cs);
 +   radeon_set_uconfig_reg(R_036020_CP_PERFMON_CNTL, S_036020_PERFMON_STATE(V_036020_CP_PERFMON_STATE_DISABLE_AND_RESET));
 +   radeon_end();
++   radv_gfx12_emit_sq_sync_wa(cmd_buffer, false);
 +   ac_emit_cp_spi_config_cntl(cs->b, pdev->info.gfx_level, false);
 +   ac_emit_cp_inhibit_clockgating(cs->b, pdev->info.gfx_level, false);
 +   cmd_buffer->pv.counting = false;
@@ -2876,8 +3329,11 @@ index 0000000..30ee0c3
 +   struct radv_cmd_stream *cs = cmd_buffer->cs;
 +   const bool deep = cmd_buffer->pv.deep && (cs->hw_ip == AMD_IP_GFX || cs->hw_ip == AMD_IP_COMPUTE);
 +
-+   if (deep)
++   if (deep) {
++      radeon_check_space(device->ws, cs->b, 28);
++      radv_write_timestamp(cmd_buffer, va + 8ull * PV_DEEP_END, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
 +      radv_pv_deep(cmd_buffer, va);
++   }
 +   if (cs->hw_ip == AMD_IP_SDMA) {
 +      radeon_check_space(device->ws, cs->b, 3);
 +      ac_emit_sdma_write_timestamp(cs->b, pdev->info.sdma_ip_version, va);
@@ -2962,7 +3418,32 @@ index 0000000..30ee0c3
 +   if (pv->state && !memcmp(key, pv->key, sizeof(key)))
 +      return pv->state;
 +   memcpy(pv->key, key, sizeof(key));
-+   pv->state = hooks->state(hooks->user, key[0], &key[1], count);
++   const uint64_t state = hooks->state(hooks->user, key[0], &key[1], count);
++   pv->state = state & PV_STATE_MASK;
++   if (state >> 63) {
++      static const mesa_shader_stage stages[] = {
++         MESA_SHADER_VERTEX, MESA_SHADER_TESS_CTRL, MESA_SHADER_TESS_EVAL, MESA_SHADER_GEOMETRY,
++         MESA_SHADER_TASK, MESA_SHADER_MESH, MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE,
++      };
++      static const unsigned names[] = {
++         PV_STAGE_VERTEX, PV_STAGE_HULL, PV_STAGE_DOMAIN, PV_STAGE_GEOMETRY, PV_STAGE_AMPLIFICATION,
++         PV_STAGE_MESH, PV_STAGE_PIXEL, PV_STAGE_COMPUTE,
++      };
++      for (unsigned i = 0; i < ARRAY_SIZE(stages); i++) {
++         if (!count || (count == 1) != (stages[i] == MESA_SHADER_COMPUTE))
++            continue;
++         const struct radv_shader *shader = cmd_buffer->state.shaders[stages[i]];
++         if (!shader)
++            continue;
++         const struct ac_shader_config *cfg = &shader->config;
++         const uint64_t fields[PV_FACT_NATIVE_FIELDS] = {
++            pv->state, names[i], shader->info.wave_size, cfg->num_vgprs, cfg->num_sgprs,
++            cfg->spilled_vgprs, cfg->spilled_sgprs, cfg->scratch_bytes_per_wave, cfg->lds_size,
++            shader->exec_size, shader->max_waves,
++         };
++         pv_fact(hooks, PV_FACT_NATIVE, fields, ARRAY_SIZE(fields));
++      }
++   }
 +   return pv->state;
 +}
 +
@@ -3003,7 +3484,7 @@ index 0000000..30ee0c3
 +   if (!hooks)
 +      return;
 +   const uint64_t state = radv_pv_state(cmd_buffer, hooks, kind);
-+   if (!radv_pv_slot(cmd_buffer, hooks)) {
++   if (!pv->va || pv->unstamped || !radv_pv_slot(cmd_buffer, hooks)) {
 +      pv->unstamped++;
 +      return;
 +   }
@@ -3098,7 +3579,8 @@ index 0000000..30ee0c3
 +      const uint32_t take = MIN2(pv->packed_count - done, room);
 +      fields[PV_FACT_COMMANDS_LIST] = pv->list;
 +      fields[PV_FACT_COMMANDS_FIRST] = done;
-+      memcpy(&fields[PV_FACT_COMMANDS_FIELDS], words + done, take * sizeof(uint64_t));
++      if (take)
++         memcpy(&fields[PV_FACT_COMMANDS_FIELDS], words + done, take * sizeof(uint64_t));
 +      hooks->fact(hooks->user, code, fields, PV_FACT_COMMANDS_FIELDS + take);
 +      done += take;
 +   } while (done < pv->packed_count);
@@ -3151,14 +3633,14 @@ index 0000000..30ee0c3
 +   struct radv_pv_cmd *pv = &cmd_buffer->pv;
 +   pv->list = list;
 +   pv->deep = hooks->deep(hooks->user, list);
++   pv->on = true;
 +   if (!radv_pv_more(cmd_buffer, hooks))
 +      return;
-+   pv->on = true;
 +   if (pv->deep && cmd_buffer->cs->hw_ip != AMD_IP_SDMA) {
 +      cmd_buffer->state.flush_bits &= ~AC_BARRIER_PIPELINESTAT_STOP;
 +      cmd_buffer->state.flush_bits |= AC_BARRIER_PIPELINESTAT_START;
 +   }
-+   if (pv->deep && radv_pv_counts(cmd_buffer))
++   if (pv->deep && pv->deep != UINT32_MAX && radv_pv_counts(cmd_buffer))
 +      radv_pv_counters_begin(cmd_buffer);
 +   radv_pv_slot(cmd_buffer, hooks);
 +}
@@ -3299,7 +3781,7 @@ index 0000000..fdd7b4d
 +
 +#endif
 diff --git a/src/amd/vulkan/radv_perfcounter.c b/src/amd/vulkan/radv_perfcounter.c
-index 2a4971b..8c97140 100644
+index 2a4971b..c481037 100644
 --- a/src/amd/vulkan/radv_perfcounter.c
 +++ b/src/amd/vulkan/radv_perfcounter.c
 @@ -565,8 +565,8 @@ radv_emit_instance(struct radv_cmd_buffer *cmd_buffer, int se, int instance)
@@ -3322,11 +3804,20 @@ index 2a4971b..8c97140 100644
  radv_pc_wait_idle(struct radv_cmd_buffer *cmd_buffer)
  {
     struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+@@ -661,7 +661,7 @@ radv_pc_wait_idle(struct radv_cmd_buffer *cmd_buffer)
+  * Since the read can be ahead of the write, wrong perf counters results may be reported. The
+  * workaround is to wait for DISABLE_ME1PIPE3_PERF to bet set after sampling.
+  */
+-static void
++void
+ radv_gfx12_emit_sq_sync_wa(struct radv_cmd_buffer *cmd_buffer, bool disable)
+ {
+    const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
 diff --git a/src/amd/vulkan/radv_perfcounter.h b/src/amd/vulkan/radv_perfcounter.h
-index 08944ea..01997df 100644
+index 08944ea..2044357 100644
 --- a/src/amd/vulkan/radv_perfcounter.h
 +++ b/src/amd/vulkan/radv_perfcounter.h
-@@ -30,6 +30,13 @@ struct radv_pc_query_pool {
+@@ -30,6 +30,15 @@ struct radv_pc_query_pool {
  
  void radv_perfcounter_emit_shaders(struct radv_device *device, struct radv_cmd_stream *cs, unsigned shaders);
  
@@ -3334,6 +3825,8 @@ index 08944ea..01997df 100644
 +
 +void radv_emit_select(struct radv_cmd_buffer *cmd_buffer, struct ac_pc_block *block, unsigned count,
 +                      const unsigned *selectors);
++
++void radv_gfx12_emit_sq_sync_wa(struct radv_cmd_buffer *cmd_buffer, bool disable);
 +
 +void radv_pc_wait_idle(struct radv_cmd_buffer *cmd_buffer);
 +
@@ -3844,10 +4337,10 @@ index 80d23fa..887d705 100644
  }
 diff --git a/src/amd/vulkan/radv_um.h b/src/amd/vulkan/radv_um.h
 new file mode 100644
-index 0000000..f762400
+index 0000000..56b081f
 --- /dev/null
 +++ b/src/amd/vulkan/radv_um.h
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,154 @@
 +#ifndef RADV_UM_H
 +#define RADV_UM_H
 +
@@ -3955,6 +4448,11 @@ index 0000000..f762400
 +typedef VkResult(VKAPI_PTR *PFN_vkBindUnifiedMemoryPENGVIN)(VkDevice device, uint32_t bindCount,
 +                                                           const VkUnifiedMemoryBindPENGVIN *pBinds, uint32_t effect,
 +                                                           uint32_t *pFailedBind);
++
++/* The title's PA_SC_AA_MASK for the draws that follow in the command buffer (#1460 D35): bits 16 * pixel
++ * to 16 * pixel + 15 are the samples kept for the pixel at (x & 1) + 2 * (y & 1) of each 2x2 quad. ~0 keeps
++ * every sample. A driver without it answers NULL for the name. */
++typedef void(VKAPI_PTR *PFN_vkCmdSetQuadMaskPENGVIN)(VkCommandBuffer commandBuffer, uint64_t sampleMask);
 +
 +#define VK_MEMORY_ALIAS_SPACE_BIT_RADV 0x80000000u
 +#define VK_MEMORY_ALIAS_BVH64_BIT_RADV 0x10000000u
@@ -6861,7 +7359,7 @@ index ea78270..78cbe24 100644
     ws->base.dump_bo_log = radv_amdgpu_dump_bo_log;
     ws->base.bo_wait_for_idle = radv_amdgpu_bo_wait_for_idle;
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.h b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.h
-index 5458cf0..7d41a59 100644
+index 5458cf0..e4b2484 100644
 --- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.h
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.h
 @@ -28,8 +28,10 @@ struct radv_amdgpu_winsys_bo_log {
@@ -6875,7 +7373,7 @@ index 5458cf0..7d41a59 100644
  
     ac_drm_bo bo;
     uint32_t bo_handle;
-@@ -37,6 +39,31 @@ struct radv_amdgpu_winsys_bo {
+@@ -37,6 +39,41 @@ struct radv_amdgpu_winsys_bo {
     void *cpu_map;
  
     bool emulate_sparse_residency;
@@ -6884,6 +7382,16 @@ index 5458cf0..7d41a59 100644
 +   bool alias_above;
 +   amdgpu_va_handle va_handle_alias;
 +   bool imported; /* from a dma-buf or a user pointer (#755 P186b: why it is not always valid) */
++
++   /* An IB: the last kernel submission that ran it (context, IP, ring, sequence; 0 before any), whether a
++    * chain reached it, and why it may never go back to the IB cache (enum radv_amdgpu_ib_state, 0 when it
++    * may). All under ws->ib_cache.lock. */
++   uint32_t ib_ctx;
++   uint8_t ib_ip, ib_ring;
++   bool ib_chained;
++   uint8_t ib_keep_out;
++   uint64_t ib_seq;
++   uint64_t ib_epoch; /* ws->ib_cache.epoch when the record was made: a context handle is only valid within it */
 +
 +   int um_fd;
 +   bool um_listed;
@@ -6907,7 +7415,7 @@ index 5458cf0..7d41a59 100644
  };
  
  static inline struct radv_amdgpu_winsys_bo *
-@@ -46,5 +73,18 @@ radv_amdgpu_winsys_bo(struct radeon_winsys_bo *bo)
+@@ -46,5 +83,18 @@ radv_amdgpu_winsys_bo(struct radeon_winsys_bo *bo)
  }
  
  void radv_amdgpu_bo_init_functions(struct radv_amdgpu_winsys *ws);
@@ -6927,7 +7435,7 @@ index 5458cf0..7d41a59 100644
  
  #endif /* RADV_AMDGPU_BO_H */
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
-index 7c01a41..8832a58 100644
+index 7c01a41..128b1e5 100644
 --- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
 @@ -6,14 +6,20 @@
@@ -6983,7 +7491,7 @@ index 7c01a41..8832a58 100644
  
     /** Number of IBs to submit in the field ibs. */
     uint32_t number_of_ibs;
-@@ -174,6 +191,93 @@ radv_amdgpu_cs_free_annotation(struct hash_entry *entry)
+@@ -174,6 +191,245 @@ radv_amdgpu_cs_free_annotation(struct hash_entry *entry)
     free(entry->data);
  }
  
@@ -7023,8 +7531,13 @@ index 7c01a41..8832a58 100644
 +
 +   struct radeon_winsys_bo *bo = NULL;
 +   simple_mtx_lock(&ws->ib_cache.lock);
-+   if (ws->ib_cache.count[bucket] > 0)
++   if (ws->ib_cache.count[bucket] > 0) {
 +      bo = ws->ib_cache.bos[bucket][--ws->ib_cache.count[bucket]];
++      /* Every submission that ran it has ended: it starts over as a buffer never submitted. */
++      struct radv_amdgpu_winsys_bo *abo = radv_amdgpu_winsys_bo(bo);
++      abo->ib_seq = 0;
++      abo->ib_chained = false;
++   }
 +   simple_mtx_unlock(&ws->ib_cache.lock);
 +
 +   if (ws->alloc_tracker) {
@@ -7036,8 +7549,135 @@ index 7c01a41..8832a58 100644
 +   return bo;
 +}
 +
++enum radv_amdgpu_ib_put {
++   RADV_AMDGPU_IB_PUT_RESET,
++   RADV_AMDGPU_IB_PUT_SHRINK,
++};
++
++/* Where an IB buffer stands for the cache. Only RADV_AMDGPU_IB_ENDED may be kept; the last two are kept in
++ * the BO (ib_keep_out) for its life, since its later submissions cannot be told from the record. */
++enum radv_amdgpu_ib_state {
++   RADV_AMDGPU_IB_ENDED,        /* every submission that ran it seen ended, or none ever did and no chain reached it */
++   RADV_AMDGPU_IB_QUEUED,       /* its last submission, as a head or a preamble, has not been seen ended */
++   RADV_AMDGPU_IB_CHAINED,      /* reached by a chain, and not seen ended (or never seen submitted) */
++   RADV_AMDGPU_IB_SECOND_QUEUE, /* run by a second ring or context before its first submission was seen ended */
++   RADV_AMDGPU_IB_IB2,          /* run as an IB2 by another stream, whose submissions it does not know */
++   RADV_AMDGPU_IB_GANG,         /* run in a gang on another ring than the one whose sequence the kernel returned */
++   RADV_AMDGPU_IB_OLD_CONTEXT,  /* last submitted under a context that has since been freed */
++};
++
++static const char *const radv_amdgpu_ib_state_names[] = {
++   "ended", "still queued", "reached by a chain and still queued (or never seen submitted)",
++   "queued on a second ring or context", "run as an IB2", "run in a gang on another ring",
++   "last submitted under a context since freed",
++};
++
++/* The IB record of a BO, as read under ws->ib_cache.lock. */
++struct radv_amdgpu_ib_record {
++   uint32_t ctx;
++   uint8_t ip, ring, keep_out;
++   bool chained;
++   uint64_t seq;
++   uint64_t epoch;     /* the record's */
++   uint64_t ws_epoch;  /* ws->ib_cache.epoch when the record was read */
++};
++
++static struct radv_amdgpu_ib_record
++radv_amdgpu_ib_record_locked(const struct radv_amdgpu_winsys *ws, const struct radv_amdgpu_winsys_bo *bo)
++{
++   return (struct radv_amdgpu_ib_record){
++      .ctx = bo->ib_ctx, .ip = bo->ib_ip, .ring = bo->ib_ring, .keep_out = bo->ib_keep_out,
++      .chained = bo->ib_chained, .seq = bo->ib_seq, .epoch = bo->ib_epoch, .ws_epoch = ws->ib_cache.epoch,
++   };
++}
++
++/* The same record, read in the same epoch. */
++static bool
++radv_amdgpu_ib_record_same(const struct radv_amdgpu_ib_record *a, const struct radv_amdgpu_ib_record *b)
++{
++   return a->ctx == b->ctx && a->ip == b->ip && a->ring == b->ring && a->keep_out == b->keep_out &&
++          a->chained == b->chained && a->seq == b->seq && a->epoch == b->epoch && a->ws_epoch == b->ws_epoch;
++}
++
++/* Whether `ws->ib_cache.done_*` already says the submission (ctx, ip, ring, seq) has ended. Lock held. */
++static bool
++radv_amdgpu_ib_known_ended_locked(const struct radv_amdgpu_winsys *ws, uint32_t ctx, unsigned ip, unsigned ring,
++                                  uint64_t seq)
++{
++   return ip <= AMDGPU_HW_IP_NUM && ring < RADV_AMDGPU_IB_CACHE_RINGS && ws->ib_cache.done_ctx[ip][ring] == ctx &&
++          ws->ib_cache.done_seq[ip][ring] >= seq;
++}
++
 +static void
-+radv_amdgpu_cs_ib_cache_put(struct radv_amdgpu_winsys *ws, struct radeon_winsys_bo *_bo)
++radv_amdgpu_ib_note_ended_locked(struct radv_amdgpu_winsys *ws, uint32_t ctx, unsigned ip, unsigned ring, uint64_t seq)
++{
++   if (ip > AMDGPU_HW_IP_NUM || ring >= RADV_AMDGPU_IB_CACHE_RINGS)
++      return;
++   if (ws->ib_cache.done_ctx[ip][ring] != ctx || ws->ib_cache.done_seq[ip][ring] < seq) {
++      ws->ib_cache.done_ctx[ip][ring] = ctx;
++      ws->ib_cache.done_seq[ip][ring] = seq;
++   }
++}
++
++/* Whether the kernel says the submission has ended, asked without waiting; an error counts as not ended. */
++static bool
++radv_amdgpu_ib_fence_ended(struct radv_amdgpu_winsys *ws, uint32_t ctx, unsigned ip, unsigned ring, uint64_t seq)
++{
++   uint32_t expired = 0;
++   return !ac_drm_cs_query_fence_status(ws->dev, ctx, ip, 0, ring, seq, 0, 0, &expired) && expired;
++}
++
++/* Where `record` (a snapshot of a BO's IB record) stands; may ask the kernel, so call it without the lock. */
++static enum radv_amdgpu_ib_state
++radv_amdgpu_ib_state(struct radv_amdgpu_winsys *ws, const struct radv_amdgpu_ib_record *record)
++{
++   if (record->keep_out)
++      return record->keep_out;
++   const enum radv_amdgpu_ib_state pending = record->chained ? RADV_AMDGPU_IB_CHAINED : RADV_AMDGPU_IB_QUEUED;
++   if (!record->seq)
++      return record->chained ? pending : RADV_AMDGPU_IB_ENDED;
++   /* Its context's handle may name another context now: neither the table nor the kernel can say. */
++   if (record->epoch != record->ws_epoch)
++      return RADV_AMDGPU_IB_OLD_CONTEXT;
++
++   simple_mtx_lock(&ws->ib_cache.lock);
++   const bool same_epoch = ws->ib_cache.epoch == record->ws_epoch;
++   const bool known =
++      same_epoch && radv_amdgpu_ib_known_ended_locked(ws, record->ctx, record->ip, record->ring, record->seq);
++   simple_mtx_unlock(&ws->ib_cache.lock);
++   if (!same_epoch)
++      return RADV_AMDGPU_IB_OLD_CONTEXT;
++   if (known)
++      return RADV_AMDGPU_IB_ENDED;
++
++   /* The handle may be freed (and given to another context) while this asks: the answer is then discarded by the
++    * epoch check below and by the one in `put` before the buffer is kept, since the epoch rises before a free. */
++   if (!radv_amdgpu_ib_fence_ended(ws, record->ctx, record->ip, record->ring, record->seq))
++      return pending;
++
++   simple_mtx_lock(&ws->ib_cache.lock);
++   const bool still = ws->ib_cache.epoch == record->ws_epoch;
++   if (still)
++      radv_amdgpu_ib_note_ended_locked(ws, record->ctx, record->ip, record->ring, record->seq);
++   simple_mtx_unlock(&ws->ib_cache.lock);
++   return still ? RADV_AMDGPU_IB_ENDED : RADV_AMDGPU_IB_OLD_CONTEXT;
++}
++
++/* Sets why `bo` may never be kept (a no-op for a BO that is not a winsys IB). */
++static void
++radv_amdgpu_ib_keep_out(struct radv_amdgpu_winsys *ws, struct radeon_winsys_bo *_bo, enum radv_amdgpu_ib_state why)
++{
++   if (!_bo)
++      return;
++   struct radv_amdgpu_winsys_bo *bo = radv_amdgpu_winsys_bo(_bo);
++   simple_mtx_lock(&ws->ib_cache.lock);
++   if (!bo->ib_keep_out)
++      bo->ib_keep_out = why;
++   simple_mtx_unlock(&ws->ib_cache.lock);
++}
++
++static void
++radv_amdgpu_cs_ib_cache_put(struct radv_amdgpu_winsys *ws, struct radeon_winsys_bo *_bo, enum radv_amdgpu_ib_put why)
 +{
 +   if (!_bo)
 +      return;
@@ -7051,12 +7691,32 @@ index 7c01a41..8832a58 100644
 +       bo->bo_class == RADV_AMDGPU_BO_CLASS_CS_IB && bo->cpu_map != NULL &&
 +       bo->base.size >= min_size && bo->base.size <= max_size &&
 +       util_is_power_of_two_nonzero64(bo->base.size)) {
++      simple_mtx_lock(&ws->ib_cache.lock);
++      const struct radv_amdgpu_ib_record record = radv_amdgpu_ib_record_locked(ws, bo);
++      simple_mtx_unlock(&ws->ib_cache.lock);
++
++      const enum radv_amdgpu_ib_state state = radv_amdgpu_ib_state(ws, &record);
++      if (state != RADV_AMDGPU_IB_ENDED) {
++         /* A stream destroyed or reset while a submission may still run its buffer (a queue's preamble
++          * replaced by a bigger one, at once): the next stream must not write into it under that submission. */
++         static const char *const whys[] = {"reset", "shrunk"};
++         const uint64_t n = p_atomic_inc_return(&ws->ib_cache.not_kept[state]);
++         if (util_is_power_of_two_nonzero64(n))
++            fprintf(stderr,
++                    "radv/amdgpu: IB cache: an IB buffer of a stream %s was not kept for the next stream: %s "
++                    "(%" PRIu64 " so far for this reason; ip %u ring %u submission %" PRIu64 ")\n",
++                    whys[why], radv_amdgpu_ib_state_names[state], n, record.ip, record.ring, record.seq);
++         ws->base.buffer_destroy(&ws->base, _bo);
++         return;
++      }
 +      const unsigned bucket = util_logbase2_64(bo->base.size) - RADV_AMDGPU_IB_CACHE_MIN_SHIFT;
 +      assert(bucket < RADV_AMDGPU_IB_CACHE_BUCKETS);
 +      bool cached = false;
 +
 +      simple_mtx_lock(&ws->ib_cache.lock);
-+      if (ws->ib_cache.count[bucket] < radv_amdgpu_ib_cache_caps[bucket]) {
++      /* Kept only if no submission named it, and no context was freed, since the record was read. */
++      const struct radv_amdgpu_ib_record now = radv_amdgpu_ib_record_locked(ws, bo);
++      if (radv_amdgpu_ib_record_same(&record, &now) && ws->ib_cache.count[bucket] < radv_amdgpu_ib_cache_caps[bucket]) {
 +         ws->ib_cache.bos[bucket][ws->ib_cache.count[bucket]++] = _bo;
 +         cached = true;
 +      }
@@ -7077,20 +7737,17 @@ index 7c01a41..8832a58 100644
  static void
  radv_amdgpu_cs_destroy(struct ac_cmdbuf *rcs)
  {
-@@ -182,10 +286,10 @@ radv_amdgpu_cs_destroy(struct ac_cmdbuf *rcs)
+@@ -181,6 +437,9 @@ radv_amdgpu_cs_destroy(struct ac_cmdbuf *rcs)
+ 
     _mesa_hash_table_destroy(cs->annotations, radv_amdgpu_cs_free_annotation);
  
++   /* A destroyed stream can still be queued (radv_update_preamble_cs replaces the queue's preambles
++    * while submissions that start with them wait), so its BOs go back to the kernel, which keeps them
++    * until those jobs end, not to the IB cache, which hands them to the next stream at once. */
     if (cs->ib_buffer)
--      cs->ws->base.buffer_destroy(&cs->ws->base, cs->ib_buffer);
-+      radv_amdgpu_cs_ib_cache_put(cs->ws, cs->ib_buffer);
+       cs->ws->base.buffer_destroy(&cs->ws->base, cs->ib_buffer);
  
-    for (unsigned i = 0; i < cs->num_ib_buffers; ++i)
--      cs->ws->base.buffer_destroy(&cs->ws->base, cs->ib_buffers[i].bo);
-+      radv_amdgpu_cs_ib_cache_put(cs->ws, cs->ib_buffers[i].bo);
- 
-    free(cs->ib_buffers);
-    free(cs->handles);
-@@ -235,8 +339,17 @@ radv_amdgpu_cs_bo_create(struct radv_amdgpu_cs *cs, uint32_t ib_size)
+@@ -235,8 +494,17 @@ radv_amdgpu_cs_bo_create(struct radv_amdgpu_cs *cs, uint32_t ib_size)
     const enum radeon_bo_flag flags = RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING |
                                       RADEON_FLAG_READ_ONLY | RADEON_FLAG_GL2_BYPASS | gtt_wc_flag;
  
@@ -7110,7 +7767,7 @@ index 7c01a41..8832a58 100644
  }
  
  static VkResult
-@@ -277,7 +390,11 @@ radv_amdgpu_cs_get_initial_size(struct radv_amdgpu_winsys *ws, enum amd_ip_type
+@@ -277,7 +545,11 @@ radv_amdgpu_cs_get_initial_size(struct radv_amdgpu_winsys *ws, enum amd_ip_type
  {
     const uint32_t ib_alignment = ws->info.ip[ip_type].ib_alignment;
     assert(util_is_power_of_two_nonzero(ib_alignment));
@@ -7123,19 +7780,19 @@ index 7c01a41..8832a58 100644
  }
  
  static struct ac_cmdbuf *
-@@ -412,9 +529,18 @@ radv_amdgpu_cs_grow(struct ac_cmdbuf *_cs, size_t min_size)
+@@ -412,9 +684,18 @@ radv_amdgpu_cs_grow(struct ac_cmdbuf *_cs, size_t min_size)
  
     cs->ws->base.cs_finalize(_cs);
  
 -   uint64_t ib_size = MAX2(min_size * 4 + 16, cs->base.max_dw * 4 * 2);
 +   uint64_t ib_size = MAX2(min_size * 4 + 16, (uint64_t)cs->base.max_dw * 4 * 2);
- 
--   ib_size = align(MIN2(ib_size, ~C_3F3_IB_SIZE), ib_alignment);
++
 +   ib_size = align64(MIN2(ib_size, (uint64_t)~C_3F3_IB_SIZE), ib_alignment);
 +   if (ib_size >= (1ull << RADV_AMDGPU_IB_CACHE_MIN_SHIFT) &&
 +       ib_size <= (1ull << RADV_AMDGPU_IB_CACHE_MAX_SHIFT))
 +      ib_size = util_next_power_of_two64(ib_size);
-+
+ 
+-   ib_size = align(MIN2(ib_size, ~C_3F3_IB_SIZE), ib_alignment);
 +   cs->last_large_ns = os_time_get_nano();
 +   cs->low_use_streak = 0;
 +   cs->low_use_peak_bytes = 0;
@@ -7144,7 +7801,7 @@ index 7c01a41..8832a58 100644
  
     VkResult result = radv_amdgpu_cs_bo_create(cs, ib_size);
  
-@@ -534,6 +660,15 @@ static void
+@@ -534,6 +815,15 @@ static void
  radv_amdgpu_cs_reset(struct ac_cmdbuf *_cs)
  {
     struct radv_amdgpu_cs *cs = radv_amdgpu_cs(_cs);
@@ -7160,7 +7817,7 @@ index 7c01a41..8832a58 100644
     cs->base.cdw = 0;
     cs->base.reserved_dw = 0;
     cs->status = VK_SUCCESS;
-@@ -551,12 +686,72 @@ radv_amdgpu_cs_reset(struct ac_cmdbuf *_cs)
+@@ -551,12 +841,72 @@ radv_amdgpu_cs_reset(struct ac_cmdbuf *_cs)
     if (!cs->ib_buffer)
        radv_amdgpu_restore_last_ib(cs);
  
@@ -7168,7 +7825,7 @@ index 7c01a41..8832a58 100644
 -
     for (unsigned i = 0; i < cs->num_ib_buffers; ++i)
 -      cs->ws->base.buffer_destroy(&cs->ws->base, cs->ib_buffers[i].bo);
-+      radv_amdgpu_cs_ib_cache_put(cs->ws, cs->ib_buffers[i].bo);
++      radv_amdgpu_cs_ib_cache_put(cs->ws, cs->ib_buffers[i].bo, RADV_AMDGPU_IB_PUT_RESET);
  
     cs->num_ib_buffers = 0;
 +
@@ -7201,7 +7858,7 @@ index 7c01a41..8832a58 100644
 +            if (radv_amdgpu_cs_bo_create(cs, target) == VK_SUCCESS) {
 +               uint8_t *mapped = radv_buffer_map(&cs->ws->base, cs->ib_buffer);
 +               if (mapped) {
-+                  radv_amdgpu_cs_ib_cache_put(cs->ws, old_bo);
++                  radv_amdgpu_cs_ib_cache_put(cs->ws, old_bo, RADV_AMDGPU_IB_PUT_SHRINK);
 +                  cs->ib_mapped = mapped;
 +                  cs->base.buf = (uint32_t *)mapped;
 +                  cs->base.max_dw = target / 4 - 4;
@@ -7236,7 +7893,23 @@ index 7c01a41..8832a58 100644
     cs->ib.ib_mc_address = radv_amdgpu_winsys_bo(cs->ib_buffer)->base.va;
  
     cs->ib.size = 0;
-@@ -678,6 +873,14 @@ radv_amdgpu_cs_add_buffer(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *_bo)
+@@ -605,6 +955,15 @@ radv_amdgpu_cs_chain(struct ac_cmdbuf *cs, struct ac_cmdbuf *next_cs, bool pre_e
+
+    acs->chained_to = next_acs;
+
++   /* The chained stream runs under whatever submission runs this one: until a submission names it, it is not
++    * known idle. */
++   simple_mtx_lock(&acs->ws->ib_cache.lock);
++   for (unsigned i = 0; i < next_acs->num_ib_buffers; ++i) {
++      if (next_acs->ib_buffers[i].bo)
++         radv_amdgpu_winsys_bo(next_acs->ib_buffers[i].bo)->ib_chained = true;
++   }
++   simple_mtx_unlock(&acs->ws->ib_cache.lock);
++
+    cs->buf[cs->cdw - 4] = PKT3(PKT3_INDIRECT_BUFFER, 2, 0);
+    cs->buf[cs->cdw - 3] = next_acs->ib.ib_mc_address;
+    cs->buf[cs->cdw - 2] = next_acs->ib.ib_mc_address >> 32;
+@@ -678,6 +1037,14 @@ radv_amdgpu_cs_add_buffer(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *_bo)
     if (bo->base.is_virtual)
        return;
  
@@ -7251,7 +7924,25 @@ index 7c01a41..8832a58 100644
     radv_amdgpu_cs_add_buffer_internal(cs, bo->bo_handle, bo->priority);
  }
  
-@@ -940,19 +1143,29 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
+@@ -699,6 +1066,9 @@ radv_amdgpu_cs_emit_secondary_ib2(struct radv_amdgpu_cs *parent, struct radv_amd
+    assert(parent->ws->info.can_chain_ib2 || !child->chain_ib);
+    const uint32_t num_ib2 = child->chain_ib ? 1 : child->num_ib_buffers;
+
++   for (uint32_t i = num_ib2; i < child->num_ib_buffers; ++i)
++      radv_amdgpu_ib_keep_out(parent->ws, child->ib_buffers[i].bo, RADV_AMDGPU_IB_IB2);
++
+    for (uint32_t i = 0; i < num_ib2; ++i) {
+       if (parent->base.cdw + 4 > parent->base.max_dw)
+          radv_amdgpu_cs_grow(&parent->base, 4);
+@@ -707,6 +1077,7 @@ radv_amdgpu_cs_emit_secondary_ib2(struct radv_amdgpu_cs *parent, struct radv_amd
+
+       const uint64_t va = child->ib_buffers[i].va;
+       const uint32_t size = child->ib_buffers[i].cdw;
++      radv_amdgpu_ib_keep_out(parent->ws, child->ib_buffers[i].bo, RADV_AMDGPU_IB_IB2);
+
+       /* Not setting the CHAIN bit will launch an IB2. */
+       ac_emit_cp_indirect_buffer(&parent->base, va, size, 0, false);
+@@ -940,19 +1311,29 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
                          struct ac_cmdbuf **initial_preamble_array, unsigned num_initial_preambles,
                          struct ac_cmdbuf **continue_preamble_array, unsigned num_continue_preambles,
                          struct ac_cmdbuf **postamble_array, unsigned num_postambles, unsigned *rnum_handles,
@@ -7284,7 +7975,7 @@ index 7c01a41..8832a58 100644
        struct radv_amdgpu_cs *cs = (struct radv_amdgpu_cs *)cs_array[0];
        if (cs->num_buffers == 0)
           return VK_SUCCESS;
-@@ -960,11 +1173,12 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
+@@ -960,11 +1341,12 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
        handles = malloc(sizeof(handles[0]) * cs->num_buffers);
        if (!handles)
           return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -7298,7 +7989,7 @@ index 7c01a41..8832a58 100644
        total_buffer_count += radv_amdgpu_count_cs_array_bo(cs_array, count);
        total_buffer_count += radv_amdgpu_count_cs_array_bo(initial_preamble_array, num_initial_preambles);
        total_buffer_count += radv_amdgpu_count_cs_array_bo(continue_preamble_array, num_continue_preambles);
-@@ -976,8 +1190,10 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
+@@ -976,8 +1358,10 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
        handles = malloc(sizeof(handles[0]) * total_buffer_count);
        if (!handles)
           return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -7309,7 +8000,7 @@ index 7c01a41..8832a58 100644
        num_handles = radv_amdgpu_add_cs_array_to_bo_list(cs_array, count, handles, num_handles);
        num_handles =
           radv_amdgpu_add_cs_array_to_bo_list(initial_preamble_array, num_initial_preambles, handles, num_handles);
-@@ -988,6 +1204,7 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
+@@ -988,6 +1372,7 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
  
     *rhandles = handles;
     *rnum_handles = num_handles;
@@ -7317,7 +8008,7 @@ index 7c01a41..8832a58 100644
  
     return VK_SUCCESS;
  }
-@@ -998,6 +1215,187 @@ radv_assign_last_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_reque
+@@ -998,6 +1383,187 @@ radv_assign_last_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_reque
     radv_amdgpu_request_to_fence(ctx, &ctx->last_submission[request->ip_type][request->ring], request);
  }
  
@@ -7505,7 +8196,78 @@ index 7c01a41..8832a58 100644
  static unsigned
  radv_amdgpu_submitted_ibs_per_cs(const struct radv_amdgpu_cs *cs)
  {
-@@ -1041,12 +1439,25 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
+@@ -1019,6 +1585,70 @@ radv_amdgpu_count_submitted_ibs(struct ac_cmdbuf **cs_array, unsigned cs_count,
+    return MAX2(initial_preamble_count, continue_preamble_count) + num_ibs + postamble_count;
+ }
+
++/* Records `request` as the last submission of one IB buffer it runs. A buffer whose previous submission ran on
++ * another ring or context and is not seen ended is kept out of the cache for good: one record cannot stand for
++ * two rings. Lock held. */
++static void
++radv_amdgpu_ib_mark_locked(struct radv_amdgpu_winsys *ws, const struct radv_amdgpu_ctx *ctx,
++                           const struct radv_amdgpu_cs_request *request, struct radeon_winsys_bo *_bo, bool chained,
++                           bool gang_follower)
++{
++   if (!_bo)
++      return;
++   struct radv_amdgpu_winsys_bo *bo = radv_amdgpu_winsys_bo(_bo);
++   /* The kernel returns the leader's sequence: whether its fence also covers a follower's job on another ring is
++    * the kernel's gang scheduling, which this does not lean on. */
++   if (gang_follower && !bo->ib_keep_out)
++      bo->ib_keep_out = RADV_AMDGPU_IB_GANG;
++   /* A record from before a context was freed names a handle that may be another context's now. */
++   if (bo->ib_seq && bo->ib_epoch != ws->ib_cache.epoch && !bo->ib_keep_out)
++      bo->ib_keep_out = RADV_AMDGPU_IB_OLD_CONTEXT;
++   const bool other = bo->ib_seq && (bo->ib_ctx != ctx->ctx_handle || bo->ib_ip != request->ip_type ||
++                                     bo->ib_ring != request->ring);
++   if (other && !bo->ib_keep_out &&
++       !radv_amdgpu_ib_known_ended_locked(ws, bo->ib_ctx, bo->ib_ip, bo->ib_ring, bo->ib_seq)) {
++      /* Rare (a stream moved to another ring): ask the kernel, without waiting, under the lock. */
++      if (radv_amdgpu_ib_fence_ended(ws, bo->ib_ctx, bo->ib_ip, bo->ib_ring, bo->ib_seq))
++         radv_amdgpu_ib_note_ended_locked(ws, bo->ib_ctx, bo->ib_ip, bo->ib_ring, bo->ib_seq);
++      else
++         bo->ib_keep_out = RADV_AMDGPU_IB_SECOND_QUEUE;
++   }
++   bo->ib_ctx = ctx->ctx_handle;
++   bo->ib_ip = request->ip_type;
++   bo->ib_ring = request->ring;
++   bo->ib_seq = request->seq_no;
++   bo->ib_epoch = ws->ib_cache.epoch;
++   bo->ib_chained |= chained;
++}
++
++/* Records `request` on every IB buffer it can run from these streams: each stream's buffers (a chained stream's
++ * run from its first), and every stream chained after it, which the kernel runs through the chain although
++ * only the head is in the submission. The chains are still linked here, inside the submit call. */
++static bool
++radv_amdgpu_cs_mark_submitted(struct radv_amdgpu_winsys *ws, const struct radv_amdgpu_ctx *ctx,
++                              const struct radv_amdgpu_cs_request *request, struct ac_cmdbuf **cs_array,
++                              unsigned cs_count)
++{
++   bool gang = false;
++   simple_mtx_lock(&ws->ib_cache.lock);
++   for (unsigned c = 0; c < cs_count; ++c) {
++      if (!cs_array[c])
++         continue;
++      bool chained = false;
++      unsigned links = 0;
++      for (const struct radv_amdgpu_cs *cs = radv_amdgpu_cs(cs_array[c]); cs && links < 4096;
++           cs = cs->chained_to, chained = true, ++links) {
++         const bool follower = cs->hw_ip != request->ip_type;
++         gang |= follower;
++         for (unsigned i = 0; i < cs->num_ib_buffers; ++i)
++            radv_amdgpu_ib_mark_locked(ws, ctx, request, cs->ib_buffers[i].bo, chained, follower);
++         radv_amdgpu_ib_mark_locked(ws, ctx, request, cs->ib_buffer, chained, follower);
++      }
++   }
++   simple_mtx_unlock(&ws->ib_cache.lock);
++   return gang;
++}
++
+ static VkResult
+ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx, struct radv_winsys_sem_info *sem_info,
+                                       struct ac_cmdbuf **cs_array, unsigned cs_count,
+@@ -1041,12 +1671,25 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
  
     struct drm_amdgpu_bo_list_entry *handles = NULL;
     unsigned num_handles = 0;
@@ -7532,7 +8294,7 @@ index 7c01a41..8832a58 100644
     if (result != VK_SUCCESS)
        goto fail;
  
-@@ -1058,6 +1469,11 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
+@@ -1058,6 +1701,11 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
        .ring = queue_idx,
        .handles = handles,
        .num_handles = num_handles,
@@ -7544,7 +8306,26 @@ index 7c01a41..8832a58 100644
        .ibs = ibs,
        .number_of_ibs = 0, /* set below */
     };
-@@ -1173,6 +1589,8 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
+@@ -1167,12 +1815,27 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
+       result = radv_amdgpu_cs_submit(ctx, &request, sem_info);
+       if (result != VK_SUCCESS)
+          goto fail;
++
++      bool gang = radv_amdgpu_cs_mark_submitted(ws, ctx, &request, initial_preamble_cs, initial_preamble_count);
++      gang |= radv_amdgpu_cs_mark_submitted(ws, ctx, &request, continue_preamble_cs, continue_preamble_count);
++      gang |= radv_amdgpu_cs_mark_submitted(ws, ctx, &request, cs_array, cs_count);
++      gang |= radv_amdgpu_cs_mark_submitted(ws, ctx, &request, postamble_cs, postamble_count);
++      if (gang) {
++         const uint64_t n = p_atomic_inc_return(&ws->ib_cache.gang_submissions);
++         if (util_is_power_of_two_nonzero64(n))
++            fprintf(stderr,
++                    "radv/amdgpu: IB cache: a submission ran streams in a gang on another ring; their buffers are not "
++                    "kept for the next stream (%" PRIu64 " such submissions so far)\n",
++                    n);
++      }
+    }
+
+    radv_assign_last_submit(ctx, &request);
  
  fail:
     free(handles);
@@ -7553,7 +8334,7 @@ index 7c01a41..8832a58 100644
     u_rwlock_rdunlock(&ws->global_bo_list.lock);
     STACK_ARRAY_FINISH(ibs);
     return result;
-@@ -1566,6 +1984,9 @@ radv_amdgpu_ctx_create(struct radeon_winsys *_ws, enum radeon_ctx_priority prior
+@@ -1566,6 +2229,9 @@ radv_amdgpu_ctx_create(struct radeon_winsys *_ws, enum radeon_ctx_priority prior
     if (result != VK_SUCCESS) {
        goto fail_alloc;
     }
@@ -7563,7 +8344,23 @@ index 7c01a41..8832a58 100644
  
     *rctx = (struct radeon_winsys_ctx *)ctx;
     return VK_SUCCESS;
-@@ -1624,6 +2045,18 @@ radv_amdgpu_ctx_wait_idle(struct radeon_winsys_ctx *rwctx, enum amd_ip_type ip_t
+@@ -1590,6 +2256,15 @@ radv_amdgpu_ctx_destroy(struct radeon_winsys_ctx *rwctx)
+    }
+
+    ctx->ws->base.buffer_destroy(&ctx->ws->base, ctx->fence_bo);
++
++   /* Before the handle is freed (the kernel may give it to the next context): no IB record of this or any older
++    * context is taken for ended from here on. */
++   simple_mtx_lock(&ctx->ws->ib_cache.lock);
++   ctx->ws->ib_cache.epoch++;
++   memset(ctx->ws->ib_cache.done_ctx, 0, sizeof(ctx->ws->ib_cache.done_ctx));
++   memset(ctx->ws->ib_cache.done_seq, 0, sizeof(ctx->ws->ib_cache.done_seq));
++   simple_mtx_unlock(&ctx->ws->ib_cache.lock);
++
+    ac_drm_cs_ctx_free(ctx->ws->dev, ctx->ctx_handle);
+    FREE(ctx);
+ }
+@@ -1624,6 +2299,18 @@ radv_amdgpu_ctx_wait_idle(struct radeon_winsys_ctx *rwctx, enum amd_ip_type ip_t
     return true;
  }
  
@@ -7582,7 +8379,7 @@ index 7c01a41..8832a58 100644
  static uint32_t
  radv_to_amdgpu_pstate(enum radeon_ctx_pstate radv_pstate)
  {
-@@ -1862,6 +2295,14 @@ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request
+@@ -1862,6 +2549,14 @@ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request
      * using NGG streamout.
      */
     uint64_t abs_timeout_ns = os_time_get_absolute_timeout(1000000000ull); /* 1s */
@@ -7597,7 +8394,7 @@ index 7c01a41..8832a58 100644
  
     r = 0;
     do {
-@@ -1869,9 +2310,22 @@ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request
+@@ -1869,9 +2564,22 @@ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request
        if (r == -ENOMEM)
           os_time_sleep(1000);
  
@@ -7620,7 +8417,7 @@ index 7c01a41..8832a58 100644
     if (r) {
        if (r == -ENOMEM) {
           fprintf(stderr, "radv/amdgpu: Not enough memory for command submission.\n");
-@@ -1911,6 +2365,7 @@ radv_amdgpu_cs_init_functions(struct radv_amdgpu_winsys *ws)
+@@ -1911,6 +2619,7 @@ radv_amdgpu_cs_init_functions(struct radv_amdgpu_winsys *ws)
     ws->base.ctx_create = radv_amdgpu_ctx_create;
     ws->base.ctx_destroy = radv_amdgpu_ctx_destroy;
     ws->base.ctx_wait_idle = radv_amdgpu_ctx_wait_idle;
@@ -7707,7 +8504,7 @@ index 8d06821..7df251e 100644
     ws->perftest = perftest_flags;
     ws->debug_vm = BITSET_TEST(debug_flags, RADV_DEBUG_VM);
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
-index bf1236b..c94e08f 100644
+index bf1236b..54ea33f 100644
 --- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
 @@ -13,8 +13,10 @@
@@ -7842,15 +8639,22 @@ index bf1236b..c94e08f 100644
  
     /* Global BO list */
     struct {
-@@ -75,6 +178,20 @@ struct radv_amdgpu_winsys {
+@@ -75,6 +178,32 @@ struct radv_amdgpu_winsys {
        struct radeon_winsys_bo *bo;
        simple_mtx_t lock;
     } null_prt_bug;
 +
 +   /* Small per-size cache of GPU-idle VRAM CS IB BOs (4 KiB..1024 KiB, power-of-two).
 +    * Recycled BOs keep their VA and CPU mapping so cs_grow/cs_shrink/cs_create avoid
-+    * kernel GEM/VA/mmap ioctl churn.
++    * kernel GEM/VA/mmap ioctl churn. A BO goes in only once every kernel submission that ran it
++    * (as a head, a chained stream or a preamble) has been seen ended, or when none ever did and no
++    * chain reached it (`done_*` keep, per entity, the newest submission seen ended); any other is
++    * destroyed instead, and the kernel keeps it alive until its jobs end. The lock also guards the
++    * IB fields of every winsys BO. `epoch` rises (and `done_*` is cleared) before any context is
++    * freed, since the kernel may give its handle to the next context: a record of an older epoch is
++    * never taken for ended.
 +    */
++#define RADV_AMDGPU_IB_CACHE_RINGS     8
 +#define RADV_AMDGPU_IB_CACHE_MIN_SHIFT 12
 +#define RADV_AMDGPU_IB_CACHE_MAX_SHIFT 20
 +#define RADV_AMDGPU_IB_CACHE_BUCKETS   (RADV_AMDGPU_IB_CACHE_MAX_SHIFT - RADV_AMDGPU_IB_CACHE_MIN_SHIFT + 1)
@@ -7859,6 +8663,11 @@ index bf1236b..c94e08f 100644
 +      simple_mtx_t lock;
 +      struct radeon_winsys_bo *bos[RADV_AMDGPU_IB_CACHE_BUCKETS][RADV_AMDGPU_IB_CACHE_MAX_CAP];
 +      uint8_t count[RADV_AMDGPU_IB_CACHE_BUCKETS];
++      uint32_t done_ctx[AMDGPU_HW_IP_NUM + 1][RADV_AMDGPU_IB_CACHE_RINGS];
++      uint64_t done_seq[AMDGPU_HW_IP_NUM + 1][RADV_AMDGPU_IB_CACHE_RINGS];
++      uint64_t not_kept[7];
++      uint64_t epoch;
++      uint64_t gang_submissions;
 +   } ib_cache;
  };
  
@@ -8803,4 +9612,86 @@ index a1b9614..a4fed2b 100644
 +
  bool vtn_handle_amd_shader_ballot_instruction(struct vtn_builder *b, SpvOp ext_opcode,
                                                const uint32_t *w, unsigned count);
+ 
+diff --git a/src/loader/loader_wayland_helper.c b/src/loader/loader_wayland_helper.c
+index 4c420c5..2569c77 100644
+--- a/src/loader/loader_wayland_helper.c
++++ b/src/loader/loader_wayland_helper.c
+@@ -309,7 +309,9 @@
+       free(fd->buffer_name);
+ 
+    wp_presentation_feedback_destroy(fd->feedback);
++   simple_mtx_lock(&fd->presentation->outstanding_lock);
+    list_del(&fd->link);
++   simple_mtx_unlock(&fd->presentation->outstanding_lock);
+    free(fd);
+ }
+ 
+@@ -380,6 +382,7 @@
+    lpf->presented_callback = presented_callback;
+    lpf->discarded_callback = discarded_callback;
+    lpf->teardown_callback = teardown_callback;
++   simple_mtx_init(&lpf->outstanding_lock, mtx_plain);
+    list_inithead(&lpf->outstanding_list);
+ }
+ 
+@@ -387,11 +390,19 @@
+ loader_wayland_presentation_destroy(struct loader_wayland_presentation *pres)
+ {
+    struct loader_wayland_presentation_feedback_data *fb, *tmp;
++   struct list_head outstanding;
+ 
+    if (pres->presentation == NULL)
+       return;
+ 
+-   LIST_FOR_EACH_ENTRY_SAFE(fb, tmp, &pres->outstanding_list, link) {
++   /* Take the whole list under the lock, then run the callbacks and
++    * feedback_fini (which locks) without it. */
++   simple_mtx_lock(&pres->outstanding_lock);
++   list_replace(&pres->outstanding_list, &outstanding);
++   list_inithead(&pres->outstanding_list);
++   simple_mtx_unlock(&pres->outstanding_lock);
++
++   LIST_FOR_EACH_ENTRY_SAFE(fb, tmp, &outstanding, link) {
+       if (pres->teardown_callback)
+          pres->teardown_callback(fb->callback_data);
+ 
+@@ -399,6 +410,7 @@
+    }
+    wl_proxy_wrapper_destroy(pres->presentation);
+    pres->presentation = NULL;
++   simple_mtx_destroy(&pres->outstanding_lock);
+ }
+ 
+ void
+@@ -433,5 +445,7 @@
+    wp_presentation_feedback_add_listener(fd->feedback,
+                                          &pres_feedback_listener,
+                                          fd);
++   simple_mtx_lock(&pres->outstanding_lock);
+    list_add(&fd->link, &pres->outstanding_list);
++   simple_mtx_unlock(&pres->outstanding_lock);
+ }
+diff --git a/src/loader/loader_wayland_helper.h b/src/loader/loader_wayland_helper.h
+index 657582f..eb83720 100644
+--- a/src/loader/loader_wayland_helper.h
++++ b/src/loader/loader_wayland_helper.h
+@@ -27,6 +27,7 @@
+ #include <wayland-client.h>
+ #include "presentation-time-client-protocol.h"
+ #include "util/list.h"
++#include "util/simple_mtx.h"
+ #include "util/perf/cpu_trace.h"
+ 
+ struct loader_wayland_presentation_feedback_data;
+@@ -58,6 +59,10 @@
+    void (*presented_callback)(void *data, uint64_t pres_time, uint32_t refresh);
+    void (*discarded_callback)(void *data);
+    void (*teardown_callback)(void *data);
++   /* outstanding_list is added to by the presenting thread and removed from
++    * by whichever thread dispatches the queue. Leaf lock: never held across
++    * a callback or a Wayland call. */
++   simple_mtx_t outstanding_lock;
+    struct list_head outstanding_list;
+ };
  

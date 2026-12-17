@@ -1,5 +1,3 @@
-use std::sync::atomic::Ordering;
-
 use super::*;
 
 fn tls_block(t: &At, site: u64) -> Done<usize> {
@@ -60,24 +58,12 @@ fn readback_once_with(t: &At) -> Done<()> {
                 format!("the CPU reader's texture's handle {handle:#x} was not handed out for it")
             });
         }
-        let not_yet = || {
-            if t.state.no_image.fetch_add(1, Ordering::Relaxed) == 0 {
-                tracing::debug!(
-                    "mips: the CPU reader's texture has no level 0 read back yet; it is asked \
-                     again at the next call"
-                );
-            }
-        };
         if (t.layer.shown)(handle) != Some(0) {
-            not_yet();
             return Ok(());
         }
         let image = match (t.layer.try_level)(handle, 0, 0) {
             Ok(Some(image)) => image,
-            Ok(None) => {
-                not_yet();
-                return Ok(());
-            }
+            Ok(None) => return Ok(()),
             Err(why) => {
                 warn(Warn::Reader, || {
                     format!(
@@ -197,10 +183,6 @@ fn readback_once_with(t: &At) -> Done<()> {
         }
         drop(plain);
         finish_readback(t, item)?;
-        tracing::debug!(
-            "mips: the CPU reader's texture read ({width}x{height}) after {} calls with no level 0",
-            t.state.no_image.load(Ordering::Relaxed)
-        );
     }
     Ok(())
 }

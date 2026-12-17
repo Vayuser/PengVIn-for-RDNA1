@@ -103,9 +103,12 @@ enum MemBy {
 
 #[derive(clap::Subcommand)]
 enum Command {
-    /// The whole picture of a run's performance: what holds the frame in each stretch, what each
-    /// overhead of ours costs on the card and on the cpu, where the data lives, what the profiler
-    /// itself costs, and what each fix would give back.
+    #[command(about = "CPU work, RDNA 4 counters, queue overlap and measurement coverage. Record with run --profiling=full.")]
+    Limits {
+        #[command(flatten)]
+        stretch: Stretch,
+    },
+    #[command(about = "Frame timing, CPU and GPU work, memory, probe overhead and stage budgets.")]
     Picture {
         #[command(flatten)]
         stretch: Stretch,
@@ -460,6 +463,10 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
     };
     let text = match cli.command {
         None => read::list(&recordings()?, json).map_err(failed)?,
+        Some(Command::Limits { stretch }) => {
+            let ask = read::picture::Ask { frames: frames(&stretch.frames)?, at: stretch.at.as_deref(), limit: stretch.limit, json };
+            read::limits::report(&open(run)?, &ask).map_err(failed)?
+        }
         Some(Command::Picture { stretch }) => {
             let ask = read::picture::Ask { frames: frames(&stretch.frames)?, at: stretch.at.as_deref(), limit: stretch.limit, json };
             read::picture::picture(&open(run)?, &ask).map_err(failed)?

@@ -4,8 +4,8 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
 use std::rc::Rc;
 
-use pengvin_gui::AskWindow;
 use pengvin_gui::slint::ComponentHandle;
+use pengvin_gui::{AskWindow, Ink};
 use pengvin_hle::settings::TextEntry;
 
 #[derive(clap::Args)]
@@ -22,6 +22,9 @@ fn limit(text: &str, max: u32) -> String {
 
 fn typed(args: &Args) -> Result<Option<String>, pengvin_gui::slint::PlatformError> {
     let ui = AskWindow::new()?;
+    if let Ok(preferences) = super::preferences::Preferences::load() {
+        ui.global::<Ink>().set_theme(preferences.theme());
+    }
     ui.set_heading(args.heading.as_str().into());
     ui.set_description(args.description.as_str().into());
     ui.set_text(limit(&args.default, args.max).into());

@@ -8,7 +8,9 @@ use super::{Quick, Recording};
 #[derive(Clone, Copy, Debug)]
 pub struct Command {
     pub list: u64,
+    pub isolated: bool,
     pub index: u32,
+    pub build: Option<u32>,
     pub kind: Option<Kind>,
     pub state: u64,
     pub call: u32,
@@ -74,6 +76,7 @@ pub struct Card {
     calibrations: Vec<Calibration>,
     pub stamped_lists: u64,
     pub lists: Quick<u64, List>,
+    builds: Quick<u64, Vec<facts::RayBuild>>,
     pub states: Quick<u64, (u64, Vec<u64>)>,
     pub programs: Quick<u64, u64>,
     pub pipelines: Quick<u64, (u64, Vec<u64>)>,
@@ -110,9 +113,14 @@ fn column<'a>(recording: &Recording, table: &str, rows: &'a Rows, name: &str) ->
 }
 
 impl Card {
+    pub fn ray_build(&self, command: &Command) -> Option<&facts::RayBuild> {
+        let ordinal = command.build?;
+        self.builds.get(&command.list)?.get(ordinal as usize)
+    }
+
     pub fn read(recording: &Recording) -> Self {
         let mut card = Card::default();
-        const TABLES: [&str; 12] = ["card clock", "lists", "queues", "submits", "recorded", "states", "variants", "pipelines", "shaders", "passes", "pass ends", "card jobs"];
+        const TABLES: [&str; 13] = ["card clock", "lists", "queues", "submits", "recorded", "states", "variants", "pipelines", "shaders", "passes", "pass ends", "card jobs", "ray builds"];
         let read: Vec<Rows> = std::thread::scope(|scope| {
             let reading: Vec<_> = TABLES.iter().map(|name| scope.spawn(move || recording.rows_between(name, 0, u64::MAX))).collect();
             reading.into_iter().map(|rows| rows.join().unwrap_or_default()).collect()
@@ -163,6 +171,26 @@ impl Card {
                 card.unstamped += get("unstamped");
             }
         }
+
+        let builds = table("ray builds");
+        for i in 0..builds.len() {
+            let get = |name: &str| column(recording, "ray builds", &builds, name)[i];
+            let list = get("list");
+            card.builds.entry(list).or_default().push(facts::RayBuild {
+                list,
+                ordinal: get("ordinal") as u32,
+                top: get("top") != 0,
+                structures: get("structures") as u32,
+                updates: get("updates") as u32,
+                rehydrated: get("rehydrated") as u32,
+                primitives: get("primitives"),
+                scratch: get("scratch"),
+            });
+        }
+        card.builds.retain(|_, builds| {
+            builds.sort_unstable_by_key(|build| build.ordinal);
+            builds.iter().enumerate().all(|(i, build)| build.ordinal as usize == i)
+        });
 
         let states = table("states");
         for i in 0..states.len() {
@@ -330,12 +358,20 @@ impl Card {
                 continue;
             };
             let known = self.lists.get(list);
-            let frame = known.map_or(0, |known| known.submitted.map_or(known.frame, |(frame, _)| frame));
             let queue = known.map_or(0, |known| known.queue);
             let at: Vec<u64> = stamped.iter().map(|&tick| if tick == 0 { 0 } else { to_ns(&self.calibrations, tick) }).collect();
             let began_at = starts.get(list);
+            let isolated = began_at.is_some() || known.is_some_and(|list| recording.is_deep(list.frame));
+            let frame = known.map_or(0, |list| {
+                if isolated { list.frame } else { list.submitted.map_or(list.frame, |(frame, _)| frame) }
+            });
             let (origin_at, detail_at) = (origins.get(list), details.get(list));
             let beside = |words: Option<&Vec<u64>>, index: usize| words.and_then(|words| words.get(index)).copied().unwrap_or(0);
+            let builds = self.builds.get(list).filter(|builds| {
+                known.is_some_and(|list| list.unstamped == 0 && list.stamped as usize == kinds.len())
+                    && kinds.iter().filter(|&&word| facts::unpack(word).0 == Some(Kind::BuildStructure)).count() == builds.len()
+            });
+            let mut next_build = 0;
             for (index, &word) in kinds.iter().enumerate() {
                 let (Some(&stamp), Some(&ended)) = (at.get(index), at.get(index + 1)) else {
                     break;
@@ -346,11 +382,17 @@ impl Card {
                     .map(|&tick| to_ns(&self.calibrations, tick))
                     .filter(|&began| began >= stamp && began <= ended)
                     .unwrap_or(stamp);
+                let (kind, state, call) = facts::unpack(word);
+                let build = if builds.is_some() && kind == Some(Kind::BuildStructure) {
+                    next_build += 1;
+                    Some(next_build - 1)
+                } else {
+                    None
+                };
                 if began == 0 || ended == 0 || ended < from || began > to {
                     continue;
                 }
-                let (kind, state, call) = facts::unpack(word);
-                batch.push(Command { list: *list, index: index as u32, kind, state, call, began, ended, queue, frame, origin: beside(origin_at, index), detail: beside(detail_at, index) });
+                batch.push(Command { list: *list, isolated, index: index as u32, build, kind, state, call, began, ended, queue, frame, origin: beside(origin_at, index), detail: beside(detail_at, index) });
             }
         }
         if sorted {

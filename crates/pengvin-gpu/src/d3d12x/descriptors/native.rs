@@ -293,10 +293,20 @@ fn reach(at: u64, len: u64, start: u64) -> Reach {
 }
 
 /// `len` is the view's length in any unit; only whether it is 0 is read.
+#[inline(always)]
 pub(crate) fn warn_outside_space(what: &'static str, at: u64, len: u64, words: &[u32]) {
+    let reach = reach(at, len, crate::um::SPACE.0 as u64);
+    if reach != Reach::Inside {
+        tell_outside_space(what, at, reach, words);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn tell_outside_space(what: &'static str, at: u64, reach: Reach, words: &[u32]) {
     static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     static BELOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let (counter, message) = match reach(at, len, crate::um::SPACE.0 as u64) {
+    let (counter, message) = match reach {
         Reach::Inside => return,
         Reach::Above => (&TOLD, "a view of memory the card cannot reach"),
         Reach::Below => (&BELOW, "a view below the title's space: a read through it faults"),
@@ -339,17 +349,15 @@ pub(crate) fn encode_buffer_view(
     if flags & RAW_BUFFER_FLAG != 0 {
         let va = address.wrapping_add(first.saturating_mul(4));
         let bytes = count.saturating_mul(4);
-        let v = encode_raw_buffer_vsharp(va, bytes);
         return BufferPublication {
-            words: [v[0], v[1], v[2], v[3], 0, 0, 0, 0],
+            words: widen(encode_raw_buffer_vsharp(va, bytes)),
             va,
         };
     }
     if stride != 0 && (format == 0 || flags & 2 == 0) {
         let va = address.wrapping_add(first.saturating_mul(u64::from(stride)));
-        let v = encode_structured_buffer_vsharp(va, count, stride);
         return BufferPublication {
-            words: [v[0], v[1], v[2], v[3], 0, 0, 0, 0],
+            words: widen(encode_structured_buffer_vsharp(va, count, stride)),
             va,
         };
     }
@@ -357,11 +365,15 @@ pub(crate) fn encode_buffer_view(
     let eff_stride = if stride != 0 { stride } else { elem };
     let va = address.wrapping_add(first.saturating_mul(u64::from(elem)));
     let _ = storage;
-    let v = encode_typed_buffer_vsharp(va, count, eff_stride, format, mapping);
     BufferPublication {
-        words: [v[0], v[1], v[2], v[3], 0, 0, 0, 0],
+        words: widen(encode_typed_buffer_vsharp(va, count, eff_stride, format, mapping)),
         va,
     }
+}
+
+#[inline]
+pub(crate) fn widen(v: [u32; 4]) -> [u32; 8] {
+    [v[0], v[1], v[2], v[3], 0, 0, 0, 0]
 }
 
 pub(crate) fn encode_structure_view(view: Option<&[u32; 10]>) -> Option<BufferPublication> {
@@ -374,9 +386,8 @@ pub(crate) fn encode_structure_view(view: Option<&[u32; 10]>) -> Option<BufferPu
         });
     }
     warn_outside_space("structure view", at, u64::from(u32::MAX), v);
-    let words = encode_raw_buffer_vsharp(at, u32::MAX);
     Some(BufferPublication {
-        words: [words[0], words[1], words[2], words[3], 0, 0, 0, 0],
+        words: widen(encode_raw_buffer_vsharp(at, u32::MAX)),
         va: at,
     })
 }

@@ -1,5 +1,4 @@
 #![allow(non_snake_case)]
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
 use std::ffi::{CString, c_char, c_int, c_void};

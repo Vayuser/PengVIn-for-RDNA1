@@ -114,9 +114,8 @@ fn sorted(groups: HashMap<(String, String), Group>) -> Vec<Line> {
 pub fn view(recording: &Recording, from: u64, to: u64, first: u64, last: u64) -> View {
     let card = recording.card();
     let causes = Causes::new(recording);
-    let deep = recording.deep_frames();
     let parts = card.fold(recording, from, to.saturating_add(1_000_000_000), Part::default, |part, command| {
-        if command.frame < first || command.frame > last || deep.contains_key(&command.frame) {
+        if command.frame < first || command.frame > last || command.isolated || recording.steady_stamps(command.frame) != Some(true) {
             return;
         }
         let owner = causes.owner(command);
@@ -161,7 +160,9 @@ pub fn view(recording: &Recording, from: u64, to: u64, first: u64, last: u64) ->
         let owner = Owner::ALL[owner as usize];
         let command = super::card::Command {
             list: 0,
+            isolated: false,
             index: 0,
+            build: None,
             kind: Kind::from_value(u64::from(kind)),
             state,
             call: 0,

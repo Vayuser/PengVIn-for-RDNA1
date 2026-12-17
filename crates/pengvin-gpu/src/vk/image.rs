@@ -380,6 +380,7 @@ impl SharedMemoryHeap {
             memoryTypeIndex: memory_type,
         };
         let mut memory = VK_NULL_HANDLE;
+        crate::footprint::site(crate::footprint::Site::SharedHeap);
         let allocated = unsafe { (ctx.dev.allocate_memory)(ctx.device, &alloc, std::ptr::null(), &mut memory) };
         VkError::check("vkAllocateMemory(SharedMemoryHeap)", allocated)?;
         Ok(Self {
@@ -535,7 +536,7 @@ pub struct NativeImage {
     pub stencil_view: Option<VkImageView>,
     pub dsv_view: Option<VkImageView>,
 
-    storage_views: Mutex<HashMap<(u32, u32), VkImageView>>,
+    storage_views: Mutex<HashMap<(u32, u32, VkFormat), VkImageView>>,
     retile_views: Box<[std::sync::atomic::AtomicU64]>,
     paged: Option<Paged>,
     tally: Option<Tally>,
@@ -723,7 +724,13 @@ static PAGED: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::At
 static ZERO: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 pub(crate) fn note_drop_zeroed(bytes: u64) {
-    ZERO[2].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    noted(&ZERO[2], bytes);
+}
+
+fn noted(counter: &std::sync::atomic::AtomicU64, n: u64) {
+    if pengvin_probe::ON {
+        counter.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 const SMALL: u64 = 256 << 10;
@@ -789,6 +796,9 @@ impl Share {
     }
 
     fn add(&self, t: &Tally) {
+        if !pengvin_probe::ON {
+            return;
+        }
         let mut c = self.cells();
         if t.small() {
             let at = usize::from(t.paged) * 6;
@@ -805,6 +815,9 @@ impl Share {
     }
 
     fn sub(&self, t: &Tally) {
+        if !pengvin_probe::ON {
+            return;
+        }
         let mut c = self.cells();
         if t.small() {
             let at = usize::from(t.paged) * 6;
@@ -821,12 +834,15 @@ impl Share {
     }
 
     fn held(&self, from: u64, to: u64) {
+        if !pengvin_probe::ON {
+            return;
+        }
         let mut c = self.cells();
         c[12] = c[12].saturating_sub(from) + to;
     }
 
     fn mark_twin(&self, t: &mut Tally) {
-        if !t.twin {
+        if pengvin_probe::ON && !t.twin {
             t.twin = true;
             self.cells()[13] += t.taken;
         }
@@ -1000,7 +1016,7 @@ impl Paged {
         if reqs.memoryTypeBits & (1 << kind) == 0 {
             return None;
         }
-        PAGED[0].fetch_add(1, Ordering::Relaxed);
+        noted(&PAGED[0], 1);
         Some((Paged { space, from, state: PagedHeld::new(reqs.size < SMALL) }, memory, offset))
     }
 
@@ -1232,7 +1248,12 @@ impl NativeImage {
                 usage &= !VK_IMAGE_USAGE_STORAGE_BIT;
             }
 
-            if needs_unrestricted_mutability(desc.dxgi_format) {
+            if desc.dxgi_format == 41 && allow_storage {
+                // indexed image atomics need an unsigned view of R32_FLOAT.
+                flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+                view_formats = [VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT];
+                view_format_count = 2;
+            } else if needs_unrestricted_mutability(desc.dxgi_format) {
                 flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
             } else if let Some(pair) = dcc_compatible_format_pair(info.vk_format) {
                 flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
@@ -1412,7 +1433,7 @@ impl NativeImage {
         }
 
         let card_only = targets_on_card(&desc, &params)
-            .then(|| super::memory::allocate_card_only(ctx, &reqs))
+            .then(|| super::memory::allocate_card_only(ctx, &reqs, spill_use(&desc, &params)))
             .flatten();
         let allocated = match card_only {
             Some(allocation) => Ok(allocation),
@@ -2027,7 +2048,7 @@ impl NativeImage {
         }
         let to = finest_held(&paged.from, held.bytes).max(mip);
         let Some(runs) = super::memory::pages(self.ctx, want - held.bytes) else {
-            PAGED[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            noted(&PAGED[3], 1);
             return None;
         };
         let base = paged.space.address;
@@ -2036,7 +2057,7 @@ impl NativeImage {
             let entries = Self::build_reach_batch(base, start_at, &runs);
             let mapped = crate::um::show_image_pages_batch(&entries);
             if let Err(keep_indices) = mapped {
-                PAGED[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                noted(&PAGED[3], 1);
                 let (keep_runs, release_runs) = Self::split_failed_reach_runs(runs, &keep_indices);
                 if !keep_runs.is_empty() {
                     kept_after_failed_mapping(base + start_at, keep_runs);
@@ -2062,8 +2083,8 @@ impl NativeImage {
                         zeroed += bytes;
                     }
                 }
-                ZERO[0].fetch_add(size, std::sync::atomic::Ordering::Relaxed);
-                ZERO[1].fetch_add(zeroed, std::sync::atomic::Ordering::Relaxed);
+                noted(&ZERO[0], size);
+                noted(&ZERO[1], zeroed);
                 if let Some((prev_at, prev_run)) = held.runs.last_mut()
                     && *prev_at + prev_run.size == at
                     && prev_run.can_merge_with(&run)
@@ -2087,7 +2108,7 @@ impl NativeImage {
                     cpu_map,
                 );
                 if !mapped {
-                    PAGED[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    noted(&PAGED[3], 1);
                     kept_after_failed_mapping(base + at, [run]);
                     return None;
                 }
@@ -2106,8 +2127,8 @@ impl NativeImage {
                         zeroed += bytes;
                     }
                 }
-                ZERO[0].fetch_add(size, std::sync::atomic::Ordering::Relaxed);
-                ZERO[1].fetch_add(zeroed, std::sync::atomic::Ordering::Relaxed);
+                noted(&ZERO[0], size);
+                noted(&ZERO[1], zeroed);
                 if let Some((prev_at, prev_run)) = held.runs.last_mut()
                     && *prev_at + prev_run.size == at
                     && prev_run.can_merge_with(&run)
@@ -2192,7 +2213,7 @@ impl NativeImage {
                         slice_len as usize,
                     )
                 };
-                ZERO[2].fetch_add(slice_len, std::sync::atomic::Ordering::Relaxed);
+                noted(&ZERO[2], slice_len);
             }
         }
         let hidden = crate::um::hide_image_pages(at as usize, bytes as usize);
@@ -2212,7 +2233,7 @@ impl NativeImage {
             if from >= want {
                 if run.window != 0 {
                     unsafe { std::ptr::write_bytes(run.window as *mut u8, 0, run.size as usize) };
-                    ZERO[2].fetch_add(run.size, std::sync::atomic::Ordering::Relaxed);
+                    noted(&ZERO[2], run.size);
                 }
                 run.zeroed();
                 gone.push(run);
@@ -2223,7 +2244,7 @@ impl NativeImage {
             {
                 if rest.window != 0 {
                     unsafe { std::ptr::write_bytes(rest.window as *mut u8, 0, rest.size as usize) };
-                    ZERO[2].fetch_add(rest.size, std::sync::atomic::Ordering::Relaxed);
+                    noted(&ZERO[2], rest.size);
                 }
                 rest.zeroed();
                 gone.push(rest);
@@ -2233,7 +2254,7 @@ impl NativeImage {
         paged.set_bytes(&mut held, want);
         held.uncovered_pending &= !mip_range_mask(0, mip);
         if hidden {
-            PAGED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            noted(&PAGED[2], 1);
         } else {
             kept_after_failed_mapping(at, gone);
         }
@@ -2471,6 +2492,14 @@ impl NativeImage {
     }
 
     pub fn storage_view(&self, mip: u32, layer: u32) -> Result<VkImageView, VkError> {
+        self.storage_view_as(mip, layer, self.format_info.storage_view_format)
+    }
+
+    pub(crate) fn typed_storage_view(&self) -> Result<VkImageView, VkError> {
+        self.storage_view_as(0, 0, self.format_info.vk_format)
+    }
+
+    fn storage_view_as(&self, mip: u32, layer: u32, view_fmt: VkFormat) -> Result<VkImageView, VkError> {
         if mip >= self.desc.mip_levels.max(1) {
             return Err(VkError::InvalidArgument(format!(
                 "mip {mip} out of range (mips={})",
@@ -2485,7 +2514,6 @@ impl NativeImage {
                 self.desc.array_layers
             )));
         }
-        let view_fmt = self.format_info.storage_view_format;
         if view_fmt == VK_FORMAT_UNDEFINED
             || (self.effective_usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0
         {
@@ -2495,7 +2523,7 @@ impl NativeImage {
             )));
         }
 
-        let key = (mip, eff_layer);
+        let key = (mip, eff_layer, view_fmt);
         {
             let cache = self.storage_views.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(&view) = cache.get(&key) {
@@ -2503,6 +2531,11 @@ impl NativeImage {
             }
         }
 
+        if view_fmt == self.format_info.vk_format
+            && view_usage(self.ctx, view_fmt, VK_IMAGE_USAGE_STORAGE_BIT, self.linear) & VK_IMAGE_USAGE_STORAGE_BIT == 0
+        {
+            return Err(VkError::Unsupported(format!("no storage image support for format {view_fmt}")));
+        }
         let view_type = match self.desc.image_type {
             VK_IMAGE_TYPE_1D => VK_IMAGE_VIEW_TYPE_1D,
             VK_IMAGE_TYPE_3D => VK_IMAGE_VIEW_TYPE_3D,
@@ -2822,6 +2855,23 @@ mod create_params_tests {
             r32_params.resolve_view_format(&r32_info, 41, false, false),
             Some((VK_FORMAT_R32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT)),
         );
+
+        let mut float_rt = NativeImageDesc::render_target(41, 64, 64);
+        float_rt.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        let float_info = dxgi_format_info(41).unwrap();
+        let storage = params_for(float_rt, true, true);
+        assert_eq!(
+            storage.resolve_view_format(&float_info, 42, false, false),
+            Some((VK_FORMAT_R32_UINT, VK_IMAGE_ASPECT_COLOR_BIT)),
+        );
+        assert_eq!(
+            &storage.view_formats[..storage.view_format_count as usize],
+            &[VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT],
+        );
+
+        float_rt.samples = VK_SAMPLE_COUNT_4_BIT;
+        let msaa = params_for(float_rt, false, true);
+        assert_eq!(msaa.resolve_view_format(&float_info, 42, false, false), None);
     }
 
     #[test]

@@ -14,6 +14,12 @@ pub const fn is_handle(value: u64) -> bool {
     value & HANDLE != 0
 }
 
+pub const INDICES: usize = 1 << INDEX_BITS;
+
+pub const fn index_of(value: u64) -> usize {
+    (value as usize) & (INDICES - 1)
+}
+
 pub(super) fn handle_of(index: u32, generation: u16) -> u64 {
     HANDLE | u64::from(generation) << INDEX_BITS | u64::from(index)
 }

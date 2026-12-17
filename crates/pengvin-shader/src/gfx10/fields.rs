@@ -4,7 +4,9 @@ use super::{Encoding, Instruction};
 pub enum Operand {
     /// Scalar registers by operand code: 0-105 `s0`-`s105`, 106/107
     /// `vcc_lo`/`vcc_hi`, 108-123 `ttmp0`-`ttmp15`, 124 `m0`, 125 `null`,
-    /// 126/127 `exec_lo`/`exec_hi`. The decoder gives no code above 127.
+    /// 126/127 `exec_lo`/`exec_hi`. Only a VALU's 8-bit scalar destination
+    /// (`v_readlane_b32`, VOP3 compares...) can carry a code above 127, which
+    /// names no register: a write to it is dropped.
     Scalar {
         code: u8,
         dwords: u8,
@@ -797,6 +799,8 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         _ => {}
     }
     let (mut whole, mut derivs, mut packed): (u8, u8, u8) = (0, 0, coords);
+    // `_g16`: the derivatives are 16-bit, two to a dword per direction, the coordinates still 32-bit.
+    let mut g16 = a16;
     if let Some(rest) = name
         .strip_prefix("image_sample")
         .or_else(|| name.strip_prefix("image_gather4"))
@@ -806,15 +810,36 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
                 "o" | "b" | "c" => whole += 1,
                 "d" | "cd" => derivs = grads,
                 "l" | "cl" => packed += 1,
+                "g16" => g16 = true,
                 _ => {}
             }
         }
     } else if name.contains("_mip") {
         packed += 1;
     }
-    if a16 {
-        whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
-    } else {
-        whole + 2 * derivs + packed
+    let derivs = if g16 { 2 * derivs.div_ceil(2) } else { 2 * derivs };
+    whole + derivs + if a16 { packed.div_ceil(2) } else { packed }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::image_addr_dwords;
+
+    #[test]
+    fn g16_samples_pack_their_derivatives_two_to_a_dword_and_keep_whole_coordinates() {
+        // (opcode, dim, a16, address dwords) as LLVM lays them out for GFX10.
+        let cases: [(&str, u8, bool, u8); 8] = [
+            ("image_sample_d", 1, false, 6),
+            ("image_sample_d_g16", 1, false, 4),
+            ("image_sample_d_g16", 0, false, 3),
+            ("image_sample_d_g16", 2, false, 7),
+            ("image_sample_c_d_cl_o_g16", 1, false, 7),
+            ("image_sample_d", 1, true, 3),
+            ("image_sample_d_g16", 1, true, 3),
+            ("image_sample_l", 1, false, 3),
+        ];
+        for (name, dim, a16, want) in cases {
+            assert_eq!(image_addr_dwords(name, dim, a16), want, "{name} dim {dim} a16 {a16}");
+        }
     }
 }

@@ -299,13 +299,19 @@ fn card(recording: &Recording, trace: &mut Trace<'_>, from: u64, to: u64) -> io:
         };
         for i in 0..rows.len() {
             let (id, step) = (rows.columns[id][i], rows.columns[step][i]);
-            let name = pengvin_probe::facts::PresentStep::from_value(step).map_or("present", |step| step.name());
+            let step = pengvin_probe::facts::PresentStep::from_value(step);
+            let name = step.map_or("present", |step| step.name());
             trace.event(rows.t[i], INSTANT, THREADS + u64::from(rows.stream[i]), Some(name), |mark| {
-                if step == pengvin_probe::facts::PresentStep::Handed as u64 && id != 0 {
+                if step == Some(pengvin_probe::facts::PresentStep::Handed) && id != 0 {
                     mark.fixed(47, PRESENT_FLOW | id);
                 }
-                if step == pengvin_probe::facts::PresentStep::Shown as u64 && id != 0 {
+                if step.and_then(|step| step.outcome()).is_some() && id != 0 {
                     mark.fixed(48, PRESENT_FLOW | id);
+                    if step == Some(pengvin_probe::facts::PresentStep::Shown)
+                        && let Some(at) = def.field("at").map(|col| rows.columns[col][i]).filter(|&at| at != 0)
+                    {
+                        annotation(mark, "first pixel (ns)", at);
+                    }
                 }
             })?;
         }

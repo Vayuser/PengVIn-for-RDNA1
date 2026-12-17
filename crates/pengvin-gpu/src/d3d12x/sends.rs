@@ -25,7 +25,7 @@ thread_local! {
 
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("RADV_UM_STATS").is_ok_and(|v| !v.is_empty() && v != "0"))
+    cfg!(feature = "diagnostics") && *ON.get_or_init(|| std::env::var("RADV_UM_STATS").is_ok_and(|v| !v.is_empty() && v != "0"))
 }
 
 pub(crate) fn naming(kind: Kind) -> Named {

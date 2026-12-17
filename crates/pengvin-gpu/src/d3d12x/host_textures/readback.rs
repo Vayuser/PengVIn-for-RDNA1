@@ -133,6 +133,10 @@ pub fn plain(
     })
 }
 
+fn refused() -> VkError {
+    VkError::Unsupported("the card refused the texture's image".into())
+}
+
 impl HostTextures {
     pub fn read_shown(
         &self,
@@ -151,7 +155,7 @@ impl HostTextures {
         level: u32,
         slice: u32,
     ) -> Result<Plain, ReadError> {
-        let image = texture.image();
+        let image = texture.image().ok_or_else(refused)?;
         let layout = plain(
             &image.desc,
             &image.format_info,
@@ -186,7 +190,7 @@ impl HostTextures {
 
     fn copied(&self, texture: &HostTexture, layout: &PlainLayout) -> Result<Vec<u8>, VkError> {
         let ctx = self.ctx;
-        let image = texture.image();
+        let image = texture.image().ok_or_else(refused)?;
         let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         let buffer =
             ctx.create_buffer(layout.size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, false)?;

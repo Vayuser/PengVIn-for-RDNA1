@@ -1,0 +1,1 @@
+{"motion":{"distance_m":6338.325756187707,"dense_city_distance_m":4483.638037334567,"mean_speed_mps":35.911194086049335,"min_cruise_speed_mps":18.386683817567498,"max_lateral_accel_mps2":9.489609935062916,"max_lateral_jerk_mps3":45.10127318448943,"max_yaw_accel_deg_s2":8.42285156248652},"clearance":{"status":"not_shown","reason":"missing_geometry"}}

@@ -1,8 +1,26 @@
 //! The file in storage is never written by such a run: the title reads and writes a shadow under the cache folder.
 
-pub const VAR: &str = "PENGVIN_TITLE_SET";
+/// `dev.title_set`: `name=value` pairs, separated by `;` or line ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitleSet(Vec<(String, String)>);
 
-pub fn parse(spec: &str) -> Result<Vec<(String, String)>, String> {
+pengvin_core::text!(TitleSet);
+
+impl<'de> serde::Deserialize<'de> for TitleSet {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let spec = String::deserialize(deserializer)?;
+        parse(&spec).map(Self).map_err(serde::de::Error::custom)
+    }
+}
+
+impl serde::Serialize for TitleSet {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let pairs: Vec<String> = self.0.iter().map(|(name, value)| format!("{name}={value}")).collect();
+        serializer.serialize_str(&pairs.join(";"))
+    }
+}
+
+fn parse(spec: &str) -> Result<Vec<(String, String)>, String> {
     spec.split([';', '\n'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -99,17 +117,83 @@ fn set_one(xml: &mut String, name: &str, value: &str) -> Result<String, String> 
     unreachable!("a name has at least one part")
 }
 
-pub fn apply(xml: &str, sets: &[(String, String)]) -> (String, Vec<Result<String, String>>) {
+fn apply(xml: &str, sets: &[(String, String)]) -> (Option<String>, Vec<Result<String, String>>) {
     let mut out = xml.to_owned();
-    let notes = sets
+    let notes: Vec<_> = sets
         .iter()
         .map(|(name, value)| {
             set_one(&mut out, name, value).map(|old| format!("{name}: {old} -> {value}"))
         })
         .collect();
-    (out, notes)
+    (notes.iter().any(Result::is_ok).then_some(out), notes)
 }
 
-pub fn settings_file(storage: &std::path::Path) -> std::path::PathBuf {
+fn settings_file(storage: &std::path::Path) -> std::path::PathBuf {
     storage.join("settings").join("settings.xml")
+}
+
+/// Writes the shadow of the title's settings file under `shadow_root` with the values changed and
+/// points the title's paths of the file at it. Without the file (the title writes it on its first
+/// run) nothing is changed.
+pub fn setup(set: &TitleSet, storage: &std::path::Path, shadow_root: &std::path::Path) {
+    if set.0.is_empty() {
+        return;
+    }
+    let real = settings_file(storage);
+    let xml = match std::fs::read_to_string(&real) {
+        Ok(xml) => xml,
+        Err(error) => {
+            tracing::warn!(file = %real.display(), %error, "dev.title_set: the title's settings file is not there; nothing overridden");
+            return;
+        }
+    };
+    let (changed, notes) = apply(&xml, &set.0);
+    for note in &notes {
+        match note {
+            Ok(line) => tracing::info!("title setting overridden: {line}"),
+            Err(why) => tracing::warn!("title setting not overridden: {why}"),
+        }
+    }
+    let Some(changed) = changed else { return };
+    let shadow = settings_file(shadow_root);
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let dir = shadow_root.join("settings");
+        std::fs::create_dir_all(&dir)?;
+        if dir.canonicalize()? == storage.join("settings").canonicalize()? ||
+            shadow.canonicalize().is_ok_and(|p| real.canonicalize().is_ok_and(|q| p == q)) {
+            return Err(std::io::Error::other("settings and shadow share a location"));
+        }
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(changed.as_bytes())?;
+        file.persist(&shadow).map_err(|err| err.error)?;
+        pengvin_win32::fs::redirect(&real, &shadow)
+    })();
+    if let Err(error) = written {
+        tracing::error!(file = %shadow.display(), %error, "dev.title_set: could not install the settings shadow; nothing overridden");
+        return;
+    }
+    tracing::info!(
+        file = %real.display(),
+        shadow = %shadow.display(),
+        "the title reads and writes its settings file in the shadow this run; the file in storage is left as it is"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_applied_overrides_divert_settings_from_storage() {
+        let xml = r#"<!--<x>skip</x>--><d><x value="1"/></d><x>2</x>"#;
+        let pairs = parse("typo=7; d.x=3").unwrap();
+        let (changed, notes) = apply(xml, &pairs);
+        assert_eq!(changed.as_deref(), Some(r#"<!--<x>skip</x>--><d><x value="3"/></d><x>2</x>"#));
+        assert!(matches!(notes.as_slice(), [Err(_), Ok(_)]));
+        assert!(apply(xml, &pairs[..1]).0.is_none());
+        for invalid in ["x", "d..x=1", "x=<tag>"] {
+            assert!(parse(invalid).is_err());
+        }
+    }
 }

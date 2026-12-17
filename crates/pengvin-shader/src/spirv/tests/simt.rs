@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 
 use super::super::ops::*;
-use super::spirv_insts;
+use super::{Ids, spirv_insts};
 
 const SUBGROUP: usize = 32;
 const TURN: usize = 256;
@@ -58,7 +58,7 @@ enum Run {
 }
 
 struct Lane {
-    vals: HashMap<u32, Vec<u64>>,
+    vals: Ids<Vec<u64>>,
     vars: HashMap<u32, Vec<u64>>,
     ptrs: HashMap<u32, Ptr>,
     pc: usize,
@@ -68,11 +68,50 @@ struct Lane {
     calls: Vec<(usize, u32, u32, u32)>,
 }
 
-pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap<u64, u32>) {
-    let insts = spirv_insts(words);
-    let mut types: HashMap<u32, Ty> = HashMap::new();
-    let mut consts: HashMap<u32, Vec<u64>> = HashMap::new();
-    let mut ty_of: HashMap<u32, u32> = HashMap::new();
+pub(in crate::spirv) fn run_workgroup(
+    words: &[u32],
+    invocations: usize,
+    mem: &mut HashMap<u64, u32>,
+) {
+    execute(&prepare(words), invocations, mem);
+}
+
+pub(super) struct Module<'a> {
+    body: Vec<(u32, &'a [u32])>,
+    types: Ids<Ty>,
+    consts: Ids<Vec<u64>>,
+    ty_of: Ids<u32>,
+    builtins: HashMap<u32, u32>,
+    globals: Vec<(u32, u32, Option<u32>)>,
+    glsl: Option<u32>,
+    params: HashMap<u32, Vec<u32>>,
+    labels: HashMap<u32, usize>,
+    starts: HashMap<u32, usize>,
+    entry_pc: usize,
+}
+
+fn count(types: &Ids<Ty>, ty: u32) -> usize {
+    match types.get(&ty).copied().unwrap_or(Ty::Other) {
+        Ty::Vector(_, n) => n as usize,
+        Ty::Array(elem, n) => n as usize * count(types, elem),
+        _ => 1,
+    }
+}
+
+fn width(types: &Ids<Ty>, ty: u32) -> u32 {
+    match types.get(&ty).copied().unwrap_or(Ty::Other) {
+        Ty::Int(w) | Ty::Float(w) => w,
+        Ty::Bool => 1,
+        Ty::Vector(c, _) => width(types, c),
+        other => panic!("no width for {other:?}"),
+    }
+}
+
+pub(super) fn prepare(words: &[u32]) -> Module<'_> {
+    let mut insts = spirv_insts(words);
+    let mut types = Ids::new(words[3]);
+    let mut consts: Ids<Vec<u64>> = Ids::new(words[3]);
+    let mut ty_of = Ids::new(words[3]);
     let mut builtins: HashMap<u32, u32> = HashMap::new();
     let mut globals: Vec<(u32, u32, Option<u32>)> = Vec::new();
     let mut glsl = None;
@@ -131,7 +170,7 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
                 ty_of.insert(a[1], a[0]);
             }
             OP_CONSTANT_COMPOSITE => {
-                let parts = a[2..].iter().flat_map(|id| consts[id].clone()).collect();
+                let parts = a[2..].iter().flat_map(|id| consts[id].iter().copied()).collect();
                 consts.insert(a[1], parts);
                 ty_of.insert(a[1], a[0]);
             }
@@ -153,27 +192,43 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
             _ => {}
         }
     }
-    fn count(types: &HashMap<u32, Ty>, ty: u32) -> usize {
-        match types.get(&ty).copied().unwrap_or(Ty::Other) {
-            Ty::Vector(_, n) => n as usize,
-            Ty::Array(elem, n) => n as usize * count(types, elem),
-            _ => 1,
-        }
-    }
-    fn width(types: &HashMap<u32, Ty>, ty: u32) -> u32 {
-        match types.get(&ty).copied().unwrap_or(Ty::Other) {
-            Ty::Int(w) | Ty::Float(w) => w,
-            Ty::Bool => 1,
-            Ty::Vector(c, _) => width(types, c),
-            other => panic!("no width for {other:?}"),
-        }
-    }
     for &(op, a) in &insts {
-        if op == OP_CONSTANT_NULL {
+        if op == OP_CONSTANT_NULL || op == OP_UNDEF {
             consts.insert(a[1], vec![0; count(&types, a[0])]);
             ty_of.insert(a[1], a[0]);
         }
     }
+    let first = body_at.expect("entry function");
+    insts.truncate(body_end.expect("function end"));
+    let body = insts.split_off(first);
+    let mut labels: HashMap<u32, usize> = HashMap::new();
+    for (idx, &(op, a)) in body.iter().enumerate() {
+        if op == OP_LABEL {
+            labels.insert(a[0], idx);
+        }
+    }
+    let starts: HashMap<u32, usize> = functions
+        .iter()
+        .map(|&(function, at)| {
+            let label = (at - first..body.len())
+                .find(|&k| body[k].0 == OP_LABEL)
+                .expect("a function with no block");
+            (function, label)
+        })
+        .collect();
+    let entry_pc = starts[&entry.expect("an entry point")];
+
+    Module {
+        body, types, consts, ty_of, builtins, globals, glsl,
+        params, labels, starts, entry_pc,
+    }
+}
+
+pub(super) fn execute(module: &Module<'_>, invocations: usize, mem: &mut HashMap<u64, u32>) {
+    let Module {
+        body, types, consts, ty_of, builtins, globals, glsl, params, labels, starts, entry_pc,
+    } = module;
+    let mut ty_of = ty_of.clone();
     let mask = |w: u32| if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
     let float = |x: u64| f32::from_bits(x as u32);
     let bits = |x: f32| u64::from(x.to_bits());
@@ -195,25 +250,6 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
         }
     };
 
-    let body = &insts[body_at.expect("entry function")..body_end.expect("function end")];
-    let mut labels: HashMap<u32, usize> = HashMap::new();
-    for (idx, &(op, a)) in body.iter().enumerate() {
-        if op == OP_LABEL {
-            labels.insert(a[0], idx);
-        }
-    }
-    let first = body_at.expect("entry function");
-    let starts: HashMap<u32, usize> = functions
-        .iter()
-        .map(|&(function, at)| {
-            let label = (at - first..body.len())
-                .find(|&k| body[k].0 == OP_LABEL)
-                .expect("a function with no block");
-            (function, label)
-        })
-        .collect();
-    let entry_pc = starts[&entry.expect("an entry point")];
-
     let mut shared: HashMap<u32, Vec<u64>> = HashMap::new();
     let mut lanes: Vec<Lane> = Vec::with_capacity(invocations);
     for _ in 0..invocations {
@@ -221,18 +257,18 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
             vals: consts.clone(),
             vars: HashMap::new(),
             ptrs: HashMap::new(),
-            pc: entry_pc,
+            pc: *entry_pc,
             cur: 0,
             prev: 0,
             run: Run::Running,
             calls: Vec::new(),
         };
-        for &(id, ptr_ty, init) in &globals {
+        for &(id, ptr_ty, init) in globals {
             let Ty::Pointer(class, pointee) = types[&ptr_ty] else {
                 panic!("variable of no pointer type")
             };
             let fresh =
-                || init.map_or_else(|| vec![0; count(&types, pointee)], |i| consts[&i].clone());
+                || init.map_or_else(|| vec![0; count(types, pointee)], |i| consts[&i].clone());
             let ptr = match class {
                 SC_WORKGROUP => {
                     shared.entry(id).or_insert_with(fresh);
@@ -280,6 +316,7 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
 
     let subgroups = invocations.div_ceil(SUBGROUP);
     let mut steps = 0usize;
+    let mut active = Vec::with_capacity(SUBGROUP);
     loop {
         for sg in 0..subgroups {
             let range = sg * SUBGROUP..((sg + 1) * SUBGROUP).min(invocations);
@@ -294,10 +331,8 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
                 else {
                     break;
                 };
-                let active: Vec<usize> = range
-                    .clone()
-                    .filter(|&l| lanes[l].run == Run::Running && lanes[l].pc == pc)
-                    .collect();
+                active.clear();
+                active.extend(range.clone().filter(|&l| lanes[l].run == Run::Running && lanes[l].pc == pc));
                 let (op, a) = body[pc];
                 match op {
                     OP_CONTROL_BARRIER => {
@@ -329,7 +364,7 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
                             lanes[active[0]].vals[&a[2]][0], 3,
                             "group operation of a scope other than the subgroup"
                         );
-                        let w = width(&types, a[0]);
+                        let w = width(types, a[0]);
                         let val = |l: usize, id: u32| -> u64 { lanes[l].vals[&id][0] };
                         let from = |l: usize, src: usize| -> u64 {
                             let t = range.start + src;
@@ -340,73 +375,55 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
                             val(t, a[3])
                         };
                         let in_sg = |l: usize| l - range.start;
-                        let mut out: Vec<(usize, Vec<u64>)> = Vec::new();
+                        let mut uniform = None;
+                        let mut out = Vec::with_capacity(active.len());
                         for &l in &active {
-                            let r = match op {
-                                OP_GROUP_NON_UNIFORM_BALLOT => {
-                                    let bits = active
-                                        .iter()
-                                        .filter(|&&t| val(t, a[3]) != 0)
-                                        .fold(0u64, |m, &t| m | 1 << in_sg(t));
-                                    vec![bits, 0, 0, 0]
-                                }
+                            let value = match op {
                                 OP_GROUP_NON_UNIFORM_INVERSE_BALLOT => {
                                     let words = &lanes[l].vals[&a[3]];
                                     let i = in_sg(l);
-                                    vec![words[i / 32] >> (i % 32) & 1]
+                                    words[i / 32] >> (i % 32) & 1
                                 }
-                                OP_GROUP_NON_UNIFORM_BROADCAST => {
-                                    vec![from(l, val(l, a[4]) as usize)]
+                                OP_GROUP_NON_UNIFORM_BROADCAST | OP_GROUP_NON_UNIFORM_SHUFFLE => {
+                                    from(l, val(l, a[4]) as usize)
                                 }
-                                OP_GROUP_NON_UNIFORM_SHUFFLE => {
-                                    vec![from(l, val(l, a[4]) as usize)]
-                                }
-                                OP_GROUP_NON_UNIFORM_SHUFFLE_XOR => {
-                                    vec![from(l, in_sg(l) ^ val(l, a[4]) as usize)]
-                                }
+                                OP_GROUP_NON_UNIFORM_SHUFFLE_XOR => from(l, in_sg(l) ^ val(l, a[4]) as usize),
                                 OP_GROUP_NON_UNIFORM_QUAD_SWAP => {
                                     let flip = [1, 2, 3][val(l, a[4]) as usize];
-                                    vec![from(l, in_sg(l) ^ flip)]
+                                    from(l, in_sg(l) ^ flip)
                                 }
                                 OP_GROUP_NON_UNIFORM_QUAD_BROADCAST => {
-                                    vec![from(l, (in_sg(l) & !3) | val(l, a[4]) as usize)]
+                                    from(l, (in_sg(l) & !3) | val(l, a[4]) as usize)
                                 }
-                                OP_GROUP_NON_UNIFORM_BROADCAST_FIRST => vec![val(active[0], a[3])],
-                                OP_GROUP_NON_UNIFORM_ELECT => vec![u64::from(l == active[0])],
-                                OP_GROUP_NON_UNIFORM_ALL => {
-                                    vec![u64::from(active.iter().all(|&t| val(t, a[3]) != 0))]
-                                }
-                                OP_GROUP_NON_UNIFORM_ANY => {
-                                    vec![u64::from(active.iter().any(|&t| val(t, a[3]) != 0))]
-                                }
-                                _ => {
-                                    assert_eq!(a[3], GROUP_OPERATION_REDUCE, "only reductions");
-                                    let xs = active.iter().map(|&t| lanes[t].vals[&a[4]][0]);
-                                    let r = match op {
-                                        OP_GROUP_NON_UNIFORM_I_ADD => {
-                                            xs.fold(0u64, |s, x| s.wrapping_add(x))
+                                OP_GROUP_NON_UNIFORM_ELECT => u64::from(l == active[0]),
+                                _ => *uniform.get_or_insert_with(|| match op {
+                                    OP_GROUP_NON_UNIFORM_BALLOT => active.iter()
+                                        .filter(|&&t| val(t, a[3]) != 0)
+                                        .fold(0u64, |m, &t| m | 1 << in_sg(t)),
+                                    OP_GROUP_NON_UNIFORM_BROADCAST_FIRST => val(active[0], a[3]),
+                                    OP_GROUP_NON_UNIFORM_ALL => u64::from(active.iter().all(|&t| val(t, a[3]) != 0)),
+                                    OP_GROUP_NON_UNIFORM_ANY => u64::from(active.iter().any(|&t| val(t, a[3]) != 0)),
+                                    _ => {
+                                        assert_eq!(a[3], GROUP_OPERATION_REDUCE, "only reductions");
+                                        let xs = active.iter().map(|&t| val(t, a[4]));
+                                        match op {
+                                            OP_GROUP_NON_UNIFORM_I_ADD => xs.fold(0, u64::wrapping_add),
+                                            OP_GROUP_NON_UNIFORM_U_MIN => xs.min().unwrap(),
+                                            OP_GROUP_NON_UNIFORM_U_MAX => xs.max().unwrap(),
+                                            OP_GROUP_NON_UNIFORM_S_MIN => xs.min_by_key(|&x| sext(x, w)).unwrap(),
+                                            OP_GROUP_NON_UNIFORM_S_MAX => xs.max_by_key(|&x| sext(x, w)).unwrap(),
+                                            OP_GROUP_NON_UNIFORM_BITWISE_AND => xs.fold(u64::MAX, |s, x| s & x),
+                                            OP_GROUP_NON_UNIFORM_BITWISE_OR => xs.fold(0, |s, x| s | x),
+                                            OP_GROUP_NON_UNIFORM_BITWISE_XOR => xs.fold(0, |s, x| s ^ x),
+                                            _ => unreachable!(),
                                         }
-                                        OP_GROUP_NON_UNIFORM_U_MIN => xs.min().unwrap(),
-                                        OP_GROUP_NON_UNIFORM_U_MAX => xs.max().unwrap(),
-                                        OP_GROUP_NON_UNIFORM_S_MIN => {
-                                            xs.min_by_key(|&x| sext(x, w)).unwrap()
-                                        }
-                                        OP_GROUP_NON_UNIFORM_S_MAX => {
-                                            xs.max_by_key(|&x| sext(x, w)).unwrap()
-                                        }
-                                        OP_GROUP_NON_UNIFORM_BITWISE_AND => {
-                                            xs.fold(u64::MAX, |s, x| s & x)
-                                        }
-                                        OP_GROUP_NON_UNIFORM_BITWISE_OR => xs.fold(0, |s, x| s | x),
-                                        _ => xs.fold(0, |s, x| s ^ x),
-                                    };
-                                    vec![r]
-                                }
+                                    }
+                                }),
                             };
-                            out.push((l, r));
+                            out.push(value & mask(w));
                         }
-                        for (l, r) in out {
-                            let r = r.into_iter().map(|x| x & mask(w)).collect();
+                        for (&l, value) in active.iter().zip(out) {
+                            let r = if op == OP_GROUP_NON_UNIFORM_BALLOT { vec![value, 0, 0, 0] } else { vec![value] };
                             lanes[l].vals.insert(a[1], r);
                             lanes[l].pc += 1;
                         }
@@ -418,16 +435,14 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
                 for &l in &active {
                     let lane = &mut lanes[l];
                     lane.pc += 1;
-                    let v = |id: &u32| -> Vec<u64> {
-                        lane.vals
-                            .get(id)
-                            .unwrap_or_else(|| panic!("unknown value {id}"))
-                            .clone()
-                    };
+                    let v = |id: &u32| lane.vals[id].as_slice();
                     let s = |id: &u32| -> u64 { v(id)[0] };
-                    let w = || width(&types, a[0]);
+                    let w = || width(types, a[0]);
                     let map2 = |f: &dyn Fn(u64, u64) -> u64| -> Vec<u64> {
                         let (x, y) = (v(&a[2]), v(&a[3]));
+                        if let ([x], [y]) = (x, y) {
+                            return vec![f(*x, *y)];
+                        }
                         x.iter()
                             .zip(y.iter().cycle())
                             .map(|(&p, &q)| f(p, q))
@@ -446,7 +461,7 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
                             let Ty::Pointer(_, pointee) = types[&a[0]] else {
                                 panic!("variable of no pointer type")
                             };
-                            let init = a.get(3).map_or_else(|| vec![0; count(&types, pointee)], &v);
+                            let init = a.get(3).map_or_else(|| vec![0; count(types, pointee)], |id| v(id).to_vec());
                             lane.vars.insert(a[1], init);
                             lane.ptrs.insert(
                                 a[1],
@@ -474,7 +489,7 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
                                             assert!((i as u64) < n, "array index {i} past {n}");
                                             Ptr::Var {
                                                 var,
-                                                at: at + i * count(&types, elem),
+                                                at: at + i * count(types, elem),
                                                 ty: elem,
                                                 shared,
                                             }
@@ -522,7 +537,7 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
                             None
                         }
                         OP_LOAD => {
-                            let n = count(&types, a[0]);
+                            let n = count(types, a[0]);
                             Some(match lane.ptrs[&a[2]] {
                                 Ptr::Var {
                                     var,
@@ -567,11 +582,11 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
                                     ..
                                 } => {
                                     shared.get_mut(&var).unwrap()[at..at + val.len()]
-                                        .copy_from_slice(&val);
+                                        .copy_from_slice(val);
                                 }
                                 Ptr::Var { var, at, .. } => {
                                     lane.vars.get_mut(&var).unwrap()[at..at + val.len()]
-                                        .copy_from_slice(&val);
+                                        .copy_from_slice(val);
                                 }
                                 Ptr::Phys { addr, .. } => {
                                     assert!(addr % 4 == 0, "unaligned physical store at {addr:#x}");
@@ -610,8 +625,7 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
                             };
                             Some(vec![old])
                         }
-                        OP_COPY_OBJECT => Some(v(&a[2])),
-                        OP_U_CONVERT => Some(v(&a[2])),
+                        OP_COPY_OBJECT | OP_U_CONVERT => Some(v(&a[2]).to_vec()),
                         OP_BITCAST => {
                             let src = v(&a[2]);
                             let dst_ty = types.get(&a[0]).copied();
@@ -626,20 +640,24 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
                                     let hi = src[1] & 0xFFFF_FFFF;
                                     Some(vec![lo | (hi << 32)])
                                 }
-                                _ => Some(src),
+                                _ => Some(src.to_vec()),
                             }
                         }
                         OP_S_CONVERT => {
-                            let from = width(&types, ty_of[&a[2]]);
+                            let from = width(types, ty_of[&a[2]]);
                             Some(v(&a[2]).iter().map(|&x| sext(x, from) as u64).collect())
                         }
                         OP_COMPOSITE_EXTRACT => {
                             let c = v(&a[2]);
                             Some(vec![c[a[3] as usize]])
                         }
-                        OP_COMPOSITE_CONSTRUCT => Some(a[2..].iter().flat_map(&v).collect()),
+                        OP_VECTOR_EXTRACT_DYNAMIC => {
+                            let c = v(&a[2]);
+                            Some(vec![c[s(&a[3]) as usize]])
+                        }
+                        OP_COMPOSITE_CONSTRUCT => Some(a[2..].iter().flat_map(&v).copied().collect()),
                         OP_COMPOSITE_INSERT => {
-                            let mut c = v(&a[3]);
+                            let mut c = v(&a[3]).to_vec();
                             c[a[4] as usize] = s(&a[2]);
                             Some(c)
                         }
@@ -716,7 +734,7 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
                         | OP_LOGICAL_OR
                         | OP_LOGICAL_EQUAL
                         | OP_LOGICAL_NOT_EQUAL => {
-                            let wd = width(&types, ty_of[&a[2]]);
+                            let wd = width(types, ty_of[&a[2]]);
                             Some(map2(&|x, y| {
                                 let (p, q) = (sext(x, wd), sext(y, wd));
                                 u64::from(match op {
@@ -742,7 +760,7 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
                             let (c, t, f) = (v(&a[2]), v(&a[3]), v(&a[4]));
                             Some(
                                 t.iter()
-                                    .zip(&f)
+                                    .zip(f)
                                     .zip(c.iter().cycle())
                                     .map(|((&t, &f), &c)| if c != 0 { t } else { f })
                                     .collect(),
@@ -751,7 +769,7 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
                         OP_EXT_INST => {
                             assert_eq!(
                                 Some(a[2]),
-                                glsl,
+                                *glsl,
                                 "extended instruction set other than GLSL.std.450"
                             );
                             let wd = w();
@@ -761,10 +779,15 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
                                 GLSL_UNPACK_HALF_2X16 => {
                                     vec![bits(half(x as u16)), bits(half((x >> 16) as u16))]
                                 }
-                                GLSL_F_ABS => vec![x & 0x7FFF_FFFF],
+                                GLSL_F_ABS => v(&a[4]).iter().map(|&x| x & 0x7FFF_FFFF).collect(),
                                 GLSL_N_MIN => vec![bits(float(x).min(float(y.unwrap())))],
                                 GLSL_N_MAX => vec![bits(float(x).max(float(y.unwrap())))],
-                                GLSL_FMA => vec![bits(float(x).mul_add(float(y.unwrap()), float(s(&a[6]))))],
+                                GLSL_FMA => v(&a[4])
+                                    .iter()
+                                    .zip(v(&a[5]))
+                                    .zip(v(&a[6]))
+                                    .map(|((&a, &b), &c)| bits(float(a).mul_add(float(b), float(c))))
+                                    .collect(),
                                 GLSL_U_MIN => vec![x.min(y.unwrap())],
                                 GLSL_U_MAX => vec![x.max(y.unwrap())],
                                 GLSL_S_MIN => {
@@ -798,7 +821,7 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
                             let picked = a[2..]
                                 .as_chunks::<2>().0.iter()
                                 .find(|p| p[1] == prev)
-                                .map(|p| v(&p[0]));
+                                .map(|p| v(&p[0]).to_vec());
                             Some(picked.expect("matching phi predecessor"))
                         }
                         OP_BRANCH => {
@@ -823,7 +846,7 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
                             None
                         }
                         OP_FUNCTION_CALL => {
-                            let args: Vec<Vec<u64>> = a[3..].iter().map(&v).collect();
+                            let args: Vec<_> = a[3..].iter().map(|id| v(id).to_vec()).collect();
                             for (&param, arg) in params.get(&a[2]).into_iter().flatten().zip(args) {
                                 lane.vals.insert(param, arg);
                             }
@@ -832,7 +855,7 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
                             None
                         }
                         OP_RETURN | OP_RETURN_VALUE => {
-                            let value = (op == OP_RETURN_VALUE).then(|| v(&a[0]));
+                            let value = (op == OP_RETURN_VALUE).then(|| v(&a[0]).to_vec());
                             match lane.calls.pop() {
                                 Some((pc, cur, prev, result)) => {
                                     (lane.pc, lane.cur, lane.prev) = (pc, cur, prev);
@@ -847,15 +870,15 @@ pub(super) fn run_workgroup(words: &[u32], invocations: usize, mem: &mut HashMap
                         OP_UNREACHABLE => panic!("invocation {l} reached OpUnreachable"),
                         other => panic!("SPIR-V opcode {other} in the SIMT evaluator"),
                     };
-                    if let Some(r) = result {
-                        let wd = match types.get(&a[0]) {
-                            Some(Ty::Vector(..) | Ty::Int(_) | Ty::Float(_) | Ty::Bool) => {
-                                width(&types, a[0])
-                            }
-                            _ => 64,
+                    if let Some(mut r) = result {
+                        let bits = match types.get(&a[0]) {
+                            Some(Ty::Vector(..) | Ty::Int(_) | Ty::Float(_) | Ty::Bool) => mask(w()),
+                            _ => u64::MAX,
                         };
-                        lane.vals
-                            .insert(a[1], r.into_iter().map(|x| x & mask(wd)).collect());
+                        for x in &mut r {
+                            *x &= bits;
+                        }
+                        lane.vals.insert(a[1], r);
                         ty_of.insert(a[1], a[0]);
                     }
                 }

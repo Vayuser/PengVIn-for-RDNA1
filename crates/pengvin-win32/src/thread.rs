@@ -14,10 +14,12 @@ use crate::sync::{
     BOOL, CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, CreateEventW, FALSE, HANDLE, HandleEntry,
     MAXIMUM_WAIT_OBJECTS, SetEvent, TRUE, WAIT_ABANDONED, WAIT_ABANDONED_0, WAIT_FAILED,
     WAIT_OBJECT_0, WAIT_TIMEOUT, WaitForSingleObject, WaitableObject, WaitableState,
-    abandon_current_thread_mutexes, decode_wide_name, futex_wait, futex_wake, insert_handle,
+    abandon_current_thread_mutexes, decode_wide_name, insert_handle,
     lookup_thread_handle,
 };
 use crate::time::FILETIME;
+use pengvin_linux::clock::Deadline;
+use pengvin_linux::futex;
 
 pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
@@ -374,7 +376,7 @@ fn alloc_suspend_slot(initial_count: u32) -> Option<usize> {
 fn free_suspend_slot(idx: usize) {
     let slot = &SUSPEND_SLOTS[idx];
     slot.count.store(0, Ordering::Release);
-    futex_wake(&slot.count, i32::MAX);
+    futex::wake(&slot.count, u32::MAX);
     slot.tid.store(0, Ordering::Release);
 }
 
@@ -765,7 +767,7 @@ unsafe fn create_thread_with(
                 child_obj
                     .startup_ready
                     .store(STARTUP_FAILED, Ordering::Release);
-                futex_wake(&child_obj.startup_ready, 1);
+                futex::wake(&child_obj.startup_ready, 1);
                 return;
             }
             let tid = GetCurrentThreadId();
@@ -786,7 +788,7 @@ unsafe fn create_thread_with(
                 .insert(tid, Arc::clone(&child_obj));
 
             child_obj.startup_ready.store(1, Ordering::Release);
-            futex_wake(&child_obj.startup_ready, 1);
+            futex::wake(&child_obj.startup_ready, 1);
 
             let suspend_counter = &SUSPEND_SLOTS[child_obj.suspend_slot].count;
             loop {
@@ -794,7 +796,7 @@ unsafe fn create_thread_with(
                 if c == 0 {
                     break;
                 }
-                let _ = futex_wait(suspend_counter, c, None);
+                let _ = futex::wait(suspend_counter, c, Deadline::Never);
             }
 
             child_obj.running.store(true, Ordering::Release);
@@ -818,7 +820,7 @@ unsafe fn create_thread_with(
             SUSPEND_SLOTS[child_obj.suspend_slot]
                 .count
                 .store(0, Ordering::Release);
-            futex_wake(&SUSPEND_SLOTS[child_obj.suspend_slot].count, i32::MAX);
+            futex::wake(&SUSPEND_SLOTS[child_obj.suspend_slot].count, u32::MAX);
             THREADS_BY_TID
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
@@ -834,7 +836,7 @@ unsafe fn create_thread_with(
     }
 
     while obj.startup_ready.load(Ordering::Acquire) == 0 {
-        let _ = futex_wait(&obj.startup_ready, 0, None);
+        let _ = futex::wait(&obj.startup_ready, 0, Deadline::Never);
     }
     if obj.startup_ready.load(Ordering::Acquire) == STARTUP_FAILED {
         let _ = crate::sync::CloseHandle(handle);
@@ -949,7 +951,7 @@ pub extern "win64" fn SuspendThread(hThread: HANDLE) -> u32 {
             if c == 0 {
                 break;
             }
-            let _ = futex_wait(&slot.count, c, None);
+            let _ = futex::wait(&slot.count, c, Deadline::Never);
         }
         return prev;
     }
@@ -1003,7 +1005,7 @@ pub extern "win64" fn ResumeThread(hThread: HANDLE) -> u32 {
         {
             Ok(_) => {
                 if cur == 1 {
-                    futex_wake(&slot.count, i32::MAX);
+                    futex::wake(&slot.count, u32::MAX);
                 }
                 return cur;
             }
@@ -1139,6 +1141,10 @@ pub unsafe extern "win64" fn SetThreadGroupAffinity(
         unsafe { PreviousGroupAffinity.write_unaligned(prev) };
     }
     TRUE
+}
+
+pub fn linux_tid(hThread: HANDLE) -> Option<libc::pid_t> {
+    linux_tid_for_handle(hThread)
 }
 
 /// # Safety
@@ -1278,6 +1284,21 @@ pub fn thread_description(hThread: HANDLE) -> Option<String> {
             .unwrap_or_else(|e| e.into_inner())
             .clone(),
     )
+}
+
+/// The description the title set on the live thread `tid`, or `None` when it set none.
+pub fn description_for_tid(tid: u32) -> Option<String> {
+    let obj = THREADS_BY_TID
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&tid)
+        .cloned()?;
+    let description = obj
+        .description
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    (!description.is_empty()).then_some(description)
 }
 
 pub extern "win64" fn SetProcessPriorityBoost(
@@ -2489,7 +2510,7 @@ fn retire_pool_thread(tid: u32, exit_code: u32) {
         let slot = &SUSPEND_SLOTS[obj.suspend_slot];
         slot.tid.store(SLOT_EXITED_TID, Ordering::Release);
         slot.count.store(0, Ordering::Release);
-        futex_wake(&slot.count, i32::MAX);
+        futex::wake(&slot.count, u32::MAX);
         obj.waitable.signal_thread_exit(exit_code);
     }
 }
@@ -3636,6 +3657,31 @@ mod tests {
             pengvin_linux::thread::info(tid).is_none(),
             "the exited thread is registered"
         );
+    }
+
+    #[test]
+    fn a_thread_description_is_readable_by_its_tid_while_the_thread_lives() {
+        static GO: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "win64" fn wait(_: *mut c_void) -> u32 {
+            while GO.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            0
+        }
+        GO.store(0, Ordering::SeqCst);
+        let mut tid = 0u32;
+        let th = unsafe { CreateThread(ptr::null(), 0, Some(wait), ptr::null_mut(), 0, &mut tid) };
+        assert!(!th.is_null());
+        assert_eq!(description_for_tid(tid), None);
+
+        let description: Vec<u16> = "gust of wind\0".encode_utf16().collect();
+        assert_eq!(unsafe { SetThreadDescription(th, description.as_ptr()) }, S_OK);
+        assert_eq!(description_for_tid(tid).as_deref(), Some("gust of wind"));
+
+        GO.store(1, Ordering::SeqCst);
+        assert_eq!(WaitForSingleObject(th, INFINITE), WAIT_OBJECT_0);
+        assert_eq!(description_for_tid(tid), None, "an exited thread has no description");
+        assert_eq!(CloseHandle(th), TRUE);
     }
 
     #[test]

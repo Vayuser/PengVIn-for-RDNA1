@@ -164,3 +164,46 @@ pub(crate) fn art(number: u32, fonts: &dyn TextFonts) -> Option<Layers> {
         _ => None,
     }
 }
+
+/// The Nintendo Switch picture of the title's pad picture `number`: the letter of the button at that place (the
+/// Switch's A is on the right, B at the bottom, X at the top, Y on the left), L / R, ZL / ZR, the sticks, minus
+/// (View's place) and plus (Menu's).
+pub(crate) fn nintendo_art(number: u32, fonts: &dyn TextFonts) -> Option<Layers> {
+    let letter = |text: &str| -> Option<Layers> {
+        Some(vec![(WHITE, vec![circle(MID, MID, 600.0)?]), label(text, 620.0, (640, 640), fonts)?])
+    };
+    let shoulder = |text: &str| -> Option<Layers> {
+        Some(vec![
+            (WHITE, vec![rounded(60.0, 300.0, 1220.0, 980.0, 230.0)?]),
+            label(text, 430.0, (640, 640), fonts)?,
+        ])
+    };
+    let stick = |text: &str| -> Option<Layers> {
+        Some(vec![
+            (WHITE, vec![circle(MID, MID, 600.0)?]),
+            (
+                BLACK,
+                super::art::orient(vec![circle(MID, MID, 530.0)?, circle(MID, MID, 470.0)?]),
+            ),
+            label(text, 380.0, (640, 640), fonts)?,
+        ])
+    };
+    let round_sign = |sign: Vec<Contour>| -> Option<Layers> {
+        Some(vec![(WHITE, vec![circle(MID, MID, 600.0)?]), (BLACK, super::art::orient(sign))])
+    };
+    match number {
+        30 => letter("B"),
+        31 => letter("A"),
+        32 => letter("Y"),
+        33 => letter("X"),
+        34 => shoulder("L"),
+        36 => shoulder("R"),
+        35 => shoulder("ZL"),
+        37 => shoulder("ZR"),
+        16 => stick("L"),
+        25 => stick("R"),
+        39 => round_sign(vec![rounded(330.0, 585.0, 950.0, 695.0, 55.0)?]),
+        38 => round_sign(vec![plus(310.0, 110.0, 0.0)?]),
+        _ => None,
+    }
+}

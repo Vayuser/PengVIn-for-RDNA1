@@ -14,16 +14,27 @@
 //! world's clock or turns over too fast: the console's later update names both ("weather
 //! progression being stuck or transitioning very rapidly").
 //!
-//! Two more of the title's mistakes are fixed in place:
+//! A forced weather's change over time (+0x2371b40) counts its time down on every pass, though
+//! only the frame's last may end it: the camera's extra pass on a frame that cuts takes a second
+//! frame's time off. That pass now counts no time.
+//!
+//! Three more of the title's mistakes are fixed in place:
 //! - the previous day of the schedule (+0x2370f00) is `(day - 1) % n` unsigned, so day 0 reads
 //!   `0xffffffff % n` (n - 1 only when n is a power of two);
 //! - `CLEAR_WEATHER_TYPE_PERSIST` (+0x3eb8510) does nothing while no weather is forced, yet a
 //!   script's timed change (+0x3e95141 starts it with "persist after") then forces its weather
-//!   when the change ends, and nothing lets go of it.
+//!   when the change ends, and nothing lets go of it;
+//! - the blend of one value (+0x5384ee0) has a limit of 0.1 a second on how fast the value may
+//!   move, asked for by the update of four (+0x1f6cfc0 on: +0xab46200, +0xab46208,
+//!   +0xab4626c, +0xab46354), but it stores the new value before it reads the old one and
+//!   measures the move as `new - new`, so the values jump to each new weather's at once. The
+//!   update of +0xab4626c scales its value after the blend and stores it back in place, so it
+//!   keeps the value whole (no limit asked for), as it has always had it.
 //!
 //! Every change keeps the title's own picks where it was right: the fixed paths are the
-//! release, the day-0 wrap and a clear during a timed change. None runs per frame except the
-//! previous-day read, which keeps its instruction count.
+//! release, the day-0 wrap, a clear during a timed change and the blend's limit. Two run per
+//! frame: the previous-day read, which keeps its instruction count, and the blend, which gains
+//! one load (and the limit's branch it always skipped).
 //!
 //! The leads, the functions' addresses and most globals' are from sov87/larp-weather-fix
 //! (`rust/weather.rs`, `rust/hooks_snippet.rs`, 4a675df, GPL-3.0-or-later); each was read again
@@ -145,6 +156,117 @@ const HOLD: Site = Site {
 /// Where in [`HOLD`] the call and the clock's `lea` are.
 const HOLD_CALL: usize = 11;
 const HOLD_LEA: usize = 16;
+
+/// The forced weather's update (+0x2371b40, `cl` set when the frame's last pass may end the
+/// change) after its loads of the frame's time (xmm0) and of 1.0 (xmm6): the broadcast of 1.0
+/// and the zero its weight's blend reads, before `remaining_ms -= frame time * 1000`. The update
+/// runs once a frame with `cl` set (+0x5dcc20) and again with it clear from the camera on a
+/// frame that cuts (+0x1bcd955, [+0xa02cfe4] & 4); `cl` only holds back the end, so the
+/// countdown loses a second frame's time on every cut.
+const OVERRIDE_TICK: Site = Site {
+    at: 0x237_1b90,
+    what: "the forced weather's countdown",
+    bytes: &[
+        0xc4, 0xe2, 0x79, 0x18, 0x1d, 0x3f, 0x53, 0xc5, 0x03, // vbroadcastss xmm3, [1.0]
+        0xc5, 0xe8, 0x57, 0xd2, // vxorps xmm2, xmm2, xmm2
+    ],
+};
+/// [`OVERRIDE_TICK`]'s two instructions, with 1.0 broadcast from xmm6 (the same constant,
+/// loaded just before), and a frame's time of 0 on the pass that may not end the change: its
+/// weight is still worked out, from a countdown left as it was. Only xmm0, xmm2 and xmm3 change,
+/// as before; the flags the code after it never reads.
+const OVERRIDE_TICK_STUB: &[u8] = &[
+    0xc4, 0xe2, 0x79, 0x18, 0xde, // vbroadcastss xmm3, xmm6
+    0xc5, 0xe8, 0x57, 0xd2, // vxorps xmm2, xmm2, xmm2
+    0x84, 0xc0, // test al, al (the update's cl)
+    0x75, 0x04, // jne back
+    0xc5, 0xf8, 0x57, 0xc0, // vxorps xmm0, xmm0, xmm0 (no time passes)
+];
+
+/// [`OVERRIDE_TICK_STUB`] and a jump back to the update after [`OVERRIDE_TICK`].
+fn override_tick_stub(base: usize) -> Vec<u8> {
+    let mut code = OVERRIDE_TICK_STUB.to_vec();
+    code.extend([0xff, 0x25, 0, 0, 0, 0]); // jmp [rip]
+    code.extend(((base + OVERRIDE_TICK.at + OVERRIDE_TICK.bytes.len()) as u64).to_le_bytes());
+    code
+}
+
+/// The weather's blend of one value (+0x5384ee0, a leaf: `rcx` out, `xmm1`/`xmm2` the previous
+/// and next weather's, `xmm3` the forced one's, a flag on the stack asking for a rate limit) from
+/// its store of the new value to the end of its padding. It stores the new value before it
+/// reads the old one, so the limit's difference is `new - new` (`vsubss xmm2, xmm0, xmm0`): 0,
+/// below any step, and the value jumps to the new one every frame.
+const BLEND: Site = Site {
+    at: 0x538_4f07,
+    what: "the blend's rate limit",
+    bytes: &[
+        0xc5, 0xfa, 0x11, 0x01, // vmovss [rcx], xmm0
+        0x84, 0xc0, // test al, al
+        0x74, 0x09, // je ret
+        0x83, 0x3d, 0x9a, 0x12, 0x7c, 0x05, 0xff, // cmp dword [+0xab461b0], -1 (forced?)
+        0x74, 0x01, // je limit
+        0xc3, // ret
+        0xc5, 0xfa, 0x10, 0x0d, 0x2b, 0xa0, 0x83, 0x05, // limit: vmovss xmm1, [+0xabbef4c]
+        0xc4, 0xe2, 0x79, 0x18, 0x1d, 0xe6, 0x1f, 0xc4, 0x00, // vbroadcastss xmm3, [sign bit]
+        0xc5, 0xfa, 0x5c, 0xd0, // vsubss xmm2, xmm0, xmm0
+        0xc5, 0xf2, 0x59, 0x0d, 0xea, 0x20, 0xc4, 0x00, // vmulss xmm1, xmm1, [0.1]
+        0xc5, 0xe8, 0x57, 0xe3, // vxorps xmm4, xmm2, xmm3
+        0xc5, 0xda, 0x5f, 0xe2, // vmaxss xmm4, xmm4, xmm2 (|difference|)
+        0xc5, 0xf8, 0x2e, 0xcc, // vucomiss xmm1, xmm4
+        0x77, 0xd4, // ja ret (within a step)
+        0xc5, 0xd8, 0x57, 0xe4, // vxorps xmm4, xmm4, xmm4
+        0xc5, 0xf0, 0x57, 0xdb, // vxorps xmm3, xmm1, xmm3 (-step)
+        0xc5, 0xda, 0xc2, 0xd2, 0x01, // vcmpltss xmm2, xmm4, xmm2 (difference > 0)
+        0xc4, 0xe3, 0x61, 0x4a, 0xc9, 0x20, // vblendvps xmm1, xmm3, xmm1, xmm2 (+-step)
+        0xc5, 0xfa, 0x58, 0xc1, // vaddss xmm0, xmm0, xmm1
+        0xc5, 0xfa, 0x11, 0x01, // vmovss [rcx], xmm0
+        0xeb, 0xb7, // jmp ret
+        0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+    ],
+};
+/// The old value kept in `xmm5` (volatile, unused by the blend) in place of the early store,
+/// the difference and the step taken from it, and the new value stored on each way out that
+/// takes it whole: a tail in the padding the jumps that returned now reach. The limit's own
+/// instructions, and their RIP-relative fields, stay where they were.
+const BLEND_FIXED: &[u8] = &[
+    0xc5, 0xfa, 0x10, 0x29, // vmovss xmm5, [rcx] (the old value)
+    0x84, 0xc0, // test al, al
+    0x74, 0x52, // je store
+    0x83, 0x3d, 0x9a, 0x12, 0x7c, 0x05, 0xff, // cmp dword [+0xab461b0], -1
+    0x75, 0x49, // jne store
+    0x90, // nop
+    0xc5, 0xfa, 0x10, 0x0d, 0x2b, 0xa0, 0x83, 0x05, // vmovss xmm1, [+0xabbef4c]
+    0xc4, 0xe2, 0x79, 0x18, 0x1d, 0xe6, 0x1f, 0xc4, 0x00, // vbroadcastss xmm3, [sign bit]
+    0xc5, 0xfa, 0x5c, 0xd5, // vsubss xmm2, xmm0, xmm5 (new - old)
+    0xc5, 0xf2, 0x59, 0x0d, 0xea, 0x20, 0xc4, 0x00, // vmulss xmm1, xmm1, [0.1]
+    0xc5, 0xe8, 0x57, 0xe3, // vxorps xmm4, xmm2, xmm3
+    0xc5, 0xda, 0x5f, 0xe2, // vmaxss xmm4, xmm4, xmm2
+    0xc5, 0xf8, 0x2e, 0xcc, // vucomiss xmm1, xmm4
+    0x77, 0x1d, // ja store (within a step)
+    0xc5, 0xd8, 0x57, 0xe4, // vxorps xmm4, xmm4, xmm4
+    0xc5, 0xf0, 0x57, 0xdb, // vxorps xmm3, xmm1, xmm3
+    0xc5, 0xda, 0xc2, 0xd2, 0x01, // vcmpltss xmm2, xmm4, xmm2
+    0xc4, 0xe3, 0x61, 0x4a, 0xc9, 0x20, // vblendvps xmm1, xmm3, xmm1, xmm2
+    0xc5, 0xd2, 0x58, 0xc1, // vaddss xmm0, xmm5, xmm1 (old +- step)
+    0xc5, 0xfa, 0x11, 0x01, // vmovss [rcx], xmm0
+    0xc3, 0xcc, // ret; int3
+    0xc5, 0xfa, 0x11, 0x01, // store: vmovss [rcx], xmm0
+    0xc3, // ret
+    0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+];
+
+/// The update of +0xab4626c asking the blend for its limit. After the blend it multiplies the
+/// value by a factor (+0x4e8f130's, at +0x1f6d20e) and stores the product in the same place
+/// (+0x1f6d228), so with the limit working the next frame would step from the scaled value as
+/// if it were the blend's own and the factor would compound frame on frame. The title's limit
+/// never acted, so this caller has always had the new value whole.
+const SCALED_BLEND: Site = Site {
+    at: 0x1f6_d11e,
+    what: "the scaled value's blend",
+    bytes: &[0xc6, 0x44, 0x24, 0x20, 0x01], // mov byte [rsp+20h], 1 (limit)
+};
+/// No limit asked for: the new value whole, as the title's blend has always given it.
+const SCALED_BLEND_FIXED: &[u8] = &[0xc6, 0x44, 0x24, 0x20, 0x00];
 
 fn mov_rax(value: usize) -> [u8; 10] {
     let mut out = [0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -280,7 +402,17 @@ fn said_done(site: &Site, done: Patched) {
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its code yet.
 pub unsafe fn apply(base: usize, size: usize) {
-    let sites = [&PREV_DAY, &CLEAR, &NOW_CHECK, &PROBES[0], &PROBES[1], &HOLD];
+    let sites = [
+        &PREV_DAY,
+        &CLEAR,
+        &NOW_CHECK,
+        &PROBES[0],
+        &PROBES[1],
+        &HOLD,
+        &BLEND,
+        &SCALED_BLEND,
+        &OVERRIDE_TICK,
+    ];
     // SAFETY: the caller's promise.
     let differs = |s: &&&Site| unsafe { matches(base, size, s) } != Patched::Done;
     if let Some(site) = sites.iter().find(differs) {
@@ -298,9 +430,16 @@ pub unsafe fn apply(base: usize, size: usize) {
             return;
         }
     }
-    for (site, code) in [(&PREV_DAY, PREV_DAY_FIXED), (&CLEAR, CLEAR_FIXED)] {
+    let patch = |site: &Site, code: &[u8]| {
         // SAFETY: the caller's promise; the bytes were compared above.
-        said_done(site, unsafe { write(base, size, site, code) });
+        let done = unsafe { write(base, size, site, code) };
+        said_done(site, done);
+        done
+    };
+    patch(&PREV_DAY, PREV_DAY_FIXED);
+    patch(&CLEAR, CLEAR_FIXED);
+    if patch(&SCALED_BLEND, SCALED_BLEND_FIXED) == Patched::Done {
+        patch(&BLEND, BLEND_FIXED);
     }
 }
 
@@ -319,6 +458,8 @@ unsafe fn redirect(base: usize, size: usize) -> Result<(), &'static str> {
     let hold_code = near(hold_at + HOLD_CALL, &hold)?;
     let probe = near(base + PROBES[0].at, &probe_stub(base))?;
     let look = near(base + NOW_CHECK.at, &look_stub(base))?;
+    let tick_at = base + OVERRIDE_TICK.at;
+    let tick = near(tick_at, &override_tick_stub(base))?;
 
     let mut held = HOLD.bytes.to_vec();
     held[HOLD_CALL..HOLD_CALL + 5].copy_from_slice(&reach(hold_at + HOLD_CALL, hold_code)?);
@@ -331,6 +472,14 @@ unsafe fn redirect(base: usize, size: usize) -> Result<(), &'static str> {
         writes.push((site, code));
     }
     writes.push((&NOW_CHECK, reach(base + NOW_CHECK.at, look)?.to_vec()));
+    let mut ticked = crate::near::jump(tick_at, tick)
+        .ok_or("out of reach")?
+        .to_vec();
+    ticked.extend([0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0]); // nop (never run: the stub jumps back past it)
+    if ticked.len() != OVERRIDE_TICK.bytes.len() {
+        return Err("the countdown's jump does not fill its site");
+    }
+    writes.push((&OVERRIDE_TICK, ticked));
 
     // SAFETY: the entry and its unwind info sit in the stub memory, which is never freed.
     if !unsafe { add_unwind(hold_code, entry) } {
@@ -369,4 +518,208 @@ unsafe fn add_unwind(code: usize, entry: usize) -> bool {
         )
     }
     .is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The blend from its start (+0x5384ee0) to [`BLEND`]'s first byte.
+    const BLEND_HEAD: &[u8] = &[
+        0xc5, 0xea, 0x5c, 0xc1, 0xc4, 0xe2, 0x71, 0x99, 0x05, 0xab, 0x12, 0x7c, 0x05, 0x83, 0x3d,
+        0xbc, 0x12, 0x7c, 0x05, 0xff, 0x8a, 0x44, 0x24, 0x28, 0x74, 0x0d, 0xc5, 0xe2, 0x5c, 0xc8,
+        0xc4, 0xe2, 0x71, 0xb9, 0x05, 0xb5, 0x12, 0x7c, 0x05,
+    ];
+    const BLEND_START: usize = 0x538_4ee0;
+    /// Each RIP-relative field of the blend: where its 4 bytes are and where its instruction
+    /// ends, from the start.
+    const FIELDS: [(usize, usize); 7] = [
+        (0x09, 0x0d),
+        (0x0f, 0x14),
+        (0x23, 0x27),
+        (0x31, 0x36),
+        (0x3d, 0x41),
+        (0x46, 0x4a),
+        (0x52, 0x56),
+    ];
+    /// What the fields name in the title, in the order of the data the test lays out for them.
+    const NAMED: [usize; 6] = [
+        0xab4_6198, // the blend's fraction
+        0xab4_61b0, // the forced weather (-1: none)
+        0xab4_61bc, // the forced weather's weight
+        0xabb_ef4c, // the frame's time
+        0x5fc_6f10, // the sign bit
+        0x5fc_7020, // 0.1
+    ];
+
+    /// The blend's arguments: the value, the previous, next and forced weather's, the limit.
+    type BlendFn = extern "win64" fn(*mut f32, f32, f32, f32, u8);
+
+    struct Blend {
+        call: BlendFn,
+        data: *mut u32,
+    }
+
+    /// The blend with `tail` after its head, its fields pointed at data of our own, set as
+    /// the title would be: no weather forced, the next weather's whole, a frame of 1 second.
+    fn blend(tail: &[u8]) -> Blend {
+        let page = pengvin_linux::sys::page_size();
+        let mut code = BLEND_HEAD.to_vec();
+        code.extend(tail);
+        for (field, end) in FIELDS {
+            let disp = i32::from_le_bytes(code[field..field + 4].try_into().unwrap());
+            let named = (BLEND_START + end).wrapping_add_signed(disp as isize);
+            let slot = NAMED
+                .iter()
+                .position(|&n| n == named)
+                .expect("a field names a known global");
+            let to = page + slot * 4;
+            code[field..field + 4]
+                .copy_from_slice(&((to as i64 - end as i64) as i32).to_le_bytes());
+        }
+        let (place, data) = pengvin_linux::mem::code_with_data(&code, page).unwrap();
+        let data = data.as_ptr() as *mut u32;
+        let values = [
+            1.0f32.to_bits(),
+            u32::MAX,
+            0,
+            1.0f32.to_bits(),
+            0x8000_0000,
+            0.1f32.to_bits(),
+        ];
+        // SAFETY: the data page is ours, writable and large enough.
+        unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), data, values.len()) };
+        Blend {
+            // SAFETY: the code is the blend's, whose arguments this type names.
+            call: unsafe { std::mem::transmute::<*mut u8, BlendFn>(place.as_ptr()) },
+            data,
+        }
+    }
+
+    impl Blend {
+        /// The value `old` blended from 0 (previous weather) toward `next`, `limit` asked for.
+        fn from(&self, old: f32, next: f32, limit: bool) -> f32 {
+            let mut out = old;
+            (self.call)(&mut out, 0.0, next, 0.0, limit as u8);
+            out
+        }
+
+        fn frame_time(&self, seconds: f32) {
+            // SAFETY: the data page is ours.
+            unsafe { self.data.add(3).write(seconds.to_bits()) };
+        }
+
+        fn force(&self, weather: u32, weight: f32) {
+            // SAFETY: the data page is ours.
+            unsafe {
+                self.data.add(1).write(weather);
+                self.data.add(2).write(weight.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn the_title_s_blend_jumps_to_the_new_value_and_the_fixed_one_moves_a_step_a_frame() {
+        // The fix replaces the site whole: no stock byte is left after it.
+        assert_eq!(BLEND_FIXED.len(), BLEND.bytes.len());
+        // A frame of 1 s: a step of 0.1. (name, code, old, next, limit asked, value after)
+        let cases = [
+            ("stock jumps", BLEND.bytes, 0.0, 1.0, true, 1.0),
+            ("a step up", BLEND_FIXED, 0.0, 1.0, true, 0.1),
+            ("a step down", BLEND_FIXED, 1.0, 0.0, true, 0.9),
+            (
+                "a step from the old value",
+                BLEND_FIXED,
+                0.5,
+                1.0,
+                true,
+                0.6,
+            ),
+            (
+                "within a step: the new value",
+                BLEND_FIXED,
+                0.95,
+                1.0,
+                true,
+                1.0,
+            ),
+            (
+                "no limit asked: the new value",
+                BLEND_FIXED,
+                0.0,
+                1.0,
+                false,
+                1.0,
+            ),
+        ];
+        for (name, code, old, next, limit, want) in cases {
+            assert_eq!(blend(code).from(old, next, limit), want, "case {name}");
+        }
+        // A forced weather: no limit, the forced value (0) blended in by its weight.
+        let fixed = blend(BLEND_FIXED);
+        fixed.force(3, 0.5);
+        assert_eq!(fixed.from(0.0, 1.0, true), 0.5);
+    }
+
+    #[test]
+    fn a_steady_weather_keeps_every_blended_value_through_repeated_frames() {
+        // 60 frames of 1/60 s, a steady target of 1.0, the blend fixed. `scale` is what the
+        // caller does to the value after the blend and stores back in place (+0x1f6d20e).
+        let fixed = blend(BLEND_FIXED);
+        fixed.frame_time(1.0 / 60.0);
+        let frames = |limit: u8, scale: f32, start: f32| {
+            (0..60).fold(start, |out, _| fixed.from(out, 1.0, limit != 0) * scale)
+        };
+        // With the limit on, that caller's factor would compound each frame (0.5 -> ~0), which
+        // is why it keeps its value whole.
+        let cases = [
+            // (name, limit flag, scale, start, value after 60 frames)
+            ("an unscaled caller moves 0.1 in a second", 1, 1.0, 0.0, 0.1),
+            ("an unscaled caller at its target", 1, 1.0, 1.0, 1.0),
+            (
+                "the scaled caller, as fixed",
+                SCALED_BLEND_FIXED[4],
+                0.5,
+                0.5,
+                0.5,
+            ),
+        ];
+        for (name, limit, scale, start, want) in cases {
+            let got = frames(limit, scale, start);
+            assert!((got - want).abs() < 1e-5, "case {name}: {got}");
+        }
+    }
+
+    /// [`OVERRIDE_TICK_STUB`] run with `al` (the update's `cl`), the frame's time in xmm0 and
+    /// 1.0 in xmm6: what it leaves in xmm0, xmm2 and xmm3's low lane.
+    fn tick(al: u8, time: f32) -> (f32, f32, f32) {
+        let mut code = OVERRIDE_TICK_STUB.to_vec();
+        code.push(0xc3); // ret
+        let place = pengvin_linux::mem::code(&code).unwrap().as_ptr();
+        let (mut x0, x2, x3): (f32, f32, f32);
+        x0 = time;
+        // SAFETY: the code is the stub's, which changes only xmm0, xmm2, xmm3 and the flags.
+        unsafe {
+            std::arch::asm!(
+                "call {f}",
+                f = in(reg) place,
+                in("al") al,
+                inout("xmm0") x0,
+                out("xmm2") x2,
+                out("xmm3") x3,
+                in("xmm6") 1.0f32,
+                clobber_abi("C"),
+            );
+        }
+        (x0, x2, x3)
+    }
+
+    #[test]
+    fn the_countdown_s_extra_pass_counts_no_time_and_the_frame_s_last_counts_it_all() {
+        assert_eq!(tick(1, 0.016), (0.016, 0.0, 1.0));
+        assert_eq!(tick(0, 0.016), (0.0, 0.0, 1.0));
+        let stub = override_tick_stub(0x1_4000_0000);
+        let back = u64::from_le_bytes(stub[stub.len() - 8..].try_into().unwrap());
+        assert_eq!(back as usize, 0x1_4000_0000 + 0x237_1b9d);
+    }
 }

@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use pengvin_shader::harness::corpus::stages;
 use pengvin_shader::gfx10::decode;
 use pengvin_shader::spirv::{DenormIndependence, FloatModeRoute as Route, program_id, unsupported_float_mode};
-use pengvin_shader::spirv::op_tally;
+use pengvin_shader::spirv::op_tally::{self, Count};
 use pengvin_shader::{LdsLimits, ShaderOptions, translate_gfx10_to_spirv};
 
-static BY_OP: Mutex<BTreeMap<(String, &'static str, &'static str), (u64, u64)>> = Mutex::new(BTreeMap::new());
+static BY_OP: Mutex<BTreeMap<(String, &'static str, &'static str), (Count, Count)>> = Mutex::new(BTreeMap::new());
 
 struct Key {
     digest: u64,
@@ -61,30 +61,55 @@ fn count(code: &[u8], opts: &ShaderOptions) -> Result<usize, String> {
     Ok(n)
 }
 
+const USAGE: &str = "usage: denormal_cost [--modes] [--by-op FILE [--by-blocks] [--by-op-programs ID[,ID...]]] DUMP_DIR";
+
+/// A command line that asks for something this run would not do: say why and exit 2, before any work.
+fn usage_error(why: &str) -> ! {
+    eprintln!("denormal_cost: {why}\n{USAGE}");
+    std::process::exit(2)
+}
+
 fn main() -> io::Result<()> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let usage = "usage: denormal_cost [--modes] [--by-op FILE [--by-op-programs ID[,ID...]]] DUMP_DIR";
-    let modes_only = args.iter().any(|a| a == "--modes");
-    let value = |flag: &str| args.iter().position(|a| a == flag).map(|i| args.get(i + 1).expect(usage).clone());
-    let by_op = value("--by-op").map(PathBuf::from);
-    let named: Vec<u32> = value("--by-op-programs")
-        .map(|v| v.to_string_lossy().split(',').map(|id| u32::from_str_radix(id, 16).expect(usage)).collect())
-        .unwrap_or_default();
+    let mut args = std::env::args_os().skip(1);
+    let (mut modes_only, mut by_blocks) = (false, false);
+    let (mut by_op, mut named, mut dump) = (None, None::<Vec<u32>>, None);
+    while let Some(arg) = args.next() {
+        let mut value = |flag: &str| match args.next() {
+            Some(v) if !v.to_string_lossy().starts_with("--") => v,
+            _ => usage_error(&format!("{flag} takes a value")),
+        };
+        match arg.to_str() {
+            Some("--modes") => modes_only = true,
+            Some("--by-blocks") => by_blocks = true,
+            Some("--by-op") => by_op = Some(PathBuf::from(value("--by-op"))),
+            Some("--by-op-programs") => {
+                let ids = value("--by-op-programs").to_string_lossy().into_owned();
+                let id = |id: &str| {
+                    u32::from_str_radix(id, 16).unwrap_or_else(|_| usage_error(&format!("--by-op-programs: {id} is not a hex program id")))
+                };
+                named = Some(ids.split(',').map(id).collect());
+            }
+            Some(flag) if flag.starts_with("--") => usage_error(&format!("no flag {flag}")),
+            _ if dump.is_none() => dump = Some(PathBuf::from(&arg)),
+            _ => usage_error("one DUMP_DIR"),
+        }
+    }
+    let dump = dump.unwrap_or_else(|| usage_error("no DUMP_DIR"));
+    if by_blocks && by_op.is_none() {
+        usage_error("--by-blocks sorts the --by-op file");
+    }
+    if named.is_some() && by_op.is_none() {
+        usage_error("--by-op-programs adds rows to the --by-op file");
+    }
+    if modes_only && by_op.is_some() {
+        usage_error("--modes stops before the translations --by-op counts, so it would not write the --by-op file");
+    }
+    let named = named.unwrap_or_default();
     if by_op.is_some() && !pengvin_shader::spirv::op_tally::counts() {
         eprintln!("--by-op needs the op-tally feature: cargo run --release -p pengvin-shader --features op-tally --example denormal_cost -- ...");
         std::process::exit(2);
     }
-    let dump = args
-        .iter()
-        .enumerate()
-        .find(|(i, a)| {
-            *a != "--modes"
-                && !matches!(a.to_str(), Some("--by-op" | "--by-op-programs"))
-                && !(*i > 0 && matches!(args[i - 1].to_str(), Some("--by-op" | "--by-op-programs")))
-        })
-        .map(|(_, a)| a)
-        .expect(usage);
-    let mut dirs = std::fs::read_dir(dump)?
+    let mut dirs = std::fs::read_dir(&dump)?
         .map(|e| e.map(|e| e.path()))
         .collect::<io::Result<Vec<PathBuf>>>()?;
     dirs.sort();
@@ -210,10 +235,10 @@ fn main() -> io::Result<()> {
                             .chain(named.contains(&id).then(|| format!("{id:08x}")));
                         for scope in scopes {
                             for (key, n) in &declared {
-                                kept.entry((scope.clone(), key.0, key.1)).or_default().0 += n;
+                                kept.entry((scope.clone(), key.0, key.1)).or_default().0 += *n;
                             }
                             for (key, n) in &software {
-                                kept.entry((scope.clone(), key.0, key.1)).or_default().1 += n;
+                                kept.entry((scope.clone(), key.0, key.1)).or_default().1 += *n;
                             }
                         }
                     }
@@ -246,8 +271,13 @@ fn main() -> io::Result<()> {
     }
     if let Some(path) = by_op {
         let kept = BY_OP.lock().unwrap();
-        let text: String = std::iter::once("scope\top\thelper\tdeclared\tsoftware\n".to_string())
-            .chain(kept.iter().map(|((scope, op, helper), (d, s))| format!("{scope}\t{op}\t{helper}\t{d}\t{s}\n")))
+        let mut rows: Vec<_> = kept.iter().collect();
+        if by_blocks {
+            rows.sort_by_key(|((scope, ..), (_, software))| (scope, std::cmp::Reverse(software.blocks)));
+        }
+        let columns = |c: &Count| format!("{}\t{}\t{}\t{}", c.instructions, c.blocks, c.branches, c.calls);
+        let text: String = std::iter::once("scope\top\thelper\tdeclared_instructions\tdeclared_blocks\tdeclared_branches\tdeclared_calls\tsoftware_instructions\tsoftware_blocks\tsoftware_branches\tsoftware_calls\n".to_string())
+            .chain(rows.into_iter().map(|((scope, op, helper), (d, s))| format!("{scope}\t{op}\t{helper}\t{}\t{}\n", columns(d), columns(s))))
             .collect();
         std::fs::write(&path, text)?;
     }

@@ -109,19 +109,19 @@ fn check(
         .zip(
             audit[..audit_len]
                 .chunks_exact(audit_stride as usize)
-                .flat_map(|record| record[..stride as usize].chunks_exact(2)),
+                .flat_map(|record| record[..stride as usize].as_chunks::<2>().0),
         )
         .filter(|(expected, actual)| expected != actual)
         .count();
     let store_wrong = input[..input_len]
         .as_chunks::<2>().0.iter()
-        .zip(dest[..input_len].chunks_exact(2))
+        .zip(dest[..input_len].as_chunks::<2>().0)
         .filter(|(expected, actual)| expected != actual)
         .count();
     let oob_load_wrong = audit[audit_len..audit_len + (LANES * audit_stride) as usize]
         .chunks_exact(audit_stride as usize)
-        .flat_map(|record| record[..stride as usize].chunks_exact(2))
-        .filter(|word| word != &[0u8, 0])
+        .flat_map(|record| record[..stride as usize].as_chunks::<2>().0)
+        .filter(|word| **word != [0u8, 0])
         .count();
     let oob_store_wrong = dest[input_len..]
         .iter()

@@ -124,6 +124,24 @@ pub fn label(recording: &Recording, reason: Reason) -> String {
     }
 }
 
+pub(super) fn wake_for(wakes: &[(u64, u32)], switches: &[(u64, u8)], since: u64, until: u64) -> Option<(u32, u64)> {
+    let at = wakes.partition_point(|&(when, _)| when <= until);
+    if let Some(&(when, waker)) = wakes[..at].last()
+        && when >= since
+    {
+        return Some((waker, when));
+    }
+    let &(when, waker) = wakes.get(at)?;
+    if when - until > SLACK {
+        return None;
+    }
+    let next = switches.partition_point(|&(t, _)| t <= until);
+    if switches.get(next).is_some_and(|&(t, _)| t <= when) {
+        return None;
+    }
+    Some((waker, until))
+}
+
 fn family(name: &str) -> &'static str {
     match name {
         name if name.starts_with("gfx") => "graphics",
@@ -263,9 +281,8 @@ impl Timeline {
 
     pub fn woken(&self, stream: u32, since: u64, until: u64) -> Option<(u32, u64)> {
         let wakes = self.wakes.get(stream as usize)?;
-        let at = wakes.partition_point(|&(when, _)| when <= until + SLACK);
-        let (when, waker) = *wakes.get(at.checked_sub(1)?)?;
-        (when + SLACK >= since).then_some((waker, when.min(until)))
+        let switches = self.switches.get(stream as usize).map_or(&[][..], Vec::as_slice);
+        wake_for(wakes, switches, since, until)
     }
 
     fn finished(&self, t: u64) -> Option<(u64, usize)> {

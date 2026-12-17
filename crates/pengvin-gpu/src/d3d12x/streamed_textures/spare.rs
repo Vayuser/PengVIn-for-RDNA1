@@ -53,8 +53,6 @@ fn class(cap: usize) -> Option<usize> {
         .then(|| (cap / SMALLEST).trailing_zeros() as usize)
 }
 
-/// A block's layout: the allocator's own alignment, so a new block is `calloc`'s, as main's
-/// buffer (`vec![0u8; len]`) was.
 fn layout(cap: usize) -> Layout {
     Layout::from_size_align(cap, 16).expect("a block's layout")
 }
@@ -107,14 +105,12 @@ impl Store {
         match kept {
             Some(at) => {
                 self.taken.fetch_add(1, Relaxed);
-                // SAFETY: a block of `cap >= len` bytes kept here, ours alone.
-                unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
                 at as *mut u8
             }
             None => {
                 self.made.fetch_add(1, Relaxed);
                 // SAFETY: a layout of more than zero bytes.
-                let at = unsafe { std::alloc::alloc_zeroed(layout(cap)) };
+                let at = unsafe { std::alloc::alloc(layout(cap)) };
                 if at.is_null() {
                     std::alloc::handle_alloc_error(layout(cap));
                 }

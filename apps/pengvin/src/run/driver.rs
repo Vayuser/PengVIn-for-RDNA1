@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::settings::{Family, Settings, Vulkan};
+use pengvin_core::config::Source;
+use pengvin_gpu::vk::host::{MenuFacts, Rdna};
 
-const AMD: u32 = 0x1002;
+use crate::settings::{Family, Resolved, Settings, Vulkan};
+
+pub const AMD: u32 = 0x1002;
 const NVIDIA: u32 = 0x10de;
 const NVIDIA_VERSION: &str = "/proc/driver/nvidia/version";
 const NVIDIA_ICD: &str = "/usr/share/vulkan/icd.d/nvidia_icd.json";
@@ -68,6 +71,23 @@ pub fn gpus() -> Vec<Gpu> {
     found
 }
 
+impl Gpu {
+    pub fn device_id(&self) -> Option<u32> {
+        hex(&self.device).and_then(|id| u32::try_from(id).ok())
+    }
+
+    fn rdna4(&self) -> bool {
+        self.device_id().is_some_and(|id| MenuFacts::resolve(self.vendor, id, "").rdna == Rdna::Rdna4)
+    }
+}
+
+/// Whether `dev.shadow_batch` starts on: an AMD card is RDNA 4. Other AMD cards beside it, such as a Ryzen
+/// processor's integrated graphics, don't turn it off: the GPU side batches only once the Vulkan device it runs on
+/// is GFX12 on RADV with indirect mesh draws, so a run that lands on another card never batches.
+fn batches_shadows(gpus: &[Gpu]) -> bool {
+    gpus.iter().any(|gpu| gpu.vendor == AMD && gpu.rdna4())
+}
+
 fn nvidia_version() -> Option<String> {
     let text = std::fs::read_to_string(NVIDIA_VERSION).ok()?;
     let line = text
@@ -85,6 +105,17 @@ pub struct Driver {
 }
 
 impl Driver {
+    pub fn for_run(resolved: &mut Resolved, gpus: &[Gpu]) -> Self {
+        let driver = Self::choose(&resolved.settings, gpus);
+        if matches!(resolved.origins.of("dev.shadow_batch"), Source::Default) {
+            let overridden = resolved.settings.driver.env.keys().any(|key| {
+                matches!(key.as_str(), "VK_DRIVER_FILES" | "VK_ICD_FILENAMES" | "VK_ADD_DRIVER_FILES")
+            });
+            resolved.settings.dev.shadow_batch = driver.family == Family::Radv && !overridden && batches_shadows(gpus);
+        }
+        driver
+    }
+
     pub fn choose(settings: &Settings, gpus: &[Gpu]) -> Self {
         let named = |family, icd, reason: &str| Self {
             family,
@@ -235,4 +266,37 @@ pub fn mangohud_layer() -> bool {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             name.contains("mangohud") && name.ends_with(".json")
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card(vendor: u32, device: &str) -> Gpu {
+        Gpu {
+            sysfs: PathBuf::new(),
+            vendor,
+            device: device.to_owned(),
+            revision: String::new(),
+            boot: false,
+            memory: 0,
+        }
+    }
+
+    #[test]
+    fn shadow_batching_starts_on_with_an_rdna4_card_whatever_sits_beside_it() {
+        let rx_9070_xt = || card(AMD, "0x7550");
+        let radeon_610m = || card(AMD, "0x13c0");
+        let rx_7900_xtx = || card(AMD, "0x744c");
+        let cases = [
+            ("RDNA 4 alone", vec![rx_9070_xt()], true),
+            ("RDNA 4 beside a Ryzen's integrated graphics", vec![radeon_610m(), rx_9070_xt()], true),
+            ("integrated graphics alone", vec![radeon_610m()], false),
+            ("RDNA 3 alone", vec![rx_7900_xtx()], false),
+            ("no GPU found", vec![], false),
+        ];
+        for (case, gpus, want) in cases {
+            assert_eq!(batches_shadows(&gpus), want, "{case}");
+        }
+    }
 }

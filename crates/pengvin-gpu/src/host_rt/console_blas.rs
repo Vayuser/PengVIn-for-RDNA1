@@ -568,10 +568,13 @@ mod tests {
 
     #[test]
     fn node_pointers_decode_as_the_walks_read_them() {
-        assert_eq!(NodeKind::of(0x65), NodeKind::Box32);
-        assert_eq!(node_offset(0x65), 0x300);
-        assert_eq!(node_offset(0x4000_000d), node_offset(0x0d));
-        assert_eq!(NodeKind::of(0x4000_000d), NodeKind::Box32);
+        for (ptr, kind, offset) in [
+            (0x65, NodeKind::Box32, 0x300),
+            (0x4000_000d, NodeKind::Box32, 64),
+            (0x16, NodeKind::Instance, 0x80),
+        ] {
+            assert_eq!((NodeKind::of(ptr), node_offset(ptr)), (kind, offset), "{ptr:#x}");
+        }
         assert_eq!(NodeKind::Box32.bytes(), 128);
         assert_eq!(NodeKind::Box16.bytes(), 64);
     }
@@ -669,6 +672,10 @@ mod tests {
 
     #[test]
     fn fixture_bytes_decode_to_a_two_triangle_geometry() {
+        let leaf = ConsoleTriangleLeaf::parse(&FIXTURE[0xc0..]).unwrap();
+        assert_eq!((leaf.geometry_index(), leaf.geometry_flags()), (2, 1));
+        assert!(leaf.has_second_triangle());
+        assert_eq!((leaf.prim_id_0, leaf.prim_id_1, leaf.triangle_id), (40, 41, 0x0909));
         let out = extract_triangles(&FIXTURE).unwrap();
         let h = out.header.unwrap();
         assert_eq!(

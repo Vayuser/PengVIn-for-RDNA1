@@ -1,7 +1,7 @@
 //! Sign (title): stick right -> yaw delta negative, stick up -> pitch delta positive; mouse raw counts are +x right, +y down (`yaw += -dx * k`, `pitch += -dy * k`).
 
 use pengvin_probe::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 // Title RVAs (Series 1.0.2.1): S's update 0x14420a0e0 calls aggregator 0x140e4e3d0(S+0xa70, ...) at +0x420a142;
 // normal look component update at +0x98a67c yields S = [component + 0x58] + 0x1250 (S+0x10 yaw, S+0x14 pitch; agg+0x90 last-input clock, agg+0x94 moving flag).
@@ -53,10 +53,6 @@ pub(crate) fn player_look_state() -> Option<usize> {
 
 static PENDING: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
 
-static CALLS: AtomicU64 = AtomicU64::new(0);
-static OTHERS: AtomicU64 = AtomicU64::new(0);
-static STALE: AtomicU64 = AtomicU64::new(0);
-
 struct Last {
     agg: usize,
     left: [f32; 2],
@@ -82,13 +78,13 @@ pub fn feed(dx: f32, dy: f32) {
     }
     if dx != 0.0 || dy != 0.0 {
         *MOVED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
-        let lock_on = in_lock_on();
-        if lock_on || in_alt_view() {
+        let steers = title_steers();
+        if steers || in_alt_view() {
             let mut a = ALT_FEED.lock().unwrap_or_else(|e| e.into_inner());
             a.0 += f64::from(dx);
             a.1 += f64::from(dy);
         }
-        if lock_on {
+        if steers {
             return;
         }
     }
@@ -135,7 +131,6 @@ fn aiming(base: usize) -> bool {
 /// `agg` = S + 0xa70 (the delta: yaw at +0, pitch at +4).
 extern "win64" fn after_aggregate(agg: usize) {
     let base = BASE.load(Ordering::Relaxed);
-    CALLS.fetch_add(1, Ordering::Relaxed);
     let comp = COMPONENT_SLOT.load(Ordering::Relaxed);
     // SAFETY: our own slot, written by the capture stub; then the component's owner pointer
     // (the component is alive while its update runs, which is what filled the slot).
@@ -161,8 +156,7 @@ extern "win64" fn after_aggregate(agg: usize) {
     }
     let target = view_look_state().map_or(player_agg, |s| s + AGG_IN_S);
     if agg != target {
-        OTHERS.fetch_add(1, Ordering::Relaxed);
-        if agg != player_agg {
+        if agg != player_agg && crate::settings::settings().rico.listen {
             *LAST_OTHER.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((agg, std::time::Instant::now()));
         }
@@ -170,7 +164,7 @@ extern "win64" fn after_aggregate(agg: usize) {
     }
     {
         static TARGET: AtomicUsize = AtomicUsize::new(0);
-        if TARGET.swap(agg, Ordering::Relaxed) != agg {
+        if TARGET.load(Ordering::Relaxed) != agg && TARGET.swap(agg, Ordering::Relaxed) != agg {
             tracing::info!(target: "turn", agg = format_args!("{agg:#x}"), player = agg == player_agg, "mouse turn: turns this look state now");
         }
     }
@@ -209,7 +203,6 @@ extern "win64" fn after_aggregate(agg: usize) {
             && cur[0] == last.left[0] * f[0]
             && cur[1] == last.left[1] * f[1]
         {
-            STALE.fetch_add(1, Ordering::Relaxed);
             cur[0] -= last.added[0] * f[0];
             cur[1] -= last.added[1] * f[1];
         }
@@ -253,7 +246,9 @@ extern "win64" fn after_aggregate(agg: usize) {
         }
     }
     drop(last_move);
-    log_second(aim, dx, dy, yaw, pitch);
+    if cfg!(feature = "diagnostics") {
+        log_second(aim, dx, dy, yaw, pitch);
+    }
 }
 
 fn log_second(aim: bool, dx: f64, dy: f64, yaw: f32, pitch: f32) {
@@ -288,10 +283,6 @@ fn log_second(aim: bool, dx: f64, dy: f64, yaw: f32, pitch: f32) {
                 aim_frames = a.aim_frames,
                 counts = format_args!("{:.0},{:.0}", a.counts.0, a.counts.1),
                 turned_deg = format_args!("{:.2},{:.2}", a.turned.0.to_degrees(), a.turned.1.to_degrees()),
-                calls = CALLS.load(Ordering::Relaxed),
-                other_s = OTHERS.load(Ordering::Relaxed),
-                look_at_skips = LOOK_AT_SKIPS.load(Ordering::Relaxed),
-                stale = STALE.load(Ordering::Relaxed),
                 "mouse turn"
             );
         }
@@ -312,17 +303,133 @@ const BASE_EVAL_CALL: usize = 0x420_a191;
 const BASE_EVAL: usize = 0x20b_7a00;
 type BaseEval = unsafe extern "win64" fn(usize, u8);
 static VEHICLE_HOLDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BENCHMARK_CAMERA_ASKED: AtomicBool = AtomicBool::new(false);
+static BENCHMARK_CAMERA_BOUND: AtomicBool = AtomicBool::new(false);
+static BENCHMARK_CAMERA_PENDING: AtomicBool = AtomicBool::new(false);
+static BENCHMARK_CAMERA: Mutex<CameraExchange> = Mutex::new(CameraExchange::Idle);
+
+#[derive(Debug)]
+pub struct SavedPlayerLook {
+    component: usize,
+    bits: [u64; 2],
+}
+
+enum CameraExchange {
+    Idle,
+    Capture,
+    Captured(SavedPlayerLook),
+    Restore(SavedPlayerLook),
+    Restored(bool),
+}
+
+pub fn enable_benchmark_camera() {
+    BENCHMARK_CAMERA_ASKED.store(true, Ordering::Relaxed);
+}
+
+pub fn request_player_look_snapshot() -> bool {
+    if !BENCHMARK_CAMERA_BOUND.load(Ordering::Acquire)
+        || crate::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed)
+    {
+        return false;
+    }
+    queue_camera_exchange(CameraExchange::Capture);
+    true
+}
+
+pub fn take_player_look_snapshot() -> Option<SavedPlayerLook> {
+    let mut exchange = BENCHMARK_CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+    if !matches!(*exchange, CameraExchange::Captured(_)) {
+        return None;
+    }
+    let CameraExchange::Captured(saved) = std::mem::replace(&mut *exchange, CameraExchange::Idle) else {
+        unreachable!("checked above");
+    };
+    Some(saved)
+}
+
+pub fn restore_player_look(saved: SavedPlayerLook) {
+    queue_camera_exchange(CameraExchange::Restore(saved));
+}
+
+pub fn player_look_restored() -> Option<bool> {
+    let exchange = BENCHMARK_CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+    match *exchange {
+        CameraExchange::Restored(applied) => Some(applied),
+        _ => None,
+    }
+}
+
+pub fn cancel_player_look_exchange() {
+    queue_camera_exchange(CameraExchange::Idle);
+}
+
+fn queue_camera_exchange(exchange: CameraExchange) {
+    let mut slot = BENCHMARK_CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+    let pending = !matches!(exchange, CameraExchange::Idle);
+    *slot = exchange;
+    BENCHMARK_CAMERA_PENDING.store(pending, Ordering::Release);
+}
+
+const LOOK_PAIR_OFFSETS: [usize; 2] = [0x10, 0x1c88];
+
+impl SavedPlayerLook {
+    fn capture(component: usize, mut read: impl FnMut(usize) -> u64) -> Self {
+        Self { component, bits: LOOK_PAIR_OFFSETS.map(|offset| read(component + offset)) }
+    }
+
+    fn apply(&self, component: usize, in_vehicle: bool, mut write: impl FnMut(usize, u64)) -> bool {
+        if self.component != component || in_vehicle {
+            return false;
+        }
+        for (offset, bits) in LOOK_PAIR_OFFSETS.into_iter().zip(self.bits) {
+            write(component + offset, bits);
+        }
+        true
+    }
+}
+
+fn exchange_player_look(s: usize) {
+    if !BENCHMARK_CAMERA_PENDING.load(Ordering::Acquire) || player_look_state() != Some(s) {
+        return;
+    }
+    let mut exchange = BENCHMARK_CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+    let in_vehicle = crate::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed);
+    match &*exchange {
+        CameraExchange::Capture if !in_vehicle => {
+            // SAFETY: base_eval is reading the same live component before the title consumes it.
+            let saved = SavedPlayerLook::capture(s, |at| unsafe { (at as *const u64).read_volatile() });
+            tracing::info!(camera_bits = ?saved.bits, "benchmark: saved player camera");
+            *exchange = CameraExchange::Captured(saved);
+        }
+        CameraExchange::Restore(saved) => {
+            // SAFETY: apply checks the component against the snapshot before writing the two pairs.
+            let applied = saved.apply(s, in_vehicle, |at, bits| unsafe { (at as *mut u64).write_volatile(bits) });
+            tracing::info!(applied, camera_bits = ?saved.bits, "benchmark: reapplied player camera when component matched");
+            *exchange = CameraExchange::Restored(applied);
+        }
+        _ => return,
+    }
+    BENCHMARK_CAMERA_PENDING.store(false, Ordering::Release);
+}
 
 fn vehicle_hold_on() -> bool {
     crate::settings::settings().rico.vehicle_hold
 }
 
+/// The hook is also installed for the benchmark camera, so the setting is checked here as well.
+fn holds_vehicle_look(setting: bool, mouse_moved: bool, in_vehicle: bool) -> bool {
+    setting && mouse_moved && in_vehicle
+}
+
 unsafe extern "win64" fn base_eval(block: usize, flag: u8) {
     let s = block.wrapping_sub(0x40);
-    if VEHICLE_HOLDING.load(Ordering::Relaxed)
-        && crate::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed)
-        && !reveal_key_held()
+    if holds_vehicle_look(
+        vehicle_hold_on(),
+        VEHICLE_HOLDING.load(Ordering::Relaxed),
+        crate::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed),
+    ) && !reveal_key_held()
         && player_look_state() == Some(s)
+        && !title_steers()
     {
         // SAFETY: the player's look state, inside its own update on the game's thread: its own
         // saved view (8 bytes: yaw, pitch) over its own source, as the title copies them.
@@ -331,6 +438,7 @@ unsafe extern "win64" fn base_eval(block: usize, flag: u8) {
             std::ptr::write_volatile((s + 0x1c88) as *mut u64, saved);
         }
     }
+    exchange_player_look(s);
     // SAFETY: the title's own function, called as the title called it.
     let original: BaseEval =
         unsafe { std::mem::transmute(BASE.load(Ordering::Relaxed) + BASE_EVAL) };
@@ -365,10 +473,18 @@ pub unsafe fn install(base: usize) {
     s.extend_from_slice(&[0xff, 0xd0, 0x48, 0x89, 0xd9, 0x48, 0xb8]);
     s.extend_from_slice(&(after_aggregate as *const () as usize as u64).to_le_bytes());
     s.extend_from_slice(&[0xff, 0xd0, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3]);
-    let thunk = page + 0x100;
-    let mut j = vec![0x48, 0xb8];
-    j.extend_from_slice(&(look_at_set as LookAtSet as usize as u64).to_le_bytes());
-    j.extend_from_slice(&[0xff, 0xe0]);
+    // 3. One thunk per caller of the set: mov r8d, caller; mov rax, look_at_set; jmp rax.
+    let thunk = |i: usize| page + 0x180 + 0x20 * i;
+    let thunks: Vec<Vec<u8>> = (0..SET_CALLS.len())
+        .map(|i| {
+            let mut j = vec![0x41, 0xb8];
+            j.extend_from_slice(&(i as u32).to_le_bytes());
+            j.extend_from_slice(&[0x48, 0xb8]);
+            j.extend_from_slice(&(look_at_set as SetFrom as usize as u64).to_le_bytes());
+            j.extend_from_slice(&[0xff, 0xe0]);
+            j
+        })
+        .collect();
     let eval = page + 0x140;
     let mut e = vec![0x48, 0xb8];
     e.extend_from_slice(&(base_eval as BaseEval as usize as u64).to_le_bytes());
@@ -378,7 +494,9 @@ pub unsafe fn install(base: usize) {
         std::ptr::copy_nonoverlapping(e.as_ptr(), eval as *mut u8, e.len());
         std::ptr::copy_nonoverlapping(code.as_ptr(), cap as *mut u8, code.len());
         std::ptr::copy_nonoverlapping(s.as_ptr(), agg as *mut u8, s.len());
-        std::ptr::copy_nonoverlapping(j.as_ptr(), thunk as *mut u8, j.len());
+        for (i, j) in thunks.iter().enumerate() {
+            std::ptr::copy_nonoverlapping(j.as_ptr(), thunk(i) as *mut u8, j.len());
+        }
     }
     if !seal_stubs(page) {
         tracing::warn!(target: "turn", "mouse turn: the stubs' page could not be sealed; not installed");
@@ -412,21 +530,29 @@ pub unsafe fn install(base: usize) {
     }
     COMPONENT_SLOT.store(slot, Ordering::Relaxed);
     BASE.store(base, Ordering::Relaxed);
-    let at = base + LOOK_AT_CALL;
-    // SAFETY: the title's 5-byte call, checked before it changes.
-    let look_at = unsafe {
-        match (rel32(at + 5, base + LOOK_AT_SET), rel32(at + 5, thunk)) {
-            (Some(old), Some(new)) => patch(
-                at,
-                &[&[0xe8][..], &old[..]].concat(),
-                &[&[0xe8][..], &new[..]].concat(),
-            ),
-            _ => false,
-        }
-    };
+    let sets: Vec<String> = SET_CALLS
+        .iter()
+        .enumerate()
+        .map(|(i, &(site, name))| {
+            let at = base + site;
+            // SAFETY: the title's 5-byte call, checked before it changes.
+            let done = unsafe {
+                match (rel32(at + 5, base + LOOK_AT_SET), rel32(at + 5, thunk(i))) {
+                    (Some(old), Some(new)) => patch(
+                        at,
+                        &[&[0xe8][..], &old[..]].concat(),
+                        &[&[0xe8][..], &new[..]].concat(),
+                    ),
+                    _ => false,
+                }
+            };
+            format!("{name}={}", if done { "ok" } else { "SKIPPED (bytes differ)" })
+        })
+        .collect();
+    let look_at = sets.join(" ");
     let at = base + BASE_EVAL_CALL;
     // SAFETY: the title's 5-byte call, checked before it changes.
-    let vehicle_hold = vehicle_hold_on()
+    let base_eval_installed = (vehicle_hold_on() || BENCHMARK_CAMERA_ASKED.load(Ordering::Relaxed))
         && unsafe {
             match (rel32(at + 5, base + BASE_EVAL), rel32(at + 5, eval)) {
                 (Some(old), Some(new)) => patch(
@@ -437,6 +563,7 @@ pub unsafe fn install(base: usize) {
                 _ => false,
             }
         };
+    BENCHMARK_CAMERA_BOUND.store(base_eval_installed, Ordering::Release);
     {
         // SAFETY: before the title runs.
         if let Some(original) = unsafe {
@@ -449,7 +576,7 @@ pub unsafe fn install(base: usize) {
             LOOK_AT_ORIGINAL.store(original, Ordering::Relaxed);
         }
     }
-    tracing::info!(target: "turn", stubs = %ok.join(" "), look_at, vehicle_hold, tune = ?crate::mouse_tune::current(), "mouse turn installed: mouse motion is added to the title's turn delta");
+    tracing::info!(target: "turn", stubs = %ok.join(" "), set_calls = %look_at, vehicle_hold = base_eval_installed && vehicle_hold_on(), base_eval_installed, tune = ?crate::mouse_tune::current(), "mouse turn installed: mouse motion is added to the title's turn delta");
 }
 
 /// The binoculars' look state is [look-at + 0x20]; `0x140ed5040` builds the camera's matrix from it ([camera + 0x58]).
@@ -471,92 +598,117 @@ pub(crate) fn in_alt_view() -> bool {
     let player = PLAYER_AGG.load(Ordering::Relaxed);
     let on = player != 0 && view_look_state() == Some(player - AGG_IN_S) && reveal_key_held();
     static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if WAS.swap(on, Ordering::Relaxed) != on {
+    if WAS.load(Ordering::Relaxed) != on && WAS.swap(on, Ordering::Relaxed) != on {
         tracing::info!(target: "turn", on, "mouse turn: the Alt view (its icon picker gets the mouse)");
     }
     on
 }
 
-fn in_lock_on() -> bool {
-    let player = PLAYER_AGG.load(Ordering::Relaxed);
-    let aim = aiming_now();
+/// The look state the mouse turns now: the binoculars' while they are up, else the player's.
+fn mouse_look_state() -> Option<usize> {
+    view_look_state().or_else(player_look_state)
+}
+
+/// A weapon's aim: the mouse is the aim there, and the title's aim help is skipped while it moves.
+/// Unarmed, the aim key locks on to a person (the greet and emote wheel actions are on then).
+fn weapon_aim() -> bool {
     let (greet, emote_wheel) = crate::keyboard_events::unarmed_parts();
-    let veh = crate::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed);
-    let reveal = reveal_key_held();
-    let view = view_look_state();
-    let player_state = player.checked_sub(AGG_IN_S).filter(|_| player != 0);
-    let target = look_at_set_since_aim(aim);
-    let person = aim && greet && emote_wheel && target;
-    // Right click on an object (the TV): its interaction action held and the camera pointed at it,
-    // armed or not: the mouse then stays off the camera, as locked on to a person. An aim holds
-    // that action too, with INPUT_AIM; the object's hold never holds INPUT_AIM.
-    let object_held = !aim && crate::keyboard_events::action_held(OBJECT_LOOK);
-    let object = object_held && look_at_set_since_object(object_held);
-    let on = player != 0 && (person || object) && !veh && !reveal && view == player_state;
-    static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    static SAID_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    let changed = WAS.swap(on, Ordering::Relaxed) != on;
-    let held_off = (aim || object_held) && {
-        let mut said = SAID_AT.lock().unwrap_or_else(|e| e.into_inner());
-        let due = said.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1));
-        if due {
-            *said = Some(std::time::Instant::now());
-        }
-        due
+    aiming_now() && !(greet && emote_wheel)
+}
+
+/// Whether the title points the camera the mouse turns, so the mouse keeps off it and pushes the
+/// right stick instead, as a pad's stick would ([`lock_on_flick`]): the title then decides what
+/// the push does (the next target, breaking away, nothing), as it does for a pad.
+///
+/// The title's own act decides, not a guess at its mode: a set of that look state by any of the
+/// set's callers ([`SET_CALLS`]: a lock-on, an object held to look at, a scripted view) hands the
+/// camera over ([`Steering`]). Two views keep the mouse: a weapon's aim and the Alt view, whose
+/// picker has its own path ([`alt_view_stick`]).
+fn title_steers() -> bool {
+    let (steered, key_hold, gap) = {
+        let mut s = STEERING.lock().unwrap_or_else(|e| e.into_inner());
+        // The key matters only to a lock-on already held by it.
+        let key = s.key_hold && crate::keyboard_events::aim_key_held();
+        let steered = s.steers(std::time::Instant::now(), key);
+        (steered, s.key_hold, s.longest_gap)
     };
-    if changed || held_off {
-        let fmt = |v: Option<usize>| v.map_or_else(|| "-".to_string(), |v| format!("{v:#x}"));
-        let (set_ms, sets_1s) = look_at_sets_seen();
-        // The look-at object's words at +0x28 / +0x30 / +0x38 (the Alt view's keeps the object
-        // it points the camera along at +0x28): which says there is a target is not known.
-        let this = LOOK_AT_THIS.load(Ordering::Relaxed);
-        let word = |off: usize| {
-            let mut w = [0u8; 8];
-            if this != 0 && pengvin_linux::fault::read(this + off, &mut w) {
-                format!("{:#x}", u64::from_le_bytes(w))
-            } else {
-                "-".to_string()
-            }
-        };
-        let words = format!("{} {} {}", word(0x28), word(0x30), word(0x38));
+    let alt = steered && in_alt_view();
+    let weapon = steered && weapon_aim();
+    let on = steered && !alt && !weapon;
+    static WAS: AtomicBool = AtomicBool::new(false);
+    if WAS.load(Ordering::Relaxed) != on && WAS.swap(on, Ordering::Relaxed) != on {
+        let last = LAST_SET.lock().unwrap_or_else(|e| e.into_inner()).map(|(site, _)| SET_CALLS[site].1);
         tracing::info!(
             target: "turn",
             on,
-            aim,
-            greet,
-            emote_wheel,
-            veh,
-            reveal,
-            view = %fmt(view),
-            player = %fmt(player_state),
-            target,
-            object_held,
-            object,
-            look_ats = %look_ats_seen(),
-            set_ms = %set_ms,
-            sets_1s,
-            look_at_28_30_38 = %words,
-            "mouse turn: lock-on (the mouse picks the target){}",
-            if changed { "" } else if on { ": aiming, on" } else { ": aiming, held off" }
+            steered,
+            key_hold,
+            alt,
+            weapon,
+            veh = crate::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed),
+            last_set_by = last.unwrap_or("-"),
+            longest_gap_ms = gap.as_millis(),
+            "mouse turn: the title points the camera (the mouse pushes the right stick)"
         );
+        STEERING.lock().unwrap_or_else(|e| e.into_inner()).longest_gap = std::time::Duration::ZERO;
     }
     on
 }
 
-static LOOK_ATS: Mutex<Vec<(usize, usize, std::time::Instant)>> = Mutex::new(Vec::new());
+/// How long after the title's last set of the look state it still has the camera: the look-at
+/// (title +0x975f0d) sets only when the direction it wants has moved past a small step since its
+/// last set, so a steady lock-on sets in bursts, not every frame.
+const STEER_GAP: std::time::Duration = std::time::Duration::from_millis(500);
 
-fn look_ats_seen() -> String {
-    let seen = LOOK_ATS.lock().unwrap_or_else(|e| e.into_inner());
-    let recent: Vec<String> = seen
-        .iter()
-        .filter(|(_, _, at)| at.elapsed() < std::time::Duration::from_millis(200))
-        .map(|(this, s, at)| format!("{this:#x}:{s:#x}:{}", at.elapsed().as_millis()))
-        .collect();
-    if recent.is_empty() { "-".to_string() } else { recent.join(" ") }
+/// Who has the camera the mouse turns, from the title's sets of it: the title, from a set, while
+/// its sets keep coming ([`STEER_GAP`]) or while the aim key held at a set stays held (a lock-on
+/// lasts while its key does, as with a pad's trigger). A run of sets that a weapon's aim was part
+/// of stays the mouse's to its end: the look-at's aim help sets once more as the aim ends.
+struct Steering {
+    last_set: Option<std::time::Instant>,
+    key_hold: bool,
+    weapon_run: bool,
+    longest_gap: std::time::Duration,
 }
 
+impl Steering {
+    const fn new() -> Self {
+        Self { last_set: None, key_hold: false, weapon_run: false, longest_gap: std::time::Duration::ZERO }
+    }
+
+    fn set(&mut self, now: std::time::Instant, key_held: bool, weapon: bool) {
+        let gap = self.last_set.map(|at| now.duration_since(at));
+        if gap.is_some_and(|gap| gap < STEER_GAP) {
+            self.longest_gap = self.longest_gap.max(gap.unwrap_or_default());
+            self.weapon_run |= weapon;
+        } else {
+            self.weapon_run = weapon;
+        }
+        self.key_hold |= key_held;
+        self.last_set = Some(now);
+    }
+
+    fn recent(&self, now: std::time::Instant) -> bool {
+        self.last_set.is_some_and(|at| now.duration_since(at) < STEER_GAP)
+    }
+
+    /// Whether the sets now are a weapon's aim's (the mouse keeps the camera through them).
+    fn weapon(&self, now: std::time::Instant) -> bool {
+        self.weapon_run && self.recent(now)
+    }
+
+    fn steers(&mut self, now: std::time::Instant, key_held: bool) -> bool {
+        self.key_hold &= key_held;
+        !self.weapon(now) && (self.key_hold || self.recent(now))
+    }
+}
+
+static STEERING: Mutex<Steering> = Mutex::new(Steering::new());
+static LAST_SET: Mutex<Option<(usize, std::time::Instant)>> = Mutex::new(None);
+
+/// A lock-on: the title points the camera while the aim key holds it.
 pub fn lock_on_now() -> bool {
-    in_lock_on()
+    title_steers() && STEERING.lock().unwrap_or_else(|e| e.into_inner()).key_hold
 }
 
 /// INPUT_REVEAL_HUD held, as the title has it: Windows' key state did not show Alt held under Wine.
@@ -571,8 +723,9 @@ const ALT_FEED_COUNTS: f64 = 40.0;
 pub fn alt_view_stick() -> Option<(f32, f32)> {
     let (dx, dy) = std::mem::take(&mut *ALT_FEED.lock().unwrap_or_else(|e| e.into_inner()));
     let alt = in_alt_view();
-    if !alt && in_lock_on() {
-        return lock_on_flick(dx, dy);
+    if !alt && title_steers() {
+        // At rest the stick is left to the else branch (the arrows' d-pad, the device given back).
+        return lock_on_flick(dx, dy).filter(|&(x, y)| x != 0.0 || y != 0.0);
     }
     if !alt || (dx == 0.0 && dy == 0.0) {
         return None;
@@ -624,13 +777,15 @@ fn lock_on_flick(dx: f64, dy: f64) -> Option<(f32, f32)> {
     let dir = ((sx / dist) as f32, (-sy / dist) as f32);
     f.push = Some((dir, now));
     f.sum = (0.0, 0.0);
-    tracing::info!(
-        target: "turn",
-        x = dir.0,
-        y = dir.1,
-        counts = format_args!("{sx:.0},{sy:.0}"),
-        "lock-on: a mouse flick pushes the right stick (the next target)"
-    );
+    if cfg!(feature = "diagnostics") {
+        tracing::info!(
+            target: "turn",
+            x = dir.0,
+            y = dir.1,
+            counts = format_args!("{sx:.0},{sy:.0}"),
+            "lock-on: a mouse flick pushes the right stick (the next target)"
+        );
+    }
     Some(dir)
 }
 
@@ -655,22 +810,7 @@ type LookAtUpdate = unsafe extern "win64" fn(usize);
 
 unsafe extern "win64" fn look_at_update(this: usize) {
     LOOK_AT_THIS.store(this, Ordering::Relaxed);
-    let now = std::time::Instant::now();
-    *LOOK_AT_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
-    {
-        // SAFETY: the look-at's object, running its update now.
-        let s = unsafe { std::ptr::read_volatile((this + 0x20) as *const usize) };
-        let mut seen = LOOK_ATS.lock().unwrap_or_else(|e| e.into_inner());
-        match seen.iter_mut().find(|e| e.0 == this) {
-            Some(e) => *e = (this, s, now),
-            None => {
-                if seen.len() >= 8 {
-                    seen.remove(0);
-                }
-                seen.push((this, s, now));
-            }
-        }
-    }
+    *LOOK_AT_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     // SAFETY: the trampoline runs the displaced head and goes on in the title's update.
     unsafe {
         std::mem::transmute::<usize, LookAtUpdate>(LOOK_AT_ORIGINAL.load(Ordering::Relaxed))(this)
@@ -679,85 +819,142 @@ unsafe extern "win64" fn look_at_update(this: usize) {
 
 static MOVED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
-/// The Alt view's look-at (title +0x975e60, Series 1.0.2.1) sets the player's yaw and pitch outright through
-/// `0x145720c90(S, &[yaw, pitch])` called at +0x975fd6, which undoes the mouse's turn: the set is skipped
-/// while the mouse has moved within [`LOOK_AT_HOLD`].
-const LOOK_AT_CALL: usize = 0x097_5fd6;
+/// `0x145720c90(S, &[yaw, pitch])` sets a look state's yaw and pitch outright. Its four callers
+/// (Series 1.0.2.1), reached through virtual tables: the look-at (title +0x975e60: a lock-on, an
+/// object held to look at, the Alt view's icons, a scripted view such as the boat's plane), the
+/// aim's look-at (+0xed4c80, the same code for another component: it sets while a weapon aims and
+/// for up to 3 s after), and two that copy an orientation into an owner's look
+/// state (owner + 0x1250), not seen setting yet. A set of the look state the mouse turns hands the
+/// camera to the title ([`title_steers`]), except the aim's: with a weapon the mouse is the aim.
+/// Where the mouse keeps the camera (a weapon's aim and its look-at, the Alt view) the set is
+/// skipped while the mouse has moved within [`LOOK_AT_HOLD`].
+const SET_CALLS: [(usize, &str); 4] = [
+    (0x097_5fd6, "look-at"),
+    (0x073_cb00, "0x14073ca90"),
+    (0x0ed_4d7f, "aim look-at"),
+    (0x322_354f, "0x143222d50"),
+];
+/// The aim's look-at in [`SET_CALLS`].
+const AIM_LOOK_AT: usize = 2;
 const LOOK_AT_SET: usize = 0x572_0c90;
 const LOOK_AT_HOLD: std::time::Duration = std::time::Duration::from_millis(250);
-static LOOK_AT_SKIPS: AtomicU64 = AtomicU64::new(0);
 
 type LookAtSet = unsafe extern "win64" fn(usize, usize);
+type SetFrom = unsafe extern "win64" fn(usize, usize, u32);
 
-static LOOK_AT_SETS: Mutex<std::collections::VecDeque<std::time::Instant>> =
-    Mutex::new(std::collections::VecDeque::new());
-
-/// Aiming at no one runs the same look-at but it never sets the look state; a set means a target to lock onto.
-/// The action right click holds, the whole hold, on an object such as a TV (unnamed, on L2), with
-/// no INPUT_AIM; an aim holds it with INPUT_AIM.
-const OBJECT_LOOK: u32 = 0xa09d_7e9b;
-
-/// Since when [`OBJECT_LOOK`] is held, and whether the title's look-at was set since then (it points
-/// the camera at the object, as at a person locked on).
-fn look_at_set_since_object(held: bool) -> bool {
-    static FROM: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    let mut from = FROM.lock().unwrap_or_else(|e| e.into_inner());
-    if !held {
-        *from = None;
-        return false;
-    }
-    let began = *from.get_or_insert_with(std::time::Instant::now);
-    LOOK_AT_SETS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .back()
-        .is_some_and(|&at| at >= began)
-}
-
-fn look_at_set_since_aim(aim: bool) -> bool {
-    static AIM_FROM: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    let mut from = AIM_FROM.lock().unwrap_or_else(|e| e.into_inner());
-    if !aim {
-        *from = None;
-        return false;
-    }
-    let began = *from.get_or_insert_with(std::time::Instant::now);
-    LOOK_AT_SETS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .back()
-        .is_some_and(|&at| at >= began)
-}
-
-fn look_at_sets_seen() -> (String, usize) {
-    let sets = LOOK_AT_SETS.lock().unwrap_or_else(|e| e.into_inner());
-    let last = sets
-        .back()
-        .map_or_else(|| "-".to_string(), |at| at.elapsed().as_millis().to_string());
-    let second = sets
-        .iter()
-        .filter(|at| at.elapsed() < std::time::Duration::from_secs(1))
-        .count();
-    (last, second)
-}
-
-unsafe extern "win64" fn look_at_set(look_state: usize, angles: usize) {
-    {
-        let mut sets = LOOK_AT_SETS.lock().unwrap_or_else(|e| e.into_inner());
-        if sets.len() >= 256 {
-            sets.pop_front();
-        }
-        sets.push_back(std::time::Instant::now());
+/// `site` is the caller's index in [`SET_CALLS`], put in r8 by its thunk.
+unsafe extern "win64" fn look_at_set(look_state: usize, angles: usize, site: u32) {
+    let site = site as usize % SET_CALLS.len();
+    let now = std::time::Instant::now();
+    let ours = mouse_look_state() == Some(look_state);
+    let aim = site == AIM_LOOK_AT;
+    let weapon = weapon_aim();
+    let mut weapon_run = false;
+    if ours && !aim {
+        let mut steering = STEERING.lock().unwrap_or_else(|e| e.into_inner());
+        steering.set(now, crate::keyboard_events::aim_key_held(), weapon);
+        weapon_run = steering.weapon(now);
+        drop(steering);
+        *LAST_SET.lock().unwrap_or_else(|e| e.into_inner()) = Some((site, now));
     }
     let moved = MOVED_AT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .is_some_and(|at| at.elapsed() < LOOK_AT_HOLD);
-    if moved && !in_lock_on() {
-        LOOK_AT_SKIPS.fetch_add(1, Ordering::Relaxed);
+    let skip = ours && moved && (aim || weapon || weapon_run || in_alt_view());
+    if cfg!(feature = "diagnostics") {
+        count_set(site, ours, skip);
+    }
+    if skip {
         return;
     }
     let base = BASE.load(Ordering::Relaxed);
-    // SAFETY: the title's set, with the arguments its look-at passed, on its thread.
+    // SAFETY: the title's set, with the arguments its caller passed, on its thread.
     unsafe { std::mem::transmute::<usize, LookAtSet>(base + LOOK_AT_SET)(look_state, angles) };
+}
+
+/// Once a second while the title sets look states: per caller, its sets, those of the look state
+/// the mouse turns, and those skipped.
+fn count_set(site: usize, ours: bool, skipped: bool) {
+    struct Counts {
+        at: Option<std::time::Instant>,
+        sets: [[u32; 3]; SET_CALLS.len()],
+    }
+    static COUNTS: Mutex<Counts> = Mutex::new(Counts { at: None, sets: [[0; 3]; SET_CALLS.len()] });
+    let mut c = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    let row = &mut c.sets[site];
+    row[0] += 1;
+    row[1] += u32::from(ours);
+    row[2] += u32::from(skipped);
+    let now = std::time::Instant::now();
+    let at = *c.at.get_or_insert(now);
+    if now.duration_since(at) >= std::time::Duration::from_secs(1) {
+        let rows: Vec<String> = SET_CALLS
+            .iter()
+            .zip(c.sets)
+            .filter(|(_, n)| n[0] > 0)
+            .map(|(&(_, name), n)| format!("{name}:{}/{}/{}", n[0], n[1], n[2]))
+            .collect();
+        tracing::info!(
+            target: "turn",
+            sets = %rows.join(" "),
+            veh = crate::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed),
+            aim = aiming_now(),
+            "mouse turn: the title's look state sets in the last second (caller:all/the mouse's look state/skipped)"
+        );
+        *c = Counts { at: Some(now), sets: [[0; 3]; SET_CALLS.len()] };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn look_snapshot_replays_the_same_bits_to_the_same_player_only() {
+        let component = 0x1000;
+        let bits = [0x8000_0000_3fc0_0000, 0x3f80_0000_bfc0_0000];
+        let saved = SavedPlayerLook::capture(component, |at| match at - component {
+            0x10 => bits[0],
+            0x1c88 => bits[1],
+            _ => panic!("read of an unrelated field"),
+        });
+        let mut writes = Vec::new();
+        assert!(saved.apply(component, false, |at, value| writes.push((at, value))));
+        assert_eq!(writes, [(0x1010, bits[0]), (0x2c88, bits[1])]);
+        assert!(!saved.apply(component + 8, false, |_, _| panic!("different component")));
+        assert!(!saved.apply(component, true, |_, _| panic!("in a vehicle")));
+    }
+
+    #[test]
+    fn the_title_keeps_the_camera_while_its_sets_come_or_the_aim_key_held_at_a_set_stays_down() {
+        let t0 = std::time::Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+
+        let mut scripted = Steering::new();
+        assert!(!scripted.steers(at(0), false), "no set yet: the mouse has the camera");
+        scripted.set(at(0), false, false);
+        scripted.set(at(300), false, false);
+        assert!(scripted.steers(at(700), false), "sets in bursts keep it");
+        assert!(!scripted.steers(at(300) + STEER_GAP, false), "no set for the gap: back to the mouse");
+
+        let mut lock_on = Steering::new();
+        lock_on.set(at(0), true, false);
+        assert!(lock_on.steers(at(5_000), true), "a lock-on lasts while its key is held, sets or not");
+        assert!(!lock_on.steers(at(5_001), false), "let go: the mouse has it again");
+        assert!(!lock_on.steers(at(5_002), true), "pressed again with no set: not a lock-on");
+
+        let mut aim = Steering::new();
+        aim.set(at(0), true, true);
+        aim.set(at(200), false, false);
+        assert!(!aim.steers(at(250), false), "sets that began in a weapon's aim stay the mouse's");
+        aim.set(at(200) + STEER_GAP, false, false);
+        assert!(aim.steers(at(200) + STEER_GAP, false), "after a gap, a new run is the title's");
+    }
+
+    #[test]
+    fn vehicle_hold_off_never_holds_the_look_even_when_the_mouse_moved_in_a_vehicle() {
+        assert!(!holds_vehicle_look(false, true, true));
+        assert!(holds_vehicle_look(true, true, true));
+    }
 }

@@ -604,7 +604,7 @@ impl<'a> Machine<'a> {
     pub(crate) fn set_mask(&mut self, code: u8, v: u64, t: u8) {
         self.set_s(code, v as u32, t, 0);
         if self.program.wave64 {
-            self.set_s(code + 1, (v >> 32) as u32, t, 0);
+            self.set_s(code.saturating_add(1), (v >> 32) as u32, t, 0);
         }
     }
 
@@ -1552,6 +1552,15 @@ mod tests {
         let start = Start { s: vec![(91, 0x1111_1111), (92, 0x2222_2222), (93, 0x3333_3333)], ..Start::default() };
         let end = Reference.run(&program(&[vec![0xBEDC_045B]]), &start).unwrap();
         assert_eq!(&end.s[0][91..94], &[0x1111_1111, 0x1111_1111, 0x2222_2222]);
+    }
+
+    #[test]
+    fn a_wave64_compare_into_scalar_code_255_writes_no_register() {
+        // VOP3 v_cmp_eq_u32 with vdst 255, comparing v0 with itself: neither half of the mask names a register.
+        let start = Start { s: vec![(0, 0x1111_1111)], ..Start::default() };
+        let end = Reference.run(&program(&[vec![0xD400_0000 | 0x0c2 << 16 | 255, 256 | 256 << 9]]), &start).unwrap();
+        assert_eq!(&end.s[0][..1], &[0x1111_1111]);
+        assert_eq!(&end.s[0][126..], &[u32::MAX, u32::MAX]);
     }
 
     struct Filled;

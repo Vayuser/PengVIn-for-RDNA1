@@ -62,7 +62,7 @@ pub fn step(handoff: StepHandoff, channel: &Channel) -> ExitCode {
             let died = died.map(|code| precompile::Died { code });
             let result = precompile::run(
                 game,
-                handoff.stamp.as_str(),
+                handoff.stamp.inputs(game),
                 died.as_ref(),
                 Some(handoff.memory_mib << 20),
                 first_uses,

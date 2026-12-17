@@ -5,7 +5,7 @@ pub mod cpu;
 pub mod crash;
 pub mod drm;
 pub mod fault;
-mod futex;
+pub mod futex;
 pub mod input;
 pub mod mem;
 pub mod net;

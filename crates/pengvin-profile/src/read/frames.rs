@@ -193,12 +193,10 @@ pub fn frame(recording: &Recording, number: u64, thread: Option<&str>, depth: us
         let _ = writeln!(out, "deep     for {why}, each command alone on the card (gpu --deep --frames {}){bound}", report.frame);
     }
     for present in &report.presents {
-        let settled = match present.settled {
-            Some((at, 0)) => format!("on screen {} ms later", ms(at.saturating_sub(present.handed))),
-            Some((at, 1)) => format!("the window system said nothing of it {} ms later", ms(at.saturating_sub(present.handed))),
-            Some((at, 2)) => format!("still not on screen {} ms later", ms(at.saturating_sub(present.handed))),
-            Some((at, _)) => format!("lost {} ms later", ms(at.saturating_sub(present.handed))),
-            None => "never seen on screen".to_owned(),
+        let settled = match (present.first_pixel, present.settled) {
+            (Some(at), _) => format!("first pixel at +{} ms", ms(at.saturating_sub(report.at))),
+            (_, Some((at, step))) => format!("{} after {} ms", step.name(), ms(at.saturating_sub(present.handed))),
+            _ => "no feedback recorded".to_owned(),
         };
         let _ = writeln!(out, "present  {} handed to the window system at +{} ms, {settled}", present.id, ms(present.handed - report.at));
     }
@@ -270,7 +268,8 @@ pub fn frame(recording: &Recording, number: u64, thread: Option<&str>, depth: us
                 "id": present.id,
                 "handed_ms": (present.handed - report.at) as f64 / 1e6,
                 "settled_ms": present.settled.map(|(at, _)| at.saturating_sub(present.handed) as f64 / 1e6),
-                "settled": present.settled.map(|(_, how)| ["shown", "unseen", "late", "lost"].get(how as usize).copied().unwrap_or("lost")),
+                "settled": present.settled.and_then(|(_, step)| step.outcome()),
+                "first_pixel_ms": present.first_pixel.map(|at| at.saturating_sub(report.at) as f64 / 1e6),
             })).collect::<Vec<_>>(),
             "marks": report.marks.iter().take(12).map(|(at, text)| json!({"at_ms": (at - report.at) as f64 / 1e6, "text": text})).collect::<Vec<_>>(),
             "deep": deep.as_ref().map(|(why, lived)| json!({

@@ -132,7 +132,6 @@ fn until_level_0_can_be_read_without_waiting_the_reader_returns_and_is_asked_aga
     assert!(matches!(fake::said().as_slice(), [Said::TryLevel(H, 0, 0)]));
     assert_eq!(done(&s.t), 0);
     assert!(fake::calls_of("readback_item").is_empty());
-    assert_eq!(s.t.state.no_image.load(Ordering::Relaxed), 3);
     level0(Try::Ready(plain(2, 2, 4, 1)));
     readback_once_with(&s.t).expect("transcribed");
     assert_eq!(done(&s.t), 1);
@@ -146,7 +145,6 @@ fn a_refused_level_0_is_said_and_asked_again() {
     readback_once_with(&s.t).expect("transcribed");
     assert_eq!(done(&s.t), 0);
     assert!(fake::calls_of("readback_item").is_empty());
-    assert_eq!(s.t.state.no_image.load(Ordering::Relaxed), 0);
 }
 
 #[test]

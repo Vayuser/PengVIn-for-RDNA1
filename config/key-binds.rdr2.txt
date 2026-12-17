@@ -9,6 +9,8 @@
 #
 # Extras: "Key unless ACTION" / "Key if ACTION" (only while that action is off / on), and "Key!"
 # (the action gets an input of its own, apart from the key's other actions).
+# "exclusive ACTION" in a condition is that action held exclusive by a screen (the title then
+# silences its button's other actions, each frame the screen asks), not just on.
 # Key names: A-Z, 0-9, F1-F12, Space, Shift, Ctrl, Alt, Tab, CapsLock, Enter, Backspace,
 # Insert, Delete, Home, End, PageUp, PageDown, ArrowUp/Down/Left/Right, Comma, Period, Minus,
 # Equals, LeftBracket, RightBracket, Semicolon, Quote, Slash, Backslash, Backquote, Numpad0-9,
@@ -41,11 +43,27 @@ PAD_VIEW = F1
 
 # --- Common ----------------------------------------------------------------------------
 # Esc (and P): the pause menu (map, save game...); in menus Esc goes back / closes them.
-# Esc pauses only while INPUT_FRONTEND_CANCEL is on: in play and in the pause menu it is, in the
-# wardrobe (and screens like it) it is not, and there Esc is the held Exit (INPUT_GAME_MENU_CANCEL),
-# which the pause would take over. P always pauses.
-INPUT_FRONTEND_PAUSE = P, Esc if INPUT_FRONTEND_CANCEL
-INPUT_FRONTEND_PAUSE_ALTERNATE = Esc if INPUT_FRONTEND_CANCEL
+# Esc pauses while the pause action is on (P always pauses). It is on as soon as a save has loaded,
+# while INPUT_FRONTEND_CANCEL stays off for about 11 s more. In the wardrobe (and screens like it)
+# Esc is the held Exit (INPUT_GAME_MENU_CANCEL), which the pause would take over: those screens show
+# Esc on their exit prompt, and the pause gives way to it (RICO_ESC_PROMPT, below).
+# With the phone in hand INPUT_FRONTEND_CANCEL stays on, and Esc opened the pause menu with the
+# phone still up (2026-12-10 23:42:17). The phone holds INPUT_GAME_MENU_CANCEL exclusive every
+# frame (with its accept, option and tab actions; RICO_LISTEN watch 2026-12-11 00:56 to 01:03, and
+# never in the 35 minutes of play before it), so there Esc is the phone's back and not the pause.
+# INPUT_GAME_MENU_CANCEL being on does not tell: it is on in all of play.
+# A phone call holds nothing exclusive: 0xed3bb0ff (below) is the action its prompt asks
+# (2026-12-11 01:06) and is off in play and in menus (17 Esc presses, 01:26 to 01:47), and while
+# it is on Esc is that and not the pause. 0x514cdf47, the other action on B in a call, does not
+# tell: it is on in play and in menus (off with the phone in hand, 00:56), and as an `unless` here
+# it blocked all 17 of those presses.
+# RICO_ESC_PROMPT is on while a prompt on screen shows Esc (a shop's or the wardrobe's exit, the
+# phone's back, a kettlebell's put down): there Esc does that prompt's action and does not pause.
+INPUT_FRONTEND_PAUSE = P, Esc if INPUT_FRONTEND_PAUSE unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff + RICO_ESC_PROMPT
+INPUT_FRONTEND_PAUSE_ALTERNATE = Esc if INPUT_FRONTEND_PAUSE unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff + RICO_ESC_PROMPT
+# In a vehicle Esc pauses on INPUT_VEH_ACCELERATE too.
+INPUT_FRONTEND_PAUSE = Esc if INPUT_VEH_ACCELERATE unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff + RICO_ESC_PROMPT
+INPUT_FRONTEND_PAUSE_ALTERNATE = Esc if INPUT_VEH_ACCELERATE unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff + RICO_ESC_PROMPT
 # A prompt shows the FIRST key written for its action (all of an action's lines together).
 # Back / exit / close in every menu, on the map, in photo mode and in script menus: Esc only.
 # Each of these actions is bound here and nowhere else.
@@ -106,6 +124,7 @@ INPUT_SWITCH_SHOULDER = X
 INPUT_SPRINT = Shift
 INPUT_JUMP = Space
 INPUT_DIVE_ASCEND = Space
+INPUT_CONTEXT_LT = RightClick if prompt INPUT_CONTEXT_LT
 INPUT_CONTEXT_A = Space
 INPUT_CONTEXT_ACTION_ALT = Space
 INPUT_CONTEXT_SECONDARY = F
@@ -155,7 +174,10 @@ INPUT_INTERACT_LOCKON_POS = R
 INPUT_INTERACT_POS = R
 INPUT_EMOTE_GREET = R
 INPUT_RELOAD = R
-INPUT_MELEE_GRAPPLE = E!
+# Grapple shares E's one source with the triangle's other actions (as on the pad, where it is the
+# triangle too), so the title picks one by context: through an input of its own ('E!'), E closing an
+# open trunk also kicked it.
+INPUT_MELEE_GRAPPLE = E
 INPUT_INTERACT_LOCKON_ROB = E
 # E is the controller's triangle in play (the prompts show E for it): rob, open a trunk, and the
 # triangle's other actions, named or not.
@@ -323,8 +345,12 @@ INPUT_MULTIPLAYER_INFO = Z
 INPUT_QUICK_USE_ITEM = I
 INPUT_QUICK_USE_ITEM_ALT = I
 INPUT_OPEN_EMOTE_WHEEL = N
-INPUT_SWITCH_CHARACTER = Alt
-INPUT_SHOW_SWITCH_CHARACTER = Alt
+# The character switch takes a press of its own while the panel is up (the pad holds d-pad right, then
+# presses RB): Alt held shows the panel, T switches to the character shown. Alt is the panel's native
+# line (native-keys: it holds the pad's d-pad right), not a binding here: any binding of RICO's on
+# INPUT_SHOW_SWITCH_CHARACTER (this Alt, or Home as d-pad right's home key) let the panel the pad's
+# d-pad right holds drop about 0.1 s after it opened in a vehicle.
+INPUT_SWITCH_CHARACTER = T
 INPUT_OPEN_PHOTO_MODE = Home
 INPUT_PHOTO_MODE = Home
 # Home is also the pad button these share (source 0x3001; the headlights, the roof and photo mode
@@ -343,7 +369,7 @@ INPUT_VEH_FLY_VERTICAL_FLIGHT_MODE = Home
 0x5d1bfa76 = Home
 
 # --- In-game menus, the phone and cutscenes ----------------------------------------------
-# Enter accepts (Esc goes back: above), Backspace declines a call; Q / E change
+# Enter accepts (Esc goes back: above), Esc or Backspace ends a call; Q / E change
 # tabs, X / Z the secondary tabs, Space / F the extra options. These keys keep their own jobs
 # in play.
 INPUT_FRONTEND_ACCEPT = Enter
@@ -353,10 +379,14 @@ INPUT_FRONTEND_RDOWN = Enter
 INPUT_SCRIPT_RDOWN = Enter
 INPUT_SKIP_CUTSCENE = Enter
 INPUT_SKIP_SEQUENCE = Enter
-INPUT_MINIGAME_ACTION = Enter
+# The minigames' action (the bench press's extra effort): Space first, so its prompt shows Space
+# (Space already does it through the native keys); Enter still does it.
+INPUT_MINIGAME_ACTION = Space, Enter
 # Phone calls: decline / hang up (the two unnamed actions on B during a call), accept on Enter.
-0xed3bb0ff = Backspace
-0x514cdf47 = Backspace
+# Esc first, as the phone's back is: with Backspace alone, Esc was tried on a call before the
+# Backspace its prompt showed (2026-12-11 01:06).
+0xed3bb0ff = Esc, Backspace
+0x514cdf47 = Esc, Backspace
 0x085e9ac1 = Enter
 INPUT_CONTEXT_B = Backspace
 INPUT_RELEASE = Backspace
@@ -406,8 +436,9 @@ INPUT_SCRIPT_RT = LeftClick
 
 # --- Actions prompts are made for, named by the title's icon-list maker ------------------------
 # Each prompt shows the key below for an action of the prompt's button that no key drove.
-# R1 on the radio wheel (its tab to the right), shown as R:
-0x16f0c00f = R
+# R1 on the radio wheel (its tab to the right), shown as R. The action is INPUT_COVER_AIM, which
+# is on in play too: without the condition, R entered cover when it reloaded while crouched.
+0x16f0c00f = R if RICO_RADIO_WHEEL_OPEN
 # R2 at DANCE and the other prompts of R2 made while the keyboard was in use, shown as left click:
 0x17da4117 = LeftClick
 # Circle at a car's prompt, shown as Backspace:
@@ -431,6 +462,12 @@ INPUT_SCRIPT_RT = LeftClick
 # --- Planes (GTA style) ------------------------------------------------------------------
 # Throttle W / S and roll A / D are the native keys' lines. Yaw Z / C (in a plane Z is the rudder,
 # not the radio), pitch Shift (nose up) / Ctrl (nose down); E gets out as in any vehicle.
+# A key on a stick direction's action is that stick pushed that way while the action is on, as its
+# pad binding has it: PITCH_UP_ONLY is the left stick pulled back (the half MOVE_DOWN_ONLY has),
+# PITCH_DOWN_ONLY pushed forward. The plane reads the stick: with only an input of its own on
+# PITCH_UP_ONLY, Shift held that action at 1.0 and the plane stayed on the runway (23 presses),
+# and Ctrl's on PITCH_DOWN_ONLY never held it, its record being the stick's negative half
+# (2026-12-11 00:34 to 00:40).
 # A flight-sim preset (W / S pitch, Shift / Ctrl throttle) is kept in the notes for a keybind menu.
 INPUT_VEH_PLANE_YAW_LEFT = Z
 INPUT_VEH_FLY_YAW_LEFT = Z

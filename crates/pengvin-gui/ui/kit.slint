@@ -1,16 +1,26 @@
-// The widget kit of `pengvin gui`, from xmem-launcher's ui/widgets.slint (GPL-3.0-or-later) with PengVIn's colours in
-// the Original theme. docs/ui-kit.md in xmem-launcher describes the components and spacing.
-import { ScrollView, ComboBox } from "std-widgets.slint";
+// The widget kit of `pengvin gui`, from xmem-launcher's ui/widgets.slint (GPL-3.0-or-later): one type scale, one
+// spacing scale and one set of control sizes, used by every page.
+import { ComboBox } from "std-widgets.slint";
+import "../assets/fonts/inter/Inter-Regular.ttf";
+import "../assets/fonts/inter/Inter-Medium.ttf";
+import "../assets/fonts/inter/Inter-SemiBold.ttf";
+import "../assets/fonts/inter/Inter-Bold.ttf";
+import "../assets/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf";
+import "../assets/fonts/jetbrains-mono/JetBrainsMono-Medium.ttf";
+
 // The colours of one theme. Ink below holds the three themes and passes on the chosen one's.
 export struct InkColours {
     page: color,
     raised: color,
     selected: color,
     well: color,
+    control: color,
+    control-hover: color,
     text: color,
     muted: color,
     disabled: color,
     line: color,
+    line-soft: color,
     accent: color,
     accent-hover: color,
     on-accent: color,
@@ -18,25 +28,22 @@ export struct InkColours {
     ok: color,
     warn: color,
     warn-text: color,
-    blue: color,
     focus: color,
     // Pressable's hover wash: light over dark themes, dark over light ones.
     hover-wash: color,
-    spectrum: brush,
 }
 
-// The launcher's look (Themes page). Original is the default.
+// The launcher's look, a launcher preference. Original is the default.
 export enum Theme { original, light, dark }
 
 export global Ink {
     in-out property <bool> focus-visible;
     in-out property <bool> controller-active;
-    public pure function page-inset(page-width: length) -> length { return 44px; }
     // Set by Rust from the saved preference.
     in-out property <Theme> theme: Theme.original;
-    out property <InkColours> original: { page: #0d0c0e, raised: #19171a, selected: #2a1d22, well: #080709, text: #f5f2f2, muted: #b4abae, disabled: #7c7477, line: #322b2e, accent: #dc1a43, accent-hover: #ef2d56, on-accent: #ffffff, link: #ff6f8a, ok: #4cc38a, warn: #ffb02e, warn-text: #ffc766, blue: #7d8cff, focus: #ffb02e, hover-wash: #ffffff, spectrum: @linear-gradient(100deg, #b3102f 0%, #dc1a43 55%, #f2413f 100%) };
-    out property <InkColours> light: { page: #f5f3fb, raised: #ffffff, selected: #ece7fb, well: #e9e5f4, text: #1c1830, muted: #575073, disabled: #7d7797, line: #d6d0ea, accent: #d4166c, accent-hover: #e02c7d, on-accent: #ffffff, link: #b8125d, ok: #5446d6, warn: #b44f0c, warn-text: #9a4209, blue: #5e3fe0, focus: #c45a10, hover-wash: #000000, spectrum: @linear-gradient(100deg, #5e3fe0 0%, #d4166c 55%, #d9600f 100%) };
-    out property <InkColours> dark: { page: #141416, raised: #1e1e23, selected: #2d2b35, well: #0c0c0e, text: #f2f1f5, muted: #b0aebb, disabled: #86848f, line: #35343c, accent: #ff3d9a, accent-hover: #ff5cab, on-accent: #14081f, link: #ff8fc4, ok: #a49cff, warn: #ff8a3d, warn-text: #ffb27f, blue: #8a6eff, focus: #ff8a3d, hover-wash: #ffffff, spectrum: @linear-gradient(100deg, #8a6eff 0%, #ff3d9a 55%, #ff8a3d 100%) };
+    out property <InkColours> original: { page: #111111, raised: #19171a, selected: #2a1d22, well: #080709, control: #221f23, control-hover: #2b272c, text: #f5f2f2, muted: #b4abae, disabled: #7c7477, line: #322b2e, line-soft: #241f22, accent: #d11430, accent-hover: #e63a52, on-accent: #ffffff, link: #ff6f8a, ok: #4cc38a, warn: #ffb02e, warn-text: #ffc766, focus: #ffb02e, hover-wash: #ffffff };
+    out property <InkColours> light: { page: #f4f2f3, raised: #ffffff, selected: #fbe8ec, well: #faf9f9, control: #f0edee, control-hover: #e6e2e4, text: #171315, muted: #5d5659, disabled: #8d8689, line: #dbd5d8, line-soft: #ebe7e9, accent: #d0183f, accent-hover: #b71437, on-accent: #ffffff, link: #b8133a, ok: #1d8a57, warn: #b45309, warn-text: #92400e, focus: #b45309, hover-wash: #000000 };
+    out property <InkColours> dark: { page: #111113, raised: #1b1b1e, selected: #2a2a30, well: #0b0b0c, control: #242428, control-hover: #2d2d32, text: #f2f2f4, muted: #a9a9b1, disabled: #74747c, line: #313136, line-soft: #252529, accent: #e5254f, accent-hover: #f03c64, on-accent: #ffffff, link: #ff7a95, ok: #4cc38a, warn: #ffb02e, warn-text: #ffc766, focus: #ffb02e, hover-wash: #ffffff };
     public pure function colours-of(which: Theme) -> InkColours {
         return which == Theme.light ? root.light : which == Theme.dark ? root.dark : root.original;
     }
@@ -45,10 +52,13 @@ export global Ink {
     out property <color> raised: current.raised;
     out property <color> selected: current.selected;
     out property <color> well: current.well;
+    out property <color> control: current.control;
+    out property <color> control-hover: current.control-hover;
     out property <color> text: current.text;
     out property <color> muted: current.muted;
     out property <color> disabled: current.disabled;
     out property <color> line: current.line;
+    out property <color> line-soft: current.line-soft;
     out property <color> accent: current.accent;
     out property <color> accent-hover: current.accent-hover;
     out property <color> on-accent: current.on-accent;
@@ -56,38 +66,85 @@ export global Ink {
     out property <color> ok: current.ok;
     out property <color> warn: current.warn;
     out property <color> warn-text: current.warn-text;
-    out property <color> blue: current.blue;
     out property <color> focus: current.focus;
     out property <color> hover-wash: current.hover-wash;
-    out property <brush> spectrum: current.spectrum;
-    out property <length> page-padding: 44px;
-    out property <length> settings-padding: 48px;
-    out property <length> rhythm-1: 4px;
-    out property <length> rhythm-2: 8px;
-    out property <length> rhythm-3: 12px;
-    out property <length> rhythm-4: 16px;
-    out property <length> rhythm-5: 20px;
-    out property <length> rhythm-6: 24px;
-    out property <length> rhythm-7: 28px;
-    out property <length> title-subtitle-gap: 6px;
-    out property <length> subtitle-card-gap: 20px;
-    out property <length> page-title-size: 34px;
-    out property <length> hero-title-size: 52px;
-    out property <length> section-title-size: 22px;
-    out property <length> row-title-size: 15px;
+
+    out property <length> display-size: 64px;
+    out property <length> page-title-size: 28px;
+    out property <length> section-size: 17px;
     out property <length> body-size: 15px;
-    out property <length> help-size: 14px;
-    out property <length> meta-size: 13px;
-    out property <length> kicker-size: 13px;
-    out property <length> row-padding-y: 16px;
-    out property <length> row-padding-x: 22px;
-    out property <length> radio-size: 18px;
-    out property <length> icon-size: 18px;
+    out property <length> label-size: 14px;
+    out property <length> caption-size: 13px;
+    out property <length> mono-size: 13px;
+    out property <int> regular: 400;
+    out property <int> medium: 500;
+    out property <int> semibold: 600;
+    out property <int> bold: 700;
+    out property <string> mono-family: "JetBrains Mono";
+
+    out property <length> space-1: 4px;
+    out property <length> space-2: 8px;
+    out property <length> space-3: 12px;
+    out property <length> space-4: 16px;
+    out property <length> space-5: 24px;
+    out property <length> space-6: 32px;
+    out property <length> space-7: 40px;
+    out property <length> space-8: 48px;
+    out property <length> page-padding: 40px;
+    out property <length> card-padding: 32px;
+    out property <length> row-height: 56px;
+    out property <length> row-height-help: 64px;
     out property <length> control-height: 44px;
-    out property <length> control-width: 220px;
-    out property <length> toggle-width: 52px;
-    out property <length> toggle-height: 30px;
-    out property <length> card-radius: 10px;
+    // A list row where the room runs short, such as Settings' groups in a small window.
+    out property <length> compact-height: 36px;
+    out property <length> hero-height: 56px;
+    out property <length> control-column-width: 280px;
+    out property <length> rail-width: 280px;
+    out property <length> header-height: 64px;
+    out property <length> pill-height: 36px;
+    out property <length> icon-size: 16px;
+    out property <length> icon-size-large: 20px;
+    out property <length> control-radius: 8px;
+    out property <length> card-radius: 12px;
+    // Off for offscreen captures, so every frame shows a settled state.
+    in-out property <bool> motion: true;
+}
+
+// Motion tokens: one family of curves and a few durations; nothing loops and nothing moves on idle.
+// Kept out of Ink because Slint cannot hand easing values to Rust.
+export global Motion {
+    out property <duration> press: 120ms;
+    out property <duration> quick: 150ms;
+    out property <duration> moderate: 200ms;
+    // The opening, in place on Home, short enough that the launcher feels quicker than a page that is simply there
+    // (about 1 s, every part 430 ms or less): the first frame already shows a faint sun with the palms, and
+    // it rises the rest of the way into place; the horizon draws out leftward from it; the penguin lands on the sun
+    // a moment after it starts; then the top bar, text, buttons and links fade up one after another, and the card
+    // last, once the horizon is drawn. Controls take clicks and keys from the first frame. Slint itself skips every
+    // animation where the system asks for reduced motion.
+    out property <duration> intro-sun: 420ms;
+    out property <float> intro-from: 0.12;
+    out property <length> intro-rise: 12px;
+    out property <duration> intro-bands-at: 130ms;
+    out property <duration> intro-bands: 420ms;
+    out property <duration> intro-penguin-at: 180ms;
+    out property <duration> intro-penguin: 430ms;
+    out property <length> intro-penguin-rise: 10px;
+    out property <float> intro-penguin-scale: 0.97;
+    out property <duration> intro-ui-at: 300ms;
+    out property <duration> intro-ui: 380ms;
+    // The top bar spans the window, so it fades a little slower than the rest of the interface.
+    out property <duration> intro-bar: 430ms;
+    out property <duration> intro-stagger: 80ms;
+    // The opening on any other page: the launcher just fades in.
+    out property <duration> shell-in: 250ms;
+    out property <easing> ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    out property <easing> ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+    // The opening's curve: ease-in-out (sine), speeding up and then settling, so nothing snaps in or stops dead.
+    out property <easing> ease-intro: cubic-bezier(0.37, 0, 0.63, 1);
+    out property <easing> ease-hover: ease;
+    out property <float> press-scale: 0.97;
+    out property <length> page-shift: 6px;
 }
 
 export global Locale {
@@ -106,13 +163,15 @@ export component Pressable inherits FocusScope {
     // Hover and press feedback: a light wash on hover, a darker one while pressed, faded in and out. Controls whose
     // shape is not a rounded rectangle, and text links, turn it off and give their own feedback.
     in property <bool> feedback: true;
-    in property <length> feedback-radius: 6px;
+    in property <length> feedback-radius: Ink.control-radius;
     callback activate();
     key-pressed(event) => {
         if root.enabled && (event.text == Key.Return || event.text == " ") { root.activate(); return accept; }
         reject
     }
+    // A control that is off takes no click: it falls through to what lies under it, such as the opening's skip.
     hit := TouchArea {
+        enabled: root.enabled;
         mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
         clicked => { if root.enabled { Ink.focus-visible = false; Ink.controller-active = false; root.focus(); root.activate(); } }
     }
@@ -120,225 +179,282 @@ export component Pressable inherits FocusScope {
     if root.feedback: Rectangle {
         border-radius: root.feedback-radius;
         background: root.pressed ? #000000 : Ink.hover-wash;
-        opacity: !root.enabled ? 0 : root.pressed ? 0.16 : root.hovered ? 0.05 : 0;
-        animate opacity { duration: 140ms; easing: ease-out; }
+        opacity: !root.enabled ? 0 : root.pressed ? 0.14 : root.hovered ? 0.04 : 0;
+        animate opacity { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
     }
 }
 
-// Line icons for buttons, drawn on a 24-unit grid at 16 px. Paths follow Lucide (lucide.dev, ISC licence).
+// Line icons on a 24-unit grid, 16 px by default. Paths follow Lucide (lucide.dev, ISC licence).
 export component Glyph inherits Path {
     in property <string> name;
     in property <color> colour: Ink.text;
-    width: 16px; height: 16px;
+    width: Ink.icon-size; height: Ink.icon-size;
     viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
-    stroke: root.colour; stroke-width: 1.75px; fill: transparent; stroke-line-cap: round; stroke-line-join: round;
+    stroke: root.colour; stroke-width: 1.75px; stroke-line-cap: round; stroke-line-join: round;
+    // Play and Stop read as solid shapes, as on media controls.
+    fill: root.name == "play" || root.name == "stop" ? root.colour : transparent;
     commands: root.name == "arrow-left" ? "M 19 12 L 5 12 M 12 19 L 5 12 L 12 5"
         : root.name == "arrow-right" ? "M 5 12 L 19 12 M 12 5 L 19 12 L 12 19"
+        : root.name == "arrow-up-right" ? "M 7 7 H 17 V 17 M 7 17 L 17 7"
         : root.name == "play" ? "M 7 4 L 20 12 L 7 20 Z"
-        : root.name == "wrench" ? "M 14.7 6.3 a 1 1 0 0 0 0 1.4 l 1.6 1.6 a 1 1 0 0 0 1.4 0 l 3.77 -3.77 a 6 6 0 0 1 -7.94 7.94 l -6.91 6.91 a 2.12 2.12 0 0 1 -3 -3 l 6.91 -6.91 a 6 6 0 0 1 7.94 -7.94 l -3.76 3.76 Z"
+        : root.name == "stop" ? "M 6 6 H 18 V 18 H 6 Z"
         : root.name == "folder" ? "M 20 20 a 2 2 0 0 0 2 -2 V 8 a 2 2 0 0 0 -2 -2 h -7.9 a 2 2 0 0 1 -1.69 -0.9 L 9.6 3.9 A 2 2 0 0 0 7.93 3 H 4 a 2 2 0 0 0 -2 2 v 13 a 2 2 0 0 0 2 2 Z"
+        : root.name == "file" ? "M 15 2 H 6 a 2 2 0 0 0 -2 2 v 16 a 2 2 0 0 0 2 2 h 12 a 2 2 0 0 0 2 -2 V 7 Z M 14 2 v 5 h 5 M 16 13 H 8 M 16 17 H 8 M 10 9 H 8"
+        : root.name == "file-code" ? "M 15 2 H 6 a 2 2 0 0 0 -2 2 v 16 a 2 2 0 0 0 2 2 h 12 a 2 2 0 0 0 2 -2 V 7 Z M 14 2 v 5 h 5 M 10 12 l -2 2 l 2 2 M 14 12 l 2 2 l -2 2"
+        : root.name == "save" ? "M 15.2 3 a 2 2 0 0 1 1.4 0.6 l 3.8 3.8 a 2 2 0 0 1 0.6 1.4 V 19 a 2 2 0 0 1 -2 2 H 5 a 2 2 0 0 1 -2 -2 V 5 a 2 2 0 0 1 2 -2 Z M 17 21 v -7 a 1 1 0 0 0 -1 -1 H 8 a 1 1 0 0 0 -1 1 v 7 M 7 3 v 4 a 1 1 0 0 0 1 1 h 7"
         : root.name == "download" ? "M 21 15 v 4 a 2 2 0 0 1 -2 2 H 5 a 2 2 0 0 1 -2 -2 v -4 M 7 10 L 12 15 L 17 10 M 12 15 V 3"
-        : root.name == "upload" ? "M 21 15 v 4 a 2 2 0 0 1 -2 2 H 5 a 2 2 0 0 1 -2 -2 v -4 M 17 8 L 12 3 L 7 8 M 12 3 V 15"
         : root.name == "refresh" ? "M 21 12 a 9 9 0 1 1 -9 -9 c 2.52 0 4.93 1 6.74 2.74 L 21 8 M 21 3 v 5 h -5"
         : root.name == "undo" ? "M 3 12 a 9 9 0 1 0 9 -9 a 9.75 9.75 0 0 0 -6.74 2.74 L 3 8 M 3 3 v 5 h 5"
         : root.name == "check" ? "M 20 6 L 9 17 L 4 12"
+        : root.name == "copy" ? "M 10 8 H 20 a 2 2 0 0 1 2 2 V 20 a 2 2 0 0 1 -2 2 H 10 a 2 2 0 0 1 -2 -2 V 10 a 2 2 0 0 1 2 -2 Z M 4 16 c -1.1 0 -2 -0.9 -2 -2 V 4 c 0 -1.1 0.9 -2 2 -2 h 10 c 1.1 0 2 0.9 2 2"
+        : root.name == "x" ? "M 18 6 L 6 18 M 6 6 L 18 18"
         : root.name == "plus" ? "M 5 12 H 19 M 12 5 V 19"
-        : root.name == "trash" ? "M 3 6 H 21 M 19 6 V 20 c 0 1 -1 2 -2 2 H 7 c -1 0 -2 -1 -2 -2 V 6 M 8 6 V 4 c 0 -1 1 -2 2 -2 h 4 c 1 0 2 1 2 2 v 2"
-        : root.name == "copy" ? "M 8 8 H 20 V 20 H 8 Z M 4 16 V 6 a 2 2 0 0 1 2 -2 H 16"
         : root.name == "pencil" ? "M 17 3 a 2.85 2.85 0 1 1 4 4 L 7.5 20.5 L 2 22 L 3.5 16.5 Z M 15 5 L 19 9"
-        : root.name == "archive" ? "M 3 3 H 21 V 8 H 3 Z M 5 8 V 19 a 2 2 0 0 0 2 2 H 17 a 2 2 0 0 0 2 -2 V 8 M 10 12 H 14"
-        : root.name == "stop" ? "M 6 6 H 18 V 18 H 6 Z"
         : root.name == "layers" ? "M 12 2 L 2 7 L 12 12 L 22 7 Z M 2 17 L 12 22 L 22 17 M 2 12 L 12 17 L 22 12"
         : root.name == "gamepad" ? "M 6 12 H 10 M 8 10 V 14 M 15 13 h 0.01 M 18 11 h 0.01 M 17.32 5 H 6.68 a 4 4 0 0 0 -3.98 3.59 C 2.6 9.42 2 14.46 2 16 a 3 3 0 0 0 3 3 c 1 0 1.5 -0.5 2 -1 l 1.41 -1.41 A 2 2 0 0 1 9.83 16 h 4.34 a 2 2 0 0 1 1.41 0.59 L 17 18 c 0.5 0.5 1 1 2 1 a 3 3 0 0 0 3 -3 c 0 -1.55 -0.6 -6.58 -0.69 -7.26 A 4 4 0 0 0 17.32 5 Z"
         : root.name == "external" ? "M 15 3 H 21 V 9 M 10 14 L 21 3 M 18 13 v 6 a 2 2 0 0 1 -2 2 H 5 a 2 2 0 0 1 -2 -2 V 8 a 2 2 0 0 1 2 -2 h 6"
         : root.name == "chevron-down" ? "M 6 9 L 12 15 L 18 9"
+        : root.name == "chevron-right" ? "M 9 18 L 15 12 L 9 6"
         : root.name == "list" ? "M 8 6 H 21 M 8 12 H 21 M 8 18 H 21 M 3 6 h 0.01 M 3 12 h 0.01 M 3 18 h 0.01"
+        : root.name == "sliders" ? "M 21 4 H 14 M 10 4 H 3 M 21 12 H 12 M 8 12 H 3 M 21 20 H 16 M 12 20 H 3 M 14 2 V 6 M 8 10 V 14 M 16 18 V 22"
+        : root.name == "monitor" ? "M 4 3 H 20 a 2 2 0 0 1 2 2 V 15 a 2 2 0 0 1 -2 2 H 4 a 2 2 0 0 1 -2 -2 V 5 a 2 2 0 0 1 2 -2 Z M 8 21 H 16 M 12 17 V 21"
+        : root.name == "volume" ? "M 11 5 L 6 9 H 3 a 1 1 0 0 0 -1 1 V 14 a 1 1 0 0 0 1 1 H 6 L 11 19 Z M 15.5 8.5 a 5 5 0 0 1 0 7 M 18.5 5.5 a 9 9 0 0 1 0 13"
+        : root.name == "keyboard" ? "M 4 4 H 20 a 2 2 0 0 1 2 2 V 18 a 2 2 0 0 1 -2 2 H 4 a 2 2 0 0 1 -2 -2 V 6 a 2 2 0 0 1 2 -2 Z M 6 8 h 0.01 M 10 8 h 0.01 M 14 8 h 0.01 M 18 8 h 0.01 M 6 12 h 0.01 M 10 12 h 0.01 M 14 12 h 0.01 M 18 12 h 0.01 M 7 16 H 17"
+        : root.name == "cpu" ? "M 7 5 H 17 a 2 2 0 0 1 2 2 V 17 a 2 2 0 0 1 -2 2 H 7 a 2 2 0 0 1 -2 -2 V 7 a 2 2 0 0 1 2 -2 Z M 9 9 H 15 V 15 H 9 Z M 9 2 V 5 M 15 2 V 5 M 9 19 V 22 M 15 19 V 22 M 2 9 H 5 M 2 15 H 5 M 19 9 H 22 M 19 15 H 22"
+        : root.name == "activity" ? "M 22 12 H 18 L 15 21 L 9 3 L 6 12 H 2"
+        : root.name == "code" ? "M 16 18 L 22 12 L 16 6 M 8 6 L 2 12 L 8 18"
+        : root.name == "terminal" ? "M 4 17 L 10 11 L 4 5 M 12 19 H 20"
+        : root.name == "contrast" ? "M 2 12 a 10 10 0 1 0 20 0 a 10 10 0 1 0 -20 0 M 12 2 V 22 M 12 7 H 17 M 12 12 H 21.5 M 12 17 H 17"
+        : root.name == "search" ? "M 11 3 a 8 8 0 1 0 0 16 a 8 8 0 1 0 0 -16 Z M 21 21 L 16.65 16.65"
+        : root.name == "alert" ? "M 10.3 3.9 L 1.8 18 a 2 2 0 0 0 1.7 3 h 17 a 2 2 0 0 0 1.7 -3 L 13.7 3.9 a 2 2 0 0 0 -3.4 0 Z M 12 9 v 4 M 12 17 h 0.01"
+        : root.name == "info" ? "M 2 12 a 10 10 0 1 0 20 0 a 10 10 0 1 0 -20 0 M 12 16 V 12 M 12 8 h 0.01"
+        : root.name == "box" ? "M 21 8 L 12 3 L 3 8 V 16 L 12 21 L 21 16 Z M 3 8 L 12 13 L 21 8 M 12 13 V 21"
+        : root.name == "gauge" ? "M 12 14 L 16 10 M 3.34 19 a 10 10 0 1 1 17.32 0"
         : "";
 }
 
-// 44 px action button; play uses the spectrum, danger uses an outlined warning colour.
-export enum ActionKind { play, primary, secondary, danger }
+// The shared button: 44 px, or 56 px for the hero. Primary is solid accent, danger an outlined warning colour.
+export enum ActionKind { primary, secondary, danger, quiet }
 export component Action inherits Pressable {
     in property <string> label;
     in property <ActionKind> kind: ActionKind.secondary;
-    in property <length> target-height: 44px;
-    in property <length> horizontal-padding: 16px;
+    in property <length> target-height: Ink.control-height;
+    in property <length> horizontal-padding: root.target-height > Ink.control-height ? Ink.space-6 : Ink.space-4;
     // An optional Glyph name, before the label (or after it with icon-after, for "Continue →").
     in property <string> icon;
     in property <bool> icon-after;
-    property <color> fg: !root.enabled ? Ink.disabled : (root.kind == ActionKind.primary || root.kind == ActionKind.play) ? Ink.on-accent
+    // The leading icon leans forward a little on hover, for the one action that starts something.
+    in property <bool> nudge;
+    property <bool> tall: root.target-height > Ink.control-height;
+    property <length> glyph: root.tall ? Ink.icon-size-large : Ink.icon-size;
+    property <color> fg: !root.enabled ? Ink.disabled : root.kind == ActionKind.primary ? Ink.on-accent
         : root.kind == ActionKind.danger ? Ink.warn-text : Ink.text;
-    min-width: max(120px, caption.preferred-width + (root.icon != "" ? (root.target-height > 50px ? 28px : 24px) : 0px) + root.horizontal-padding * 2);
+    min-width: caption.preferred-width + (root.icon != "" ? root.glyph + Ink.space-2 : 0px) + root.horizontal-padding * 2;
     // As wide as the label unless a layout or an explicit width says otherwise.
     preferred-width: self.min-width;
     horizontal-stretch: 0;
     height: root.target-height;
     accessible-role: button;
-    accessible-label: label;
-    feedback-radius: root.kind == ActionKind.play ? 8px : 6px;
+    accessible-label: Locale.t(root.label);
+    feedback-radius: Ink.control-radius;
     Rectangle {
-        border-radius: root.kind == ActionKind.play ? 8px : 6px;
-        animate background { duration: 140ms; }
-        background: !root.enabled ? Ink.raised : root.kind == ActionKind.play ? Ink.spectrum
+        border-radius: Ink.control-radius;
+        transform-scale: root.pressed && root.enabled ? Motion.press-scale : 1;
+        animate transform-scale { duration: Motion.press; easing: Motion.ease-out; enabled: Ink.motion; }
+        animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+        background: !root.enabled ? (root.kind == ActionKind.quiet ? transparent : Ink.control)
             : root.kind == ActionKind.primary ? (root.hovered ? Ink.accent-hover : Ink.accent)
-            : root.kind == ActionKind.danger ? (root.hovered ? Ink.raised : transparent)
-            : (root.hovered ? Ink.selected : Ink.raised);
-        border-width: (Ink.focus-visible && root.has-focus) ? 3px : 1px;
-        border-color: (Ink.focus-visible && root.has-focus) ? Ink.focus : root.kind == ActionKind.danger ? Ink.warn : Ink.line;
-        // The label (and icon) dip a pixel while pressed, with the darker wash, so a click is felt.
-        Rectangle {
-            y: root.pressed && root.enabled ? 1px : 0px;
-            animate y { duration: 80ms; }
-            HorizontalLayout {
-                alignment: center; spacing: 8px;
-                if root.icon != "" && !root.icon-after: VerticalLayout { alignment: center; Glyph { name: root.icon; colour: root.fg; width: root.target-height > 50px ? 20px : 16px; height: self.width; } }
+            : root.kind == ActionKind.danger ? (root.hovered ? Ink.control : transparent)
+            : root.kind == ActionKind.quiet ? (root.hovered ? Ink.control : transparent)
+            : (root.hovered ? Ink.control-hover : Ink.control);
+        border-width: (Ink.focus-visible && root.has-focus) ? 2px : root.kind == ActionKind.danger ? 1px : 0px;
+        border-color: (Ink.focus-visible && root.has-focus) ? Ink.focus : Ink.warn;
+        HorizontalLayout {
+                alignment: center; spacing: Ink.space-2;
+                if root.icon != "" && !root.icon-after: VerticalLayout { alignment: center; Rectangle {
+                    width: root.glyph; height: root.glyph;
+                    Glyph {
+                        x: root.nudge && root.hovered && root.enabled ? 2px : 0px; name: root.icon; colour: root.fg; width: root.glyph; height: root.glyph;
+                        animate x { duration: Motion.moderate; easing: Motion.ease-out; enabled: Ink.motion; }
+                    } } }
                 caption := Text {
                     text: Locale.t(root.label);
                     color: root.fg;
-                    // The large Play label only on the tall Play button; at normal height it matches the buttons beside it.
-                    font-size: root.kind == ActionKind.play && root.target-height > 50px ? 20px : 15px;
-                    font-weight: 600;
+                    font-size: root.tall ? Ink.section-size : Ink.body-size;
+                    font-weight: root.tall ? Ink.bold : Ink.semibold;
                     vertical-alignment: center;
                 }
-                if root.icon != "" && root.icon-after: VerticalLayout { alignment: center; Glyph { name: root.icon; colour: root.fg; width: root.target-height > 50px ? 20px : 16px; height: self.width; } }
-            }
+                if root.icon != "" && root.icon-after: VerticalLayout { alignment: center; Glyph { name: root.icon; colour: root.fg; width: root.glyph; height: root.glyph; } }
         }
     }
 }
 
-// Standard 34 px page heading.
-export component Heading inherits Text { color: Ink.text; font-size: Ink.page-title-size; font-weight: 800; }
-// Standard 15 px body copy.
-export component Body inherits Text { color: Ink.muted; font-size: Ink.body-size; wrap: word-wrap; }
+// The hero call to action: 56 px, solid accent.
+export component PrimaryButton inherits Action { kind: ActionKind.primary; target-height: Ink.hero-height; nudge: true; }
+// The everyday secondary button at the shared control height.
+export component Button inherits Action { kind: ActionKind.secondary; }
 
-// Scrollable page shell: 44 px content padding or 48 px for Settings sections.
-export component PageScaffold inherits Rectangle {
-    in property <string> title;
-    in property <string> subtitle;
-    in property <bool> settings-content: false;
-    in property <length> top-padding: 32px;
-    in property <string> header-action-label;
-    callback header-action();
-    background: Ink.page;
-    // The page scrolls at its natural height instead of squeezing its content into the visible area.
-    ScrollView {
-        content-width: self.visible-width;
-        content-height: max(page.preferred-height, self.visible-height);
-        page := VerticalLayout {
-            width: parent.width; alignment: start;
-            padding-left: root.settings-content ? Ink.settings-padding : Ink.page-padding;
-            padding-right: root.settings-content ? Ink.settings-padding : Ink.page-padding;
-            padding-top: root.top-padding;
-            padding-bottom: 28px;
-            spacing: Ink.rhythm-5;
-            VerticalLayout {
-                spacing: Ink.title-subtitle-gap;
-                Heading { text: Locale.t(root.title); }
-                Body { text: Locale.t(root.subtitle); }
-            }
-            if root.header-action-label != "": Action { label: root.header-action-label; kind: ActionKind.secondary; activate => { root.header-action(); } }
-            @children
+// A square icon-only button, as tall as the control beside it.
+export component IconButton inherits Pressable {
+    in property <string> icon;
+    in property <length> size: Ink.control-height;
+    in property <bool> quiet: false;
+    in property <color> colour: Ink.text;
+    width: root.size; height: root.size;
+    accessible-role: button;
+    Rectangle {
+        border-radius: Ink.control-radius;
+        background: root.quiet ? (root.hovered && root.enabled ? Ink.control : transparent) : (root.hovered && root.enabled ? Ink.control-hover : Ink.control);
+        border-width: (Ink.focus-visible && root.has-focus) ? 2px : 0px;
+        border-color: Ink.focus;
+        transform-scale: root.pressed && root.enabled ? Motion.press-scale : 1;
+        animate transform-scale { duration: Motion.press; easing: Motion.ease-out; enabled: Ink.motion; }
+        animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+        Glyph {
+            name: root.icon; colour: root.enabled ? root.colour : Ink.disabled;
+            width: root.size > Ink.control-height ? Ink.icon-size-large : Ink.icon-size; height: self.width;
         }
     }
 }
 
-// Raised card with the shared 1 px border and 10 px radius.
+// Page-level and section-level type.
+export component PageTitle inherits Text { color: Ink.text; font-size: Ink.page-title-size; font-weight: Ink.semibold; letter-spacing: -0.3px; overflow: elide; }
+export component SectionTitle inherits Text { color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; overflow: elide; }
+export component BodyText inherits Text { color: Ink.text; font-size: Ink.body-size; wrap: word-wrap; }
+export component Caption inherits Text { color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
+
+// Raised card with the shared 1 px border.
 export component Card inherits Rectangle {
     background: Ink.raised;
     border-width: 1px;
-    border-color: Ink.line;
+    border-color: Ink.line-soft;
     border-radius: Ink.card-radius;
     @children
 }
 
-// Card row with a centred title/help group, optional warning and trailing child control.
-// 22 px round "?" that shows or hides a row's longer explanation.
-export component HelpButton inherits Pressable {
-    in property <bool> open;
-    in property <string> label;
-    width: 22px; height: 22px; feedback-radius: 11px;
-    accessible-role: button; accessible-label: Locale.t("More about") + " " + Locale.t(root.label); accessible-expanded: root.open;
-    Rectangle {
-        border-radius: 11px; border-width: 1.5px;
-        border-color: root.open || root.hovered ? Ink.accent : Ink.muted;
-        background: root.open ? Ink.accent : transparent;
-        Text { text: "?"; color: root.open ? Ink.on-accent : (root.hovered ? Ink.accent : Ink.muted); font-size: 13px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; accessible-role: AccessibleRole.none; }
-    }
-}
-
-export component CardRow inherits Rectangle {
+// One row of a card: title, an optional help line, and the control in the fixed right-hand column.
+export component Row inherits Rectangle {
     in property <string> title;
     in property <string> help;
-    in property <string> warn-note;
-    // A neutral note under the help (what else turning this on changes).
-    in property <string> info-note;
-    // The longer explanation behind the ? button; empty: no button.
-    in property <string> details;
-    // Greyed out: the setting does nothing at the moment (warn-note says why).
-    in property <bool> dimmed: false;
     in property <bool> divider: true;
-    // Whether the details show; the page keeps it, so opening one row's details can close another's.
-    in property <bool> details-open: false;
-    callback details-toggled(bool);
-    min-height: 76px;
-    background: transparent;
-    if root.divider: Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line; }
+    in property <length> control-width: Ink.control-column-width;
+    min-height: root.help != "" ? Ink.row-height-help : Ink.row-height;
+    if root.divider: Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
     HorizontalLayout {
-        padding-left: Ink.row-padding-x; padding-right: Ink.row-padding-x; padding-top: Ink.row-padding-y; padding-bottom: Ink.row-padding-y; spacing: Ink.rhythm-5;
+        spacing: Ink.space-5;
         VerticalLayout {
-            vertical-stretch: 0;
-            alignment: center;
-            spacing: Ink.rhythm-1;
-            HorizontalLayout {
-                spacing: 8px; alignment: start;
-                Text { text: Locale.t(root.title); color: root.dimmed ? Ink.disabled : Ink.text; font-size: Ink.row-title-size; font-weight: 600; vertical-alignment: center; }
-                if root.details != "": VerticalLayout { alignment: center; HelpButton { label: root.title; open: root.details-open; activate => { root.details-toggled(!root.details-open); } } }
-            }
-            Text { text: Locale.t(root.help); color: root.dimmed ? Ink.disabled : Ink.muted; font-size: Ink.help-size; wrap: word-wrap; }
-            if root.info-note != "": Text { text: Locale.t(root.info-note); color: Ink.link; font-size: Ink.help-size; wrap: word-wrap; }
-            if root.warn-note != "": Text { text: Locale.t(root.warn-note); color: Ink.warn-text; font-size: Ink.help-size; wrap: word-wrap; }
-            if root.details-open: Rectangle {
-                background: Ink.well; border-radius: 6px; border-width: 1px; border-color: Ink.line;
-                VerticalLayout {
-                    padding: 12px;
-                    Text { text: Locale.t(root.details); color: Ink.text; font-size: Ink.help-size; wrap: word-wrap; }
-                }
-            }
+            alignment: center; spacing: 2px; horizontal-stretch: 1;
+            padding-top: Ink.space-2; padding-bottom: Ink.space-2;
+            Text { text: Locale.t(root.title); color: Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; overflow: elide; }
+            if root.help != "": Text { text: Locale.t(root.help); color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
         }
-        Rectangle { horizontal-stretch: 1; }
-        // The control sits on the row's centre line, like the title/help group.
-        VerticalLayout { alignment: center; @children }
+        VerticalLayout { alignment: center; width: root.control-width; @children }
     }
 }
 
-// 52 × 30 toggle pill with a 22 px knob; `small`: 36 × 20 with a 14 px knob, for headers.
+// One tab of the top bar: muted label, the active one in text colour with an accent underline.
+export component Tab inherits Pressable {
+    in property <string> label;
+    in property <bool> selected;
+    // A small accent dot after the label, for something waiting there.
+    in property <bool> dot;
+    // Where the label sits, for the underline the tab bar slides between tabs.
+    out property <length> label-x: caption.x;
+    out property <length> label-width: caption.width;
+    height: Ink.header-height;
+    min-width: caption.preferred-width + (root.dot ? Ink.space-3 : 0px) + Ink.space-3 * 2;
+    preferred-width: self.min-width;
+    feedback: false;
+    accessible-role: tab; accessible-label: Locale.t(root.label); accessible-item-selected: root.selected;
+    caption := Text {
+        x: Ink.space-3;
+        text: Locale.t(root.label);
+        color: root.selected ? Ink.text : root.hovered ? Ink.text.transparentize(15%) : Ink.muted;
+        animate color { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+        font-size: Ink.body-size; font-weight: root.selected ? Ink.semibold : Ink.medium;
+        vertical-alignment: center;
+    }
+    if root.dot: Rectangle {
+        x: caption.x + caption.width + Ink.space-1 + 2px; y: (parent.height - self.height) / 2 - 5px;
+        width: 6px; height: 6px; border-radius: 3px; background: Ink.accent;
+    }
+    if Ink.focus-visible && root.has-focus: Rectangle { border-radius: Ink.control-radius; border-width: 2px; border-color: Ink.focus; }
+}
+
+// 44 × 24 switch with an 18 px knob.
 export component Toggle inherits Pressable {
     in property <bool> checked;
     in property <string> label;
-    in property <bool> small: false;
     callback toggled(bool);
-    property <length> knob-size: root.small ? 14px : 22px;
-    property <length> inset: root.small ? 3px : 4px;
-    width: root.small ? 36px : Ink.toggle-width; height: root.small ? 20px : Ink.toggle-height;
+    property <length> knob-size: 18px;
+    property <length> inset: 3px;
+    width: 44px; height: 24px;
     feedback-radius: root.height / 2;
     accessible-role: AccessibleRole.checkbox; accessible-label: Locale.t(root.label); accessible-checked: checked;
     Rectangle {
         border-radius: root.height / 2;
         // Greyed out, the track stays visible (a well with an outline) so the control reads as there but unavailable.
-        background: root.enabled ? (root.checked ? Ink.accent : Ink.line) : Ink.well;
-        border-width: root.enabled ? 0px : 1px; border-color: Ink.line;
-        animate background { duration: 160ms; }
+        background: root.enabled ? (root.checked ? Ink.accent : Ink.control-hover) : Ink.well;
+        border-width: (Ink.focus-visible && root.has-focus) ? 2px : root.enabled ? 0px : 1px;
+        border-color: (Ink.focus-visible && root.has-focus) ? Ink.focus : Ink.line;
+        animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
         knob := Rectangle {
             x: root.checked ? root.width - root.inset - root.knob-size : root.inset; y: root.inset;
             width: root.knob-size; height: root.knob-size; border-radius: root.knob-size / 2;
             background: root.enabled ? (root.checked ? Ink.on-accent : Ink.muted) : Ink.disabled;
-            animate x { duration: 160ms; easing: ease-out; }
+            animate x { duration: Motion.moderate; easing: Motion.ease-in-out; enabled: Ink.motion; }
+            animate background { duration: Motion.moderate; easing: Motion.ease-hover; enabled: Ink.motion; }
         }
     }
     activate => { root.toggled(!root.checked); }
 }
 
-// 44 px text field with centred text, placeholder and error border.
+// A row of mutually exclusive choices in one control, the chosen one raised.
+export component Segmented inherits Rectangle {
+    in property <[string]> model;
+    in property <int> current;
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback picked(int);
+    property <length> share: (root.width - Ink.space-1 * (root.model.length + 1)) / max(1, root.model.length);
+    height: Ink.control-height;
+    background: Ink.control;
+    border-radius: Ink.control-radius;
+    accessible-role: AccessibleRole.tab-list; accessible-label: Locale.t(root.label);
+    // The chosen option's thumb, which slides to the next choice.
+    if root.current >= 0: Rectangle {
+        x: Ink.space-1 + root.current * (root.share + Ink.space-1); y: Ink.space-1;
+        width: root.share; height: parent.height - Ink.space-1 * 2;
+        border-radius: Ink.control-radius - Ink.space-1 / 2;
+        background: Ink.raised; border-width: 1px; border-color: Ink.line;
+        animate x { duration: Motion.moderate; easing: Motion.ease-in-out; enabled: Ink.motion; }
+    }
+    HorizontalLayout {
+        padding: Ink.space-1; spacing: Ink.space-1;
+        for option[i] in root.model: Pressable {
+            horizontal-stretch: 1;
+            enabled: root.enabled;
+            feedback: false;
+            accessible-role: AccessibleRole.tab; accessible-label: Locale.t(option); accessible-item-selected: i == root.current;
+            activate => { root.picked(i); }
+            Rectangle {
+                border-radius: Ink.control-radius - Ink.space-1 / 2;
+                background: i != root.current && parent.hovered ? Ink.control-hover : transparent;
+                border-width: (Ink.focus-visible && parent.has-focus) ? 2px : 0px;
+                border-color: Ink.focus;
+                animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+                Text {
+                    text: Locale.t(option); color: i == root.current ? Ink.text : Ink.muted;
+                    font-size: Ink.label-size; font-weight: i == root.current ? Ink.semibold : Ink.medium;
+                    horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+                    animate color { duration: Motion.moderate; easing: Motion.ease-hover; enabled: Ink.motion; }
+                }
+            }
+        }
+    }
+}
+
+// 44 px text field with placeholder and error border.
 export component TextField inherits Rectangle {
     in property <bool> enabled: true;
     in-out property <string> text;
@@ -346,6 +462,7 @@ export component TextField inherits Rectangle {
     in property <bool> error;
     in property <bool> focused;
     in property <string> label;
+    in property <bool> mono;
     in property <InputType> input-type: InputType.text;
     callback edited(string);
     callback accepted(string);
@@ -353,27 +470,33 @@ export component TextField inherits Rectangle {
     // than on every keystroke.
     callback committed(string);
     property <bool> dirty;
+    property <bool> active: root.focused || field.has-focus;
     // Focus with the text selected, so typing replaces it.
     public function focus-all() { field.focus(); field.select-all(); }
-    height: 44px; background: Ink.well; border-width: (root.focused || field.has-focus) ? 2px : 1px; border-color: root.error ? Ink.warn : (root.focused || field.has-focus) ? Ink.accent : Ink.line; border-radius: 6px;
+    height: Ink.control-height; background: Ink.control;
+    border-width: root.error || root.active ? 1px : 0px;
+    border-color: root.error ? Ink.warn : Ink.accent;
+    border-radius: Ink.control-radius;
     accessible-role: text-input; accessible-label: Locale.t(root.label);
     field := TextInput { accessible-role: AccessibleRole.none;
-        x: 12px; width: parent.width - 24px; height: parent.height;
-        text: root.text; color: root.enabled ? Ink.text : Ink.disabled; font-size: 15px; vertical-alignment: center;
+        x: Ink.space-3 + 2px; width: parent.width - (Ink.space-3 + 2px) * 2; height: parent.height;
+        // Two-way: typing sets the input's own text, which would end a one-way binding, and a text the page sets
+        // afterwards (a search cleared by Rust) would no longer show.
+        text <=> root.text; color: root.enabled ? Ink.text : Ink.disabled;
+        font-size: root.mono ? Ink.mono-size : Ink.body-size; font-family: root.mono ? Ink.mono-family : "Inter";
+        vertical-alignment: center;
         input-type: root.input-type;
-        selection-background-color: Ink.selected; selection-foreground-color: Ink.text;
-        edited => { root.text = self.text; root.dirty = true; root.edited(self.text); }
+        enabled: root.enabled;
+        selection-background-color: Ink.accent.transparentize(60%); selection-foreground-color: Ink.text;
+        edited => { root.dirty = true; root.edited(self.text); }
         accepted => { root.accepted(self.text); if root.dirty { root.dirty = false; root.committed(self.text); } }
         changed has-focus => { if !self.has-focus && root.dirty { root.dirty = false; root.committed(self.text); } }
     }
     if root.text == "" && root.placeholder != "": Text {
-        x: 12px; width: parent.width - 24px; height: parent.height; text: Locale.t(root.placeholder);
-        color: Ink.muted; font-size: 15px; vertical-alignment: center;
+        x: field.x; width: field.width; height: parent.height; text: Locale.t(root.placeholder);
+        color: Ink.disabled; font-size: Ink.body-size; vertical-alignment: center; overflow: elide;
     }
 }
-
-// Numeric variant of the shared 44 px field.
-export component NumberField inherits TextField { input-type: InputType.number; }
 
 // 44 px select box over the standard Slint combo box. The page names the option the setting holds by its index
 // (none is -1) and what the closed box shows; a pick is reported by index and the box keeps no value of its own,
@@ -384,28 +507,31 @@ export component Select inherits Rectangle {
     in property <int> current-index: -1;
     in property <string> display-value: root.current-index >= 0 ? root.model[root.current-index] : "";
     callback picked(int);
-    height: 44px; background: Ink.well; border-width: 1px; border-color: Ink.line; border-radius: 6px;
+    height: Ink.control-height; background: hover.has-hover && root.enabled ? Ink.control-hover : Ink.control; border-radius: Ink.control-radius;
+    border-width: box.has-focus ? 1px : 0px; border-color: Ink.accent;
+    animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
     changed current-index => { box.current-index = root.current-index; }
     box := ComboBox { x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; opacity: 0; enabled: root.enabled; model: root.model; current-index: root.current-index;
         selected(value) => { root.picked(self.current-index); self.current-index = root.current-index; } }
     // The pointer cursor, as on every other control: Slint's ComboBox keeps the arrow, so a click lands here and
     // opens its list.
-    if root.enabled: TouchArea { mouse-cursor: pointer; clicked => { box.focus(); box.accessible-action-expand(); } }
-    Text { x: 14px; width: parent.width - 48px; height: parent.height; text: Locale.t(root.display-value); color: root.enabled ? Ink.text : Ink.disabled; font-size: 15px; vertical-alignment: center; overflow: elide; accessible-role: AccessibleRole.none; }
-    Path { x: parent.width - 30px; y: 15px; width: 12px; height: 12px; commands: "M 1 3 L 6 8 L 11 3"; stroke: Ink.muted; stroke-width: 1.8px; }
+    hover := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { box.focus(); box.accessible-action-expand(); } }
+    Text { x: Ink.space-3 + 2px; width: parent.width - Ink.space-8; height: parent.height; text: Locale.t(root.display-value); color: root.enabled ? Ink.text : Ink.disabled; font-size: Ink.body-size; vertical-alignment: center; overflow: elide; accessible-role: AccessibleRole.none; }
+    Glyph { x: parent.width - Ink.space-4 - self.width; y: (parent.height - self.height) / 2; name: "chevron-down"; colour: Ink.muted; }
 }
 
-// Compact status label in accent, warning or OK colour.
+// Compact status badge: tinted background, coloured label.
 export enum PillVariant { accent, warn, ok }
 export component Pill inherits Rectangle {
     in property <string> label;
     in property <PillVariant> variant: PillVariant.accent;
-    width: caption.preferred-width + 16px; height: 22px; border-radius: 99px;
-    background: root.variant == PillVariant.warn ? Ink.warn : root.variant == PillVariant.ok ? Ink.ok : Ink.accent;
-    caption := Text { text: Locale.t(root.label); color: Ink.on-accent; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+    property <color> tone: root.variant == PillVariant.warn ? Ink.warn-text : root.variant == PillVariant.ok ? Ink.ok : Ink.link;
+    width: caption.preferred-width + Ink.space-2 * 2; height: 22px; border-radius: 11px;
+    background: root.tone.transparentize(86%);
+    caption := Text { text: Locale.t(root.label); color: root.tone; font-size: Ink.caption-size; font-weight: Ink.semibold; horizontal-alignment: center; vertical-alignment: center; }
 }
 
-// SVG path glyphs for checks, warnings, controls and edit actions.
+// Status marks for checks and steps.
 export component Icon inherits Rectangle {
     in property <string> name;
     in property <color> colour: Ink.muted;
@@ -416,7 +542,6 @@ export component Icon inherits Rectangle {
             : root.name == "cross" ? "M 4 4 L 14 14 M 14 4 L 4 14"
             : root.name == "warning" ? "M 9 2 L 17 16 L 1 16 Z"
             : root.name == "chevron" ? "M 5 7 L 9 11 L 13 7"
-            : root.name == "edit" ? "M 3 13 L 4 9 L 12 2 L 16 6 L 8 14 Z"
             : "";
         stroke: root.colour; stroke-width: 2px; fill: transparent; stroke-line-cap: round; stroke-line-join: round;
     }
@@ -424,177 +549,21 @@ export component Icon inherits Rectangle {
     if root.name == "pending-ring": Rectangle { x: 2px; y: 2px; width: 14px; height: 14px; border-radius: 7px; border-width: 2px; border-color: root.colour; background: transparent; }
 }
 
-// Radio row with an 18 px accent radio, title/detail, warning and optional pill.
-export component RadioRow inherits Pressable {
-    in property <bool> checked;
-    in property <string> title;
-    in property <string> detail;
-    in property <string> warn-detail;
-    in property <string> pill;
-    callback selected();
-    min-height: 52px;
-    feedback-radius: Ink.card-radius;
-    accessible-role: radio-button;
-    accessible-checked: root.checked;
-    accessible-label: Locale.t(root.title);
-    // A full-width row: radio at the left on the title's line, text left-aligned and stretching, the checked row
-    // filled with `selected` (Proton.dc.html).
-    Rectangle {
-        background: root.checked ? Ink.selected : transparent;
-        animate background { duration: 160ms; }
-        border-radius: Ink.card-radius;
-        border-width: (Ink.focus-visible && root.has-focus) ? 2px : 0px;
-        border-color: Ink.focus;
-        HorizontalLayout {
-            padding-left: 18px;
-            padding-right: 18px;
-            padding-top: 14px;
-            padding-bottom: 14px;
-            spacing: 14px;
-            VerticalLayout {
-                alignment: start;
-                padding-top: 1px;
-                Rectangle {
-                    width: 18px;
-                    height: 18px;
-                    border-radius: 9px;
-                    border-width: 2px;
-                    border-color: root.checked ? Ink.accent : Ink.line;
-                    // The dot grows in when the row is chosen.
-                    Rectangle {
-                        width: root.checked ? 10px : 0px; height: self.width; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-                        border-radius: self.width / 2; background: Ink.accent;
-                        animate width { duration: 160ms; easing: ease-out; }
-                    }
-                }
-            }
-            VerticalLayout {
-                horizontal-stretch: 1;
-                spacing: 3px;
-                alignment: center;
-                HorizontalLayout {
-                    alignment: start;
-                    spacing: 8px;
-                    Text { text: Locale.t(root.title); color: Ink.text; font-size: 15px; font-weight: 600; vertical-alignment: center; }
-                    if root.pill != "": Pill { label: root.pill; variant: PillVariant.ok; }
-                }
-                if root.detail != "": Text { text: Locale.t(root.detail); color: Ink.muted; font-size: 14px; wrap: word-wrap; }
-                if root.warn-detail != "": Text { text: Locale.t(root.warn-detail); color: Ink.warn-text; font-size: 14px; wrap: word-wrap; }
-            }
-        }
-    }
-    activate => { root.selected(); }
-}
-
-// A checkbox on its own, for grids of choices; `label` is what a screen reader says.
-export component Checkbox inherits Pressable {
-    in property <bool> checked;
-    in property <string> label;
-    callback toggled(bool);
-    width: 36px; height: 36px;
-    feedback-radius: 8px;
-    accessible-role: checkbox;
-    accessible-checked: root.checked;
-    accessible-label: Locale.t(root.label);
-    Rectangle {
-        x: (parent.width - 20px) / 2; y: (parent.height - 20px) / 2; width: 20px; height: 20px; border-radius: 5px;
-        border-width: root.checked && root.enabled ? 0px : 2px;
-        border-color: (Ink.focus-visible && root.has-focus) ? Ink.focus : root.enabled ? Ink.muted : Ink.line;
-        background: root.checked && root.enabled ? Ink.accent : transparent;
-        animate background { duration: 160ms; }
-        if root.checked: Glyph {
-            name: "check"; colour: root.enabled ? Ink.on-accent : Ink.disabled;
-            width: 15px; height: 15px; x: 2.5px; y: 2.5px; stroke-width: 3px;
-        }
-    }
-    activate => { root.toggled(!root.checked); }
-}
-
-// A full-width row with a checkbox, the same shape as RadioRow; the box fills and the tick draws in when checked.
-export component CheckRow inherits Pressable {
-    in property <bool> checked;
-    in property <string> title;
-    in property <string> detail;
-    callback toggled(bool);
-    min-height: 52px;
-    feedback-radius: Ink.card-radius;
-    accessible-role: checkbox;
-    accessible-checked: root.checked;
-    accessible-label: Locale.t(root.title);
-    Rectangle {
-        background: root.checked ? Ink.selected : transparent;
-        animate background { duration: 160ms; }
-        border-radius: Ink.card-radius;
-        border-width: (Ink.focus-visible && root.has-focus) ? 2px : 0px;
-        border-color: Ink.focus;
-        HorizontalLayout {
-            padding-left: 18px; padding-right: 18px; padding-top: 14px; padding-bottom: 14px;
-            spacing: 14px;
-            VerticalLayout {
-                alignment: start;
-                padding-top: 1px;
-                Rectangle {
-                    width: 18px; height: 18px; border-radius: 4px;
-                    border-width: root.checked ? 0px : 2px; border-color: Ink.line;
-                    background: root.checked ? Ink.accent : transparent;
-                    animate background { duration: 160ms; }
-                    if root.checked: Glyph { name: "check"; colour: Ink.on-accent; width: 14px; height: 14px; x: 2px; y: 2px; stroke-width: 3px; }
-                }
-            }
-            VerticalLayout {
-                horizontal-stretch: 1; spacing: 3px; alignment: center;
-                Text { text: Locale.t(root.title); color: Ink.text; font-size: 15px; font-weight: 600; }
-                if root.detail != "": Text { text: Locale.t(root.detail); color: Ink.muted; font-size: 14px; wrap: word-wrap; }
-            }
-        }
-    }
-    activate => { root.toggled(!root.checked); }
-}
-
-// 14 px link-coloured action.
+// Link-coloured action, as tall as its text line.
 export component TextLink inherits Pressable {
     in property <string> label;
-    height: 32px; accessible-role: button; accessible-label: Locale.t(label);
+    in property <length> size: Ink.label-size;
+    height: link-text.preferred-height + Ink.space-1; accessible-role: button; accessible-label: Locale.t(label);
     feedback: false;
     // Without a width of its own, the link is as wide as its text, so it starts where its column does.
     preferred-width: link-text.preferred-width;
     link-text := Text {
-        text: Locale.t(root.label); font-size: 14px; vertical-alignment: center;
-        color: root.pressed ? Ink.link.darker(25%) : root.hovered ? Ink.link.brighter(25%) : Ink.link;
-        animate color { duration: 120ms; }
+        text: Locale.t(root.label); font-size: root.size; font-weight: Ink.medium; vertical-alignment: center;
+        color: !root.enabled ? Ink.disabled : root.pressed ? Ink.link.darker(25%) : root.hovered ? Ink.link.brighter(20%) : Ink.link;
+        animate color { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
     }
+    if Ink.focus-visible && root.has-focus: Rectangle { y: parent.height - 1px; height: 1px; background: Ink.focus; }
 }
 
-// Small outlined remove icon button.
-export component IconButton inherits Pressable {
-    in property <string> label: "Remove";
-    width: 36px; height: 36px; accessible-role: button; accessible-label: Locale.t(label);
-    Rectangle { border-radius: 6px; background: root.hovered ? Ink.selected : transparent; border-width: 1px; border-color: Ink.line; Icon { name: "cross"; colour: Ink.warn; } }
-}
-
-// Dashed outline button for creating a profile.
-export component DashedOutlineButton inherits Pressable {
-    in property <string> label: "+ New profile";
-    height: 44px; accessible-role: button; accessible-label: Locale.t(label);
-    feedback-radius: 8px;
-    Rectangle { border-radius: 8px; background: transparent;
-        for index in 24: Rectangle { x: index * (parent.width / 24); y: 0px; width: parent.width / 48; height: 1px; background: Ink.line; }
-        for index in 24: Rectangle { x: index * (parent.width / 24); y: parent.height - 1px; width: parent.width / 48; height: 1px; background: Ink.line; }
-        for index in 16: Rectangle { x: 0px; y: index * (parent.height / 16); width: 1px; height: parent.height / 32; background: Ink.line; }
-        for index in 16: Rectangle { x: parent.width - 1px; y: index * (parent.height / 16); width: 1px; height: parent.height / 32; background: Ink.line; }
-        Text { text: Locale.t(root.label); color: Ink.text; font-size: 15px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
-    }
-}
-
-// Empty-state message centred in its available space.
-export component EmptyState inherits Text { in property <string> message; text: Locale.t(message); color: Ink.muted; font-size: 15px; horizontal-alignment: center; vertical-alignment: center; }
-// Uppercase section label in the shared kicker style.
-export component Kicker inherits Text { color: Ink.muted; font-size: Ink.kicker-size; font-weight: 600; letter-spacing: 1px; }
-// 13 px real monospace text for paths, SHAs and logs.
-export component Mono inherits Text { color: Ink.text; font-size: 13px; font-family: "DejaVu Sans Mono"; }
-
-// Footer hints stay below page content and never cover a control.
-export component ControllerHint inherits Rectangle {
-    visible: Ink.controller-active; height: self.visible ? 32px : 0px; background: Ink.well;
-    Text { text: Locale.t("A Select · B Back · LB/RB Pages"); color: Ink.muted; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
-}
+// Real monospace text for paths, keys, SHAs and logs.
+export component MonoText inherits Text { color: Ink.text; font-size: Ink.mono-size; font-family: Ink.mono-family; }

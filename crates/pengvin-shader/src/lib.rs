@@ -2,6 +2,7 @@ pub mod dxbc;
 pub mod gfx10;
 pub mod harness;
 pub mod linkage;
+pub mod merge;
 pub mod native;
 pub mod spirv;
 
@@ -13,7 +14,7 @@ pub use native::{
 pub use spirv::{
     Addresses, CompiledShader, Descriptors, HostGfx, LdsLimits,
     LiteralSamplerSlot, RayNodes, ShaderOptions, ShaderStage, SpirvError, SpirvShape, Target,
-    TopLevel, Wave64, indexed_abi, spirv_shape, translate_gfx10_to_spirv,
+    TopLevel, Variants, Wave64, indexed_abi, spirv_shape, translate_gfx10_to_spirv,
 };
 
 pub const SOURCE_HASH: &str = include_str!(concat!(env!("OUT_DIR"), "/source_hash"));

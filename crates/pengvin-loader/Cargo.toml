@@ -11,6 +11,7 @@ publish.workspace = true
 pengvin-probe.workspace = true
 pengvin-core.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 pengvin-pe.workspace = true
 rico.workspace = true
 anyhow.workspace = true

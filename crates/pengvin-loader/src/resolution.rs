@@ -50,6 +50,7 @@ pengvin_core::choices!(open Output {
     Output::Size(1920, 1080) => "1920 × 1080",
     Output::Size(2560, 1440) => "2560 × 1440",
     Output::Size(3840, 2160) => "3840 × 2160",
+    Output::Size(3840, 2560) => "3840 × 2560",
     Output::Size(2560, 1080) => "2560 × 1080",
     Output::Size(3440, 1440) => "3440 × 1440",
     Output::Size(5120, 1440) => "5120 × 1440",
@@ -96,20 +97,34 @@ fn monitor() -> Option<(u32, u32)> {
 }
 
 pub fn asked_output() -> Option<(u32, u32)> {
-    match crate::settings::settings().output? {
-        Output::Size(width, height) => Some((width, height)),
-        Output::Monitor => monitor(),
+    match crate::settings::settings().output {
+        Some(Output::Size(width, height)) => Some((width, height)),
+        Some(Output::Monitor) => monitor(),
+        None => automatic_output(),
     }
+}
+
+pub fn automatic_output() -> Option<(u32, u32)> {
+    pengvin_win32::window::screen_size().filter(|&size| three_by_two(size))
 }
 
 pub fn output() -> (u32, u32) {
     asked_output().unwrap_or(FOUR_K)
 }
 
-pub const SUPPORTED: &str = "one of the title's modes (1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160) or a size wider than 16:9 (3440x1440, 2560x1080, 5120x1440: even, 720 to 2160 high, at most 7680 wide)";
+/// The size the title runs at when nothing was asked for and nothing applied.
+pub fn default_output() -> (u32, u32) {
+    FOUR_K
+}
+
+pub const SUPPORTED: &str = "one of the title's modes (1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160), a 3:2 size (even, 1280 to 3840 wide, e.g. 3840x2560), or a size wider than 16:9 (3440x1440, 2560x1080, 5120x1440: even, 720 to 2160 high, at most 7680 wide)";
 
 pub fn supported(size: (u32, u32)) -> bool {
-    MODES.contains(&size) || wide(size)
+    MODES.contains(&size) || three_by_two(size) || wide(size)
+}
+
+pub fn three_by_two((width, height): (u32, u32)) -> bool {
+    (1280..=3840).contains(&width) && width.is_multiple_of(2) && u64::from(width) * 2 == u64::from(height) * 3
 }
 
 /// Wider than 16:9 by more than 1% (21:9, 32:9); the title lays its UI out at 3840x2160 for it and the host keeps the UI at 16:9, centred.
@@ -177,11 +192,16 @@ pub(crate) const FOUR_K_MODE: Site = Site {
     bytes: &[0x00, 0x0f, 0x00, 0x00, 0x70, 0x08, 0x00, 0x00],
 };
 
-pub(crate) const BACK_BUFFER_POOL: Site = Site {
-    at: 0x247ad4a,
-    what: "Series X back buffer pool's size",
-    bytes: &[0xb9, 0x00, 0x00, 0x00, 0x04],
+pub(crate) const BACK_BUFFER_POOLS: Site = Site {
+    at: 0x247ad45,
+    what: "back buffer pools",
+    bytes: &[0xb8, 0, 0, 0x20, 5, 0xb9, 0, 0, 0, 4],
 };
+
+pub(crate) fn tiled_pool(output: (u32, u32), ui: (u32, u32)) -> u64 {
+    let tiled = |(w, h): (u32, u32)| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 64 * 1024;
+    (2 * tiled(output) + 2 * tiled(ui)).next_multiple_of(2 << 20)
+}
 
 pub(crate) fn back_buffer_pool(width: u32, height: u32) -> u32 {
     const MIB: u64 = 1 << 20;
@@ -189,15 +209,15 @@ pub(crate) fn back_buffer_pool(width: u32, height: u32) -> u32 {
     let output = (64 * MIB * u64::from(width) * u64::from(height)).div_ceil(four_k);
     let bytes = 64 * MIB + output + 2 * MIB;
     // At least two output and two 3840x2160 UI RGBA8 buffers in 64 KiB tiles of 128x128, rounded up to 2 MiB; the share above falls short of it for a wide output.
-    let tiled = |(w, h): (u32, u32)| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 64 * 1024;
-    let laid_out = (2 * tiled((width, height)) + 2 * tiled(FOUR_K)).next_multiple_of(2 * MIB);
+    let laid_out = tiled_pool((width, height), FOUR_K);
     (bytes.max(laid_out).next_multiple_of(0x10000)) as u32
 }
 
-pub(crate) fn back_buffer_pool_code(width: u32, height: u32) -> Vec<u8> {
-    let mut c = vec![0xb9];
-    c.extend(back_buffer_pool(width, height).to_le_bytes());
-    c
+pub(crate) fn pool_code(series_s: u32, series_x: u32) -> Vec<u8> {
+    let mut code = BACK_BUFFER_POOLS.bytes.to_vec();
+    code[1..5].copy_from_slice(&series_s.to_le_bytes());
+    code[6..10].copy_from_slice(&series_x.to_le_bytes());
+    code
 }
 
 /// The title's own upscaler, its method +0x28f1e70: `mov dword [rcx+90h],
@@ -242,6 +262,14 @@ pub(crate) const FSR_SIZE: Site = Site {
 
 pub(crate) const EVEN: u8 = 0xfe;
 pub(crate) const WHOLE_TILES: u8 = 0xf0;
+
+/// The size the title's upscalers render at: `output` times `scale`, truncated, both directions even, and a wide output's width a multiple of 16.
+pub fn render_size((width, height): (u32, u32), scale: f32) -> (u32, u32) {
+    let first = if wide((width, height)) { WHOLE_TILES } else { EVEN };
+    // The title's stub masks the low byte (`and al, mask`), so the higher bits of the size stay.
+    let rounded = |length: u32, mask: u8| ((length as f32 * scale) as u32) & (u32::from(mask) | 0xFFFF_FF00);
+    (rounded(width, first), rounded(height, EVEN))
+}
 
 /// The stub reads nothing relative to where it runs.
 pub(crate) fn render_size_stub(site: &Site, width: u8) -> Vec<u8> {
@@ -312,6 +340,38 @@ pub enum Fsr4Preset {
 }
 
 impl Fsr4Preset {
+    pub const ALL: [Self; 6] = [
+        Self::NativeAA,
+        Self::UltraQuality,
+        Self::Quality,
+        Self::Balanced,
+        Self::Performance,
+        Self::UltraPerformance,
+    ];
+
+    pub fn label(self, upscaler: Upscaler) -> &'static str {
+        match self {
+            Self::NativeAA => "Native AA (100%)",
+            Self::UltraQuality => "Ultra Quality (77%)",
+            Self::Quality => "Quality (67%)",
+            Self::Balanced => "Balanced (59%)",
+            Self::Performance => "Performance (50%)",
+            Self::UltraPerformance if upscaler == Upscaler::Title => "Performance (50%)",
+            Self::UltraPerformance => "Ultra Performance (33%)",
+        }
+    }
+
+    pub fn available(upscaler: Upscaler) -> &'static [Self] {
+        if upscaler == Upscaler::Title { &Self::ALL[..5] } else { &Self::ALL }
+    }
+
+    pub fn choices(upscaler: Upscaler) -> pengvin_core::config::Shape {
+        use pengvin_core::config::{Choice, Shape};
+
+        let options = Self::available(upscaler).iter().map(|preset| Choice::new(preset, preset.label(upscaler))).collect();
+        Shape::Choice { options, open: false }
+    }
+
     pub fn asked() -> Option<Self> {
         crate::settings::settings().fsr4.preset()
     }
@@ -398,6 +458,48 @@ impl<'de> serde::Deserialize<'de> for Fsr4 {
     }
 }
 
+impl pengvin_core::config::Setting for Fsr4Preset {
+    fn shape() -> pengvin_core::config::Shape {
+        Self::choices(Upscaler::Fsr4)
+    }
+}
+
+/// Which upscaler makes the output picture from the render size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Upscaler {
+    /// The title's own temporal upscaler.
+    #[default]
+    Title,
+    /// AMD FSR 4 through FidelityFX on Vulkan.
+    Fsr4,
+    /// AMD FSR 3.1 through FidelityFX on Vulkan.
+    Fsr3,
+    Dlss,
+    Xess,
+    /// No upscaler: the title renders at the output size.
+    Off,
+}
+
+pengvin_core::choices!(Upscaler {
+    Upscaler::Title => "Built-in TAAU",
+    Upscaler::Fsr4 => "AMD FSR 4",
+    Upscaler::Fsr3 => "AMD FSR 3.1",
+    Upscaler::Dlss => "DLSS (Preset M)",
+    Upscaler::Xess => "Intel XeSS",
+    Upscaler::Off => "Off (Native)",
+});
+
+impl Upscaler {
+    /// FidelityFX supplies the render inputs for FSR, DLSS and XeSS.
+    pub fn fidelityfx(self, quality: Fsr4Preset) -> Fsr4 {
+        match self {
+            Self::Fsr4 | Self::Fsr3 | Self::Dlss | Self::Xess => Fsr4::with(quality),
+            Self::Title | Self::Off => Fsr4::OFF,
+        }
+    }
+}
+
 /// `mov eax, 6 ; cmovne eax, ecx`: the upscaler +0x7e93f0 picks.
 pub(crate) const RENDERER: Site = Site {
     at: 0x7e9421,
@@ -477,7 +579,7 @@ pub(crate) fn fsr4_code(preset: Fsr4Preset) -> Vec<(&'static Site, Vec<u8>)> {
 
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its code yet.
-pub unsafe fn apply_fsr4(base: usize, size: usize, preset: Fsr4Preset) -> bool {
+pub unsafe fn apply_upscaler(base: usize, size: usize, preset: Fsr4Preset, upscaler: Upscaler, switching: bool) -> bool {
     let mut sites = fsr4_code(preset);
     sites.extend(fsr4_mask_code());
     if !fsr_auto_exposure() {
@@ -487,15 +589,15 @@ pub unsafe fn apply_fsr4(base: usize, size: usize, preset: Fsr4Preset) -> bool {
         // SAFETY: the caller's promise.
         let found = unsafe { matches(base, size, site) };
         if found != Patched::Done {
-            tracing::warn!(site = format_args!("{:#x}", site.at), what = site.what, ?found, "FSR 4: not applied, the title's bytes there are not the ones expected (another build?)");
-            println!("fsr4: not applied: {} at title+{:#x}: {found:?}", site.what, site.at);
+            tracing::warn!(site = format_args!("{:#x}", site.at), what = site.what, ?found, "upscaler: not applied, the title's bytes there are not the ones expected (another build?)");
+            println!("upscaler: not applied: {} at title+{:#x}: {found:?}", site.what, site.at);
             return false;
         }
     }
     for (site, code) in &sites {
         // SAFETY: the caller's promise.
         let done = unsafe { write(base, size, site, code) };
-        tracing::info!(site = format_args!("{:#x}", site.at), what = site.what, preset = preset.name(), ?done, "FSR 4: patched");
+        tracing::info!(site = format_args!("{:#x}", site.at), what = site.what, preset = preset.name(), ?done, "upscaler: patched");
         if done != Patched::Done {
             return false;
         }
@@ -540,7 +642,7 @@ pub(crate) fn output_code(width: u32, height: u32) -> Vec<u8> {
     c
 }
 
-pub(crate) fn output_overlay_code(width: u32, height: u32, ui_size_at: usize) -> Vec<u8> {
+pub(crate) fn output_overlay_code(output: Option<(u32, u32)>, ui_size_at: usize) -> Vec<u8> {
     let at = OUTPUT.at;
     let mut c = Vec::with_capacity(OUTPUT.bytes.len());
     c.extend([0x48, 0x8d, 0xbe, 0xe8, 0x01, 0x00, 0x00]);
@@ -548,12 +650,17 @@ pub(crate) fn output_overlay_code(width: u32, height: u32, ui_size_at: usize) ->
     c.extend([0x48, 0x8b, 0x05]);
     c.extend(rel(ui_size_at, at + c.len() + 4));
     c.extend([0x48, 0x89, 0x47, 0x04]);
-    c.push(0xb9);
-    c.extend(width.to_le_bytes());
-    c.extend([0x89, 0x4f, 0x1c]);
-    c.push(0xba);
-    c.extend(height.to_le_bytes());
-    c.extend([0x89, 0x57, 0x20]);
+    if let Some((width, height)) = output {
+        c.push(0xb9);
+        c.extend(width.to_le_bytes());
+        c.extend([0x89, 0x4f, 0x1c]);
+        c.push(0xba);
+        c.extend(height.to_le_bytes());
+        c.extend([0x89, 0x57, 0x20]);
+    } else {
+        c.extend([0x8b, 0x4f, 0x1c, 0x8b, 0x57, 0x20]);
+        c.resize(c.len() + 10, 0x90);
+    }
     c.extend([0x89, 0xd7]);
     c.extend([0x8b, 0x2d]);
     c.extend(rel(SCREEN_HEIGHT, at + c.len() + 4));
@@ -634,17 +741,27 @@ unsafe fn list_wide(base: usize, size: usize, w: u32, h: u32) -> Option<usize> {
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
-pub unsafe fn apply_asked(base: usize, size: usize, output: Option<(u32, u32)>) {
+///
+/// Returns the output size the patches applied, `Some` only when the output site was written: a
+/// refused patch writes no output, so the title keeps its own default. `None` when the caller asked
+/// for no output (or only a render scale) or the title's bytes refused it.
+pub unsafe fn apply_asked(
+    base: usize,
+    size: usize,
+    output: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
-    if let Some((w, h)) = output {
-        let output = format!("{w}x{h}");
-        if (w, h) == FOUR_K {
+    let separate = crate::settings::settings().separate_ui;
+    if let Some((w, h)) = output.or(separate.then_some(FOUR_K)) {
+        let requested = output;
+        let output = if requested.is_some() { format!("{w}x{h}") } else { "title modes".to_owned() };
+        if (w, h) == FOUR_K && !separate {
             asked.push((&OUTPUT, output_code(w, h), output));
         } else {
             // SAFETY: the caller keeps the image of `size` bytes at `base` mapped, as `matches` asks.
             let mode = unsafe { matches(base, size, &FOUR_K_MODE) };
             // Every site a wide output needs is compared before any is written, so another build of the title gets none of them rather than a listed mode without its output.
-            let differs = [&OUTPUT, &BACK_BUFFER_POOL, &POOL_CHECK]
+            let differs = [&OUTPUT, &BACK_BUFFER_POOLS, &POOL_CHECK]
                 .into_iter()
                 // SAFETY: as above, the caller keeps the image mapped.
                 .map(|site| (site, unsafe { matches(base, size, site) }))
@@ -653,27 +770,25 @@ pub unsafe fn apply_asked(base: usize, size: usize, output: Option<(u32, u32)>) 
                 // SAFETY: `list_wide` asks what this function's caller promises: the image
                 // stays mapped and no thread runs its code yet.
                 (Patched::Done, None) if wide((w, h)) => unsafe { list_wide(base, size, w, h) },
-                (Patched::Done, Some((site, found))) if wide((w, h)) => {
-                    tracing::warn!(site = %format!("{:#x}", site.at), what = site.what, ?found, "resolution: wide output not listed");
+                (Patched::Done, Some((site, found))) => {
+                    tracing::warn!(site = %format!("{:#x}", site.at), what = site.what, ?found, "resolution: separate UI not enabled");
                     println!("resolution: {output} not listed: {} at title+{:#x}: {found:?}", site.what, site.at);
                     None
                 }
                 (Patched::Done, _) => Some(FOUR_K_MODE.at),
                 (_, _) => None,
             };
-            if wide((w, h)) && ui_size_at.is_none() {
+            if (wide((w, h)) || requested.is_none()) && ui_size_at.is_none() {
                 tracing::warn!(output, ?mode, "resolution: wide output left off");
                 println!("resolution: {output} left off: the title's 4K mode could not take it ({mode:?})");
             } else if let Some(ui_size_at) = ui_size_at {
+                let bytes = back_buffer_pool(w, h);
+                asked.push((&BACK_BUFFER_POOLS, pool_code(bytes.max(0x5200000), bytes), format!("{bytes} bytes")));
+                asked.push((&POOL_CHECK, pool_check_code(), output.clone()));
                 asked.push((
                     &OUTPUT,
-                    output_overlay_code(w, h, ui_size_at),
+                    output_overlay_code(requested, ui_size_at),
                     format!("{output}, UI overlay 3840x2160"),
-                ));
-                asked.push((
-                    &BACK_BUFFER_POOL,
-                    back_buffer_pool_code(w, h),
-                    format!("{} bytes", back_buffer_pool(w, h)),
                 ));
             } else {
                 tracing::warn!(site = %format!("{:#x}", FOUR_K_MODE.at), what = FOUR_K_MODE.what, ?mode, "resolution: UI overlay left off");
@@ -681,22 +796,27 @@ pub unsafe fn apply_asked(base: usize, size: usize, output: Option<(u32, u32)>) 
                     "resolution: UI overlay left off, {} at title+{:#x}: {mode:?}",
                     FOUR_K_MODE.what, FOUR_K_MODE.at
                 );
-                asked.push((&OUTPUT, output_code(w, h), output.clone()));
-            }
-            if !wide((w, h)) || ui_size_at.is_some() {
-                asked.push((&POOL_CHECK, pool_check_code(), output));
+                asked.push((&OUTPUT, output_code(w, h), output));
             }
         }
     }
     if let Some(s) = asked_render_scale() {
         asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
     }
+    let mut applied = None;
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
         let done = unsafe { write(base, size, site, &code) };
         let offset = format!("{:#x}", site.at);
+        if done != Patched::Done && [BACK_BUFFER_POOLS.at, POOL_CHECK.at].contains(&site.at) {
+            tracing::warn!(?done, offset, "resolution: keeping the title's modes after a refused buffer patch");
+            break;
+        }
         match done {
             Patched::Done => {
+                if site.at == OUTPUT.at {
+                    applied = output;
+                }
                 tracing::info!(site = %offset, what = site.what, value, "resolution: patched")
             }
             Patched::Differs => {
@@ -711,6 +831,7 @@ pub unsafe fn apply_asked(base: usize, size: usize, output: Option<(u32, u32)>) 
             site.what
         );
     }
+    applied
 }
 
 #[cfg(test)]
@@ -754,6 +875,9 @@ mod tests {
                 write(place as usize, 0x1000, &far, &own_scale_code(0.5)),
                 Patched::Failed(_)
             ));
+            // A refused output patch (the wide sites here are out of the image) applies nothing, so
+            // the caller reports the title's own default instead of the requested size.
+            assert_eq!(apply_asked(place as usize, 0x1000, Some((3440, 1440))), None);
         }
     }
 }

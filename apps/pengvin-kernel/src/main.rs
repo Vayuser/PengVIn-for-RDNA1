@@ -84,7 +84,7 @@ fn int(bytes: &[u8], at: usize) -> i32 {
 fn perf(tgid: u32, asks: &mut [u8]) -> (Vec<c_int>, Vec<String>) {
     let (mut opened, mut failed): (Vec<c_int>, Vec<String>) = (Vec::new(), Vec::new());
     let mut by_ask: Vec<c_int> = Vec::new();
-    for (at, ask) in asks.chunks_exact_mut(ASK).enumerate() {
+    for (at, ask) in asks.as_chunks_mut::<ASK>().0.iter_mut().enumerate() {
         let (pid, cpu, group) = (int(ask, 128), int(ask, 132), int(ask, 136));
         let leader = usize::try_from(group).ok().and_then(|group| by_ask.get(group).copied()).unwrap_or(-1);
         let allowed = pid == tgid as i32 || (pid == -1 && cpu >= 0);

@@ -100,6 +100,8 @@ const VERSION_1_5: u32 = 0x0001_0500;
 
 const CAP_SHADER: u32 = 1;
 const CAP_INT64: u32 = 11;
+const CAP_INT16: u32 = 22;
+const CAP_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4433;
 const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
 
 const ADDR_PHYSICAL_STORAGE_BUFFER_64: u32 = 5348;
@@ -449,6 +451,29 @@ impl K {
         self.b.op_res(OP_LOAD, ty, &[at])
     }
 
+    fn decode_args<const N: usize>(&mut self, batched: bool, fields: [bool; N]) -> [u32; N] {
+        if !batched {
+            return std::array::from_fn(|i| self.arg(i));
+        }
+        let table = self.arg(0);
+        let gid = self.op(OP_LOAD, self.t_uvec3, &[self.gid]);
+        let row = self.op(OP_COMPOSITE_EXTRACT, self.t_u32, &[gid, 1]);
+        let stride = fields.iter().map(|&wide| if wide { 8 } else { 4 }).sum();
+        let mut at = self.offset(table, row, stride);
+        let ptr = self.b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, self.t_u64);
+        fields.map(|wide| {
+            let value = if wide {
+                let p = self.op(OP_CONVERT_UTOPTR, ptr, &[at]);
+                self.op(OP_LOAD, self.t_u64, &[p, MEM_ACCESS_ALIGNED, 8])
+            } else {
+                self.load32(at)
+            };
+            let bytes = self.u64c(if wide { 8 } else { 4 });
+            at = self.add64(at, bytes);
+            value
+        })
+    }
+
     fn invocation(&mut self) -> u32 {
         let v = self.b.op_res(OP_LOAD, self.t_uvec3, &[self.gid]);
         self.b.op_res(OP_COMPOSITE_EXTRACT, self.t_u32, &[v, 0])
@@ -525,15 +550,17 @@ impl K {
 ///   `f[k] = float(q[k]) * scale[k] + bias[k]`.
 ///   swizzle 0: `(f2, f1, f0)`; swizzle 1: `(f1, f2, f0)`; else: `(f0, f1, f2)`.
 pub fn decode_quant24_spirv() -> Vec<u32> {
-    let mut k = K::new(&[true, true, false, false], 64);
+    quant24(false)
+}
+
+fn quant24(batched: bool) -> Vec<u32> {
+    let fields = [true, true, false, false];
+    let mut k = K::new(if batched { &[true] } else { &fields }, 64);
     let body = k.id();
     let done = k.id();
     k.begin();
 
-    let src_vb = k.arg(0);
-    let dst_vb = k.arg(1);
-    let count = k.arg(2);
-    let stride = k.arg(3);
+    let [src_vb, dst_vb, count, stride] = k.decode_args(batched, fields);
 
     let i = k.invocation();
     let in_range = k.op(OP_ULESS_THAN, k.t_bool, &[i, count]);
@@ -622,7 +649,18 @@ pub fn decode_quant24_spirv() -> Vec<u32> {
 
 /// 1 thread per triangle, fixed-stride (`VK_INDEX_TYPE_UINT32`, 12 bytes/tri).
 pub fn decode_meshlet_ib_spirv() -> Vec<u32> {
-    let mut k = K::new(&[true, true, false, false, false, false], 64);
+    meshlet_indices(false, false)
+}
+
+fn meshlet_indices(short: bool, batched: bool) -> Vec<u32> {
+    let fields = [true, true, false, false, false, false];
+    let mut k = K::new(if batched { &[true] } else { &fields }, 64);
+    let half = short.then(|| {
+        k.b.cap(CAP_INT16);
+        k.b.cap(CAP_STORAGE_BUFFER_16BIT_ACCESS);
+        let ty = k.b.ty_uint(16);
+        (ty, k.b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, ty))
+    });
     let body = k.id();
     let valid_hdr = k.id();
     let zero_hdr = k.id();
@@ -633,11 +671,7 @@ pub fn decode_meshlet_ib_spirv() -> Vec<u32> {
     let done = k.id();
     k.begin();
 
-    let src_ib = k.arg(0);
-    let dst_ib = k.arg(1);
-    let tri_count = k.arg(2);
-    let vcount = k.arg(3);
-    let flip_winding = k.arg(4);
+    let [src_ib, dst_ib, tri_count, vcount, flip_winding, _] = k.decode_args(batched, fields);
 
     let t = k.invocation();
     let in_range = k.op(OP_ULESS_THAN, k.t_bool, &[t, tri_count]);
@@ -646,10 +680,22 @@ pub fn decode_meshlet_ib_spirv() -> Vec<u32> {
 
     let zero32 = k.u32c(0);
     let c4_64 = k.u64c(4);
-    let c8_64 = k.u64c(8);
-    let out = k.offset(dst_ib, t, 12);
-    let out4 = k.add64(out, c4_64);
-    let out8 = k.add64(out, c8_64);
+    let bytes = if short { 2 } else { 4 };
+    let out = k.offset(dst_ib, t, 3 * bytes);
+    let second = k.u64c(bytes);
+    let third = k.u64c(2 * bytes);
+    let indices = [out, k.add64(out, second), k.add64(out, third)];
+    let write = |k: &mut K, values: [u32; 3]| {
+        for (addr, value) in indices.into_iter().zip(values) {
+            if let Some((ty, ptr)) = half {
+                let p = k.op(OP_CONVERT_UTOPTR, ptr, &[addr]);
+                let v = k.op(OP_UCONVERT, ty, &[value]);
+                k.b.inst(OP_STORE, &[p, v, MEM_ACCESS_ALIGNED, 2]);
+            } else {
+                k.store32(addr, value);
+            }
+        }
+    };
 
     let align4 = k.u64c(!3u64);
     let ib = k.op(OP_BITWISE_AND, k.t_u64, &[src_ib, align4]);
@@ -714,6 +760,11 @@ pub fn decode_meshlet_ib_spirv() -> Vec<u32> {
     let load_vi = |k: &mut K, loc: u32| -> u32 {
         let idx = k.op(OP_IADD, k.t_u32, &[base_vi, loc]);
         let byte_addr = k.offset(vi_base, idx, 2);
+        if let Some((ty, ptr)) = half {
+            let p = k.op(OP_CONVERT_UTOPTR, ptr, &[byte_addr]);
+            let value = k.op(OP_LOAD, ty, &[p, MEM_ACCESS_ALIGNED, 2]);
+            return k.op(OP_UCONVERT, k.t_u32, &[value]);
+        }
         let aligned = k.op(OP_BITWISE_AND, k.t_u64, &[byte_addr, align4]);
         let word = k.load32(aligned);
         let rem64 = k.op(OP_BITWISE_AND, k.t_u64, &[byte_addr, c2_64]);
@@ -737,24 +788,18 @@ pub fn decode_meshlet_ib_spirv() -> Vec<u32> {
     let o0 = k.op(OP_SELECT, k.t_u32, &[ok_all, v0, zero32]);
     let o1 = k.op(OP_SELECT, k.t_u32, &[ok_all, v1, zero32]);
     let o2 = k.op(OP_SELECT, k.t_u32, &[ok_all, v2, zero32]);
-    k.store32(out, o0);
-    k.store32(out4, o1);
-    k.store32(out8, o2);
+    write(&mut k, [o0, o1, o2]);
     k.branch(after_mesh);
 
     k.label(zero_mesh);
-    k.store32(out, zero32);
-    k.store32(out4, zero32);
-    k.store32(out8, zero32);
+    write(&mut k, [zero32; 3]);
     k.branch(after_mesh);
 
     k.label(after_mesh);
     k.branch(after_hdr);
 
     k.label(zero_hdr);
-    k.store32(out, zero32);
-    k.store32(out4, zero32);
-    k.store32(out8, zero32);
+    write(&mut k, [zero32; 3]);
     k.branch(after_hdr);
 
     k.label(after_hdr);
@@ -765,6 +810,10 @@ pub fn decode_meshlet_ib_spirv() -> Vec<u32> {
 
 /// GPU TLAS instance pass: rewrites invalid transforms to inactive, resolves BLAS VAs through the hash table, optionally counts `REMAP_STAT_*`.
 pub fn remap_instances_spirv() -> Vec<u32> {
+    remap_instances(true)
+}
+
+fn remap_instances(count_resolved: bool) -> Vec<u32> {
     let mut k = K::new(&[true, true, true, true, false, false, false, false], 64);
     let body = k.id();
     let on_bad_xfm = k.id();
@@ -829,7 +878,6 @@ pub fn remap_instances_spirv() -> Vec<u32> {
     let zero64 = k.u64c(0);
     let c4_64 = k.u64c(4);
     let c8_64 = k.u64c(8);
-    let c12_64 = k.u64c(12);
 
     let src = k.offset(src_va, idx, 64);
     let dst = k.offset(dst_va, idx, 64);
@@ -985,9 +1033,12 @@ pub fn remap_instances_spirv() -> Vec<u32> {
     let h_plus = k.op(OP_IADD, k.t_u32, &[hash, step]);
     let slot = k.op(OP_BITWISE_AND, k.t_u32, &[h_plus, table_mask]);
     let entry_addr = k.offset(table_va, slot, 16);
-    let e_lo = k.load32(entry_addr);
-    let e_hi_addr = k.add64(entry_addr, c4_64);
-    let e_hi = k.load32(e_hi_addr);
+    let row_ty = k.b.ty_vec(k.t_u32, 4);
+    let row_ptr = k.b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, row_ty);
+    let entry = k.op(OP_CONVERT_UTOPTR, row_ptr, &[entry_addr]);
+    let row = k.op(OP_LOAD, row_ty, &[entry, MEM_ACCESS_ALIGNED, 4]);
+    let e_lo = k.op(OP_COMPOSITE_EXTRACT, k.t_u32, &[row, 0]);
+    let e_hi = k.op(OP_COMPOSITE_EXTRACT, k.t_u32, &[row, 1]);
     let e_nz = k.op(OP_BITWISE_OR, k.t_u32, &[e_lo, e_hi]);
     let is_empty = k.op(OP_IEQUAL, k.t_bool, &[e_nz, zero32]);
     k.b.inst(OP_BRANCH_CONDITIONAL, &[is_empty, loop_exit, loop_cmp]);
@@ -999,10 +1050,8 @@ pub fn remap_instances_spirv() -> Vec<u32> {
     k.b.inst(OP_BRANCH_CONDITIONAL, &[matched, loop_hit, loop_cont]);
 
     k.label(loop_hit);
-    let v_lo_addr = k.add64(entry_addr, c8_64);
-    let v_hi_addr = k.add64(entry_addr, c12_64);
-    let v_lo = k.load32(v_lo_addr);
-    let v_hi = k.load32(v_hi_addr);
+    let v_lo = k.op(OP_COMPOSITE_EXTRACT, k.t_u32, &[row, 2]);
+    let v_hi = k.op(OP_COMPOSITE_EXTRACT, k.t_u32, &[row, 3]);
     k.b.inst(OP_STORE, &[h_lo_var, v_lo]);
     k.b.inst(OP_STORE, &[h_hi_var, v_hi]);
     k.b.inst(OP_STORE, &[found_var, one32]);
@@ -1034,7 +1083,9 @@ pub fn remap_instances_spirv() -> Vec<u32> {
     k.store32(d60, out_hi);
     k.select_if(has_stats, on_found_stat, after_found_stat);
     k.label(on_found_stat);
-    let _ = k.atomic_add32(stats_va, one32);
+    if count_resolved {
+        k.atomic_add32(stats_va, one32);
+    }
     let left_bit = k.op(OP_BITWISE_AND, k.t_u32, &[row_lo, row_left]);
     let is_left = k.op(OP_INOT_EQUAL, k.t_bool, &[left_bit, zero32]);
     let found_mask_bits = k.u32c(0xFF00_0000);
@@ -1064,11 +1115,13 @@ pub fn remap_instances_spirv() -> Vec<u32> {
     k.store32(d52, d13);
     k.store32(d56, c_lo);
     k.store32(d60, c_hi);
-    k.select_if(has_stats, on_pt_stat, after_pt_stat);
-    k.label(on_pt_stat);
-    let _ = k.atomic_add32(stats_va, one32);
-    k.branch(after_pt_stat);
-    k.label(after_pt_stat);
+    if count_resolved {
+        k.select_if(has_stats, on_pt_stat, after_pt_stat);
+        k.label(on_pt_stat);
+        k.atomic_add32(stats_va, one32);
+        k.branch(after_pt_stat);
+        k.label(after_pt_stat);
+    }
     k.branch(after_not_found);
 
     k.label(on_miss);
@@ -1244,12 +1297,19 @@ pub enum PrepKernel {
     DecodeMeshletIb = 1,
     RemapInstances = 2,
     CopyDwords = 3,
+    DecodeMeshletIb16 = 4,
+    RemapForTlas = 5,
+    Quant24Batch = 6,
+    MeshletBatch = 7,
+    MeshletBatch16 = 8,
 }
+
+const KERNEL_COUNT: usize = PrepKernel::MeshletBatch16 as usize + 1;
 
 pub struct HostRtPipelines {
     ctx: &'static VkContext,
     layout: VkPipelineLayout,
-    pipes: Mutex<[VkPipeline; 4]>,
+    pipes: Mutex<[VkPipeline; KERNEL_COUNT]>,
 }
 
 impl HostRtPipelines {
@@ -1278,7 +1338,7 @@ impl HostRtPipelines {
         Ok(Self {
             ctx,
             layout,
-            pipes: Mutex::new([VK_NULL_HANDLE; 4]),
+            pipes: Mutex::new([VK_NULL_HANDLE; KERNEL_COUNT]),
         })
     }
 
@@ -1291,7 +1351,12 @@ impl HostRtPipelines {
         let (spirv, what) = match kernel {
             PrepKernel::DecodeQuant24 => (decode_quant24_spirv(), "ray tracing: 24-bit positions decoded"),
             PrepKernel::DecodeMeshletIb => (decode_meshlet_ib_spirv(), "ray tracing: meshlet indices decoded"),
+            PrepKernel::DecodeMeshletIb16 => (meshlet_indices(true, false), "ray tracing: 16-bit meshlet indices decoded"),
+            PrepKernel::Quant24Batch => (quant24(true), "ray tracing: 24-bit positions decoded in batches"),
+            PrepKernel::MeshletBatch => (meshlet_indices(false, true), "ray tracing: meshlet indices decoded in batches"),
+            PrepKernel::MeshletBatch16 => (meshlet_indices(true, true), "ray tracing: 16-bit meshlet indices decoded in batches"),
             PrepKernel::RemapInstances => (remap_instances_spirv(), "ray tracing: instances remapped"),
+            PrepKernel::RemapForTlas => (remap_instances(false), "ray tracing: instances remapped"),
             PrepKernel::CopyDwords => (copy_dwords_spirv(), "ray tracing: words copied"),
         };
         let sm_info = VkShaderModuleCreateInfo {
@@ -1373,6 +1438,17 @@ impl HostRtPipelines {
         if groups == 0 {
             return;
         }
+        self.dispatch_grid(cmd, pipe, args, groups, 1);
+    }
+
+    pub(super) fn dispatch_grid<T>(
+        &self,
+        cmd: VkCommandBuffer,
+        pipe: VkPipeline,
+        args: &T,
+        groups: u32,
+        rows: u32,
+    ) {
         unsafe {
             (self.ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
             (self.ctx.dev.cmd_push_constants)(
@@ -1383,7 +1459,7 @@ impl HostRtPipelines {
                 size_of::<T>() as u32,
                 (args as *const T).cast(),
             );
-            (self.ctx.dev.cmd_dispatch)(cmd, groups, 1, 1);
+            (self.ctx.dev.cmd_dispatch)(cmd, groups, rows, 1);
         }
     }
 }
@@ -1440,7 +1516,9 @@ mod tests {
     fn all_host_rt_prep_kernels_pass_spirv_val() {
         validate_spirv("decode_quant24", &decode_quant24_spirv());
         validate_spirv("decode_meshlet_ib", &decode_meshlet_ib_spirv());
+        validate_spirv("meshlet_indices_16", &meshlet_indices(true, false));
         validate_spirv("remap_instances", &remap_instances_spirv());
+        validate_spirv("remap_for_tlas", &remap_instances(false));
         validate_spirv("copy_dwords", &copy_dwords_spirv());
     }
 

@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::PoisonError;
+use std::time::{Duration, Instant};
 use pengvin_probe::{Mutex, MutexGuard};
 
 use crate::vk::context::{VkBufferAlloc, VkContext};
@@ -11,6 +12,7 @@ use crate::vk::texture_heap::ranges::{Fit, Place, Ranges};
 pub(super) const BLOCK: u64 = 16 << 20;
 pub(super) const GUARD: u64 = 64 << 10;
 pub(super) const SPARE: usize = 4;
+pub(super) const HELD_FOR: Duration = Duration::from_secs(300);
 /// Where a range starts: the staging buffer's start keeps the alignment the retiler's reads have at
 /// a title address (`staged::ALIGN`).
 pub(super) const ALIGN: u64 = 256;
@@ -79,25 +81,90 @@ unsafe impl<M: Sync> Sync for Range<M> {}
 pub(super) struct Pool<B: Backing> {
     backing: B,
     state: Mutex<State<B::Memory>>,
+    growth: [Mutex<()>; 2],
     allocs: AtomicU64,
     frees: AtomicU64,
 }
 
+struct Block<M> {
+    memory: M,
+    busy: bool,
+}
+
 struct State<M> {
     ranges: Ranges,
-    blocks: Vec<Option<M>>,
+    blocks: Vec<Option<Block<M>>>,
+    busy: usize,
+    live: usize,
+    most: Most,
+}
+
+struct Most {
+    now: usize,
+    before: usize,
+    since: Instant,
+}
+
+impl Most {
+    fn note(&mut self, busy: usize, at: Instant) {
+        let passed = at.saturating_duration_since(self.since);
+        if passed >= HELD_FOR {
+            self.before = if passed >= 2 * HELD_FOR { 0 } else { self.now };
+            self.now = 0;
+            self.since = at;
+        }
+        self.now = self.now.max(busy);
+    }
+
+    fn held(&self) -> usize {
+        self.now.max(self.before)
+    }
 }
 
 impl<M> State<M> {
-    fn range<B: Backing<Memory = M>>(&self, place: Place, size: u64) -> Range<M> {
+    fn give(&mut self, place: Place) -> Vec<M> {
+        self.ranges.give(place);
+        if self.ranges.is_empty(place.block) {
+            let block = self.blocks[place.block]
+                .as_mut()
+                .expect("a range in a live block");
+            debug_assert!(block.busy);
+            block.busy = false;
+            self.busy -= 1;
+        }
+        self.most.note(self.busy, Instant::now());
+        let keep = self.most.held().max(self.busy + SPARE);
+        let mut freed = Vec::new();
+        for block in (0..self.blocks.len()).rev() {
+            if self.live <= keep {
+                break;
+            }
+            if self.ranges.is_empty(block)
+                && let Some(retired) = self.blocks[block].take()
+            {
+                debug_assert!(!retired.busy);
+                self.ranges.retire(block);
+                freed.push(retired.memory);
+                self.live -= 1;
+            }
+        }
+        freed
+    }
+
+    fn range<B: Backing<Memory = M>>(&mut self, place: Place) -> Range<M> {
         let block = self.blocks[place.block]
-            .as_ref()
+            .as_mut()
             .expect("a range is placed in a block that is not retired");
+        if !block.busy {
+            block.busy = true;
+            self.busy += 1;
+        }
+        self.most.note(self.busy, Instant::now());
         Range {
             // SAFETY: the range lies in its block's mapping (`Ranges` keeps it inside the block).
-            mapped: unsafe { B::mapped(block).add(place.offset as usize) },
-            address: B::address(block) + place.offset,
-            size,
+            mapped: unsafe { B::mapped(&block.memory).add(place.offset as usize) },
+            address: B::address(&block.memory) + place.offset,
+            size: place.size,
             at: At::Block(place),
         }
     }
@@ -121,7 +188,15 @@ impl<B: Backing> Pool<B> {
             state: Mutex::new(State {
                 ranges: Ranges::new(BLOCK),
                 blocks: Vec::new(),
+                busy: 0,
+                live: 0,
+                most: Most {
+                    now: 0,
+                    before: 0,
+                    since: Instant::now(),
+                },
             }),
+            growth: [const { Mutex::new(()) }; 2],
             allocs: AtomicU64::new(0),
             frees: AtomicU64::new(0),
         }
@@ -136,29 +211,38 @@ impl<B: Backing> Pool<B> {
         let key = {
             let mut state = self.state();
             match state.ranges.fit(0, size, ALIGN) {
-                Fit::Placed(place) => return Some(state.range::<B>(place, size)),
+                Fit::Placed(place) => return Some(state.range::<B>(place)),
                 Fit::NewBlock(key) => Some(key),
                 Fit::Own => None,
             }
         };
         if let Some(key) = key {
-            // The driver is asked with the lock let go; two takes that both find no room each
-            // make a block.
+            let _growth = self.growth[key.class as usize]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            {
+                let mut state = self.state();
+                if let Fit::Placed(place) = state.ranges.fit(0, size, ALIGN) {
+                    return Some(state.range::<B>(place));
+                }
+            }
             if let Some(memory) = self.backing.allocate(BLOCK + GUARD) {
                 self.allocs.fetch_add(1, Relaxed);
                 let mut state = self.state();
                 let block = state.ranges.add_block(key);
+                let added = Block { memory, busy: false };
+                state.live += 1;
                 if block == state.blocks.len() {
-                    state.blocks.push(Some(memory));
+                    state.blocks.push(Some(added));
                 } else {
                     debug_assert!(state.blocks[block].is_none());
-                    state.blocks[block] = Some(memory);
+                    state.blocks[block] = Some(added);
                 }
                 let place = state
                     .ranges
                     .take_in(block, size, ALIGN)
                     .expect("a new block holds a range no larger than a block");
-                return Some(state.range::<B>(place, size));
+                return Some(state.range::<B>(place));
             }
         }
         let memory = self.backing.allocate(size)?;
@@ -175,17 +259,8 @@ impl<B: Backing> Pool<B> {
     pub(super) fn give(&self, range: Range<B::Memory>) {
         match range.at {
             At::Block(place) => {
-                let freed = {
-                    let mut state = self.state();
-                    state.ranges.give(place);
-                    if state.ranges.is_empty(place.block) && state.ranges.empty_blocks() > SPARE {
-                        state.ranges.retire(place.block);
-                        state.blocks[place.block].take()
-                    } else {
-                        None
-                    }
-                };
-                if let Some(memory) = freed {
+                let freed = self.state().give(place);
+                for memory in freed {
                     self.backing.free(memory);
                     self.frees.fetch_add(1, Relaxed);
                 }
@@ -222,8 +297,8 @@ impl<B: Backing> Drop for Pool<B> {
                 "staging memory dropped with ranges taken: {s:?}"
             );
         }
-        for memory in std::mem::take(&mut state.blocks).into_iter().flatten() {
-            self.backing.free(memory);
+        for block in std::mem::take(&mut state.blocks).into_iter().flatten() {
+            self.backing.free(block.memory);
         }
     }
 }

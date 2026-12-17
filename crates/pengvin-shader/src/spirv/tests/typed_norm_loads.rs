@@ -241,12 +241,12 @@ fn compare_format(format: u32, from_vsharp: bool, every_value: bool) -> Compared
         let undefined = eval_spirv_lane0_traced(&words, &mut mem);
         for e in 0..LOADS {
             let i = batch[e as usize % batch.len()];
-            for c in 0..4 {
+            for (c, &width) in widths.iter().enumerate() {
                 let at = OUT + 16 * u64::from(e) + 4 * c as u64;
                 let got = mem[&at];
                 let (want, value) = if c < count {
                     let v = channel(i, c);
-                    (reference(nfmt, widths[c], v), v)
+                    (reference(nfmt, width, v), v)
                 } else {
                     // Missing channels: 0, alpha 1.
                     (if c == 3 { 1.0f32.to_bits() } else { 0 }, 0)

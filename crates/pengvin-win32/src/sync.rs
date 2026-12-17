@@ -8,6 +8,8 @@ use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, RwLock, Weak};
 use pengvin_probe::{Mutex, MutexGuard};
+use pengvin_linux::clock::Deadline;
+use pengvin_linux::futex::{self, Woke};
 use pengvin_linux::wait::{self, Ended, Event, Semaphore, Waitable};
 
 use crate::time::monotonic_deadline_ms;
@@ -45,89 +47,6 @@ const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_NOT_OWNER: u32 = 288;
 const ERROR_TOO_MANY_POSTS: u32 = 298;
 const ERROR_TIMEOUT: u32 = 1460;
-
-const FUTEX_WAIT_PRIVATE: libc::c_int = libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG;
-const FUTEX_WAKE_PRIVATE: libc::c_int = libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG;
-const FUTEX_WAIT_BITSET_PRIVATE: libc::c_int = libc::FUTEX_WAIT_BITSET | libc::FUTEX_PRIVATE_FLAG;
-const FUTEX_BITSET_MATCH_ANY: u32 = 0xFFFF_FFFF;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FutexWaitResult {
-    Woken,
-    Again,
-    TimedOut,
-    Interrupted,
-}
-
-#[inline]
-fn errno() -> libc::c_int {
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-}
-
-#[inline]
-pub(crate) fn futex_wait(
-    word: &AtomicU32,
-    expected: u32,
-    deadline: Option<&libc::timespec>,
-) -> FutexWaitResult {
-    let rc = match deadline {
-        None => {
-            // SAFETY: `word` is a valid 4-byte aligned `AtomicU32`.
-            unsafe {
-                libc::syscall(
-                    libc::SYS_futex,
-                    word as *const AtomicU32,
-                    FUTEX_WAIT_PRIVATE,
-                    expected,
-                    ptr::null::<libc::timespec>(),
-                    ptr::null::<u32>(),
-                    0u32,
-                )
-            }
-        }
-        Some(ts) => {
-            // SAFETY: `word` is a valid 4-byte aligned `AtomicU32`, `ts` is a
-            // valid absolute `CLOCK_MONOTONIC` timeout for `FUTEX_WAIT_BITSET`.
-            unsafe {
-                libc::syscall(
-                    libc::SYS_futex,
-                    word as *const AtomicU32,
-                    FUTEX_WAIT_BITSET_PRIVATE,
-                    expected,
-                    ts as *const libc::timespec,
-                    ptr::null::<u32>(),
-                    FUTEX_BITSET_MATCH_ANY,
-                )
-            }
-        }
-    };
-    if rc == 0 {
-        return FutexWaitResult::Woken;
-    }
-    match errno() {
-        libc::EAGAIN => FutexWaitResult::Again,
-        libc::ETIMEDOUT => FutexWaitResult::TimedOut,
-        libc::EINTR => FutexWaitResult::Interrupted,
-        _ => FutexWaitResult::Again,
-    }
-}
-
-#[inline]
-pub(crate) fn futex_wake(word: &AtomicU32, count: i32) -> i32 {
-    // SAFETY: `word` is a valid 4-byte aligned `AtomicU32`.
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            word as *const AtomicU32,
-            FUTEX_WAKE_PRIVATE,
-            count,
-            ptr::null::<libc::timespec>(),
-            ptr::null::<u32>(),
-            0u32,
-        )
-    };
-    if rc < 0 { 0 } else { rc as i32 }
-}
 
 #[derive(Debug)]
 pub(crate) enum WaitableState {
@@ -213,9 +132,9 @@ pub(crate) enum HandleEntry {
 }
 
 impl HandleEntry {
-    fn waitable(&self) -> Option<Arc<WaitableObject>> {
+    fn into_waitable(self) -> Option<Arc<WaitableObject>> {
         match self {
-            HandleEntry::Waitable(obj) => Some(Arc::clone(obj)),
+            HandleEntry::Waitable(obj) => Some(obj),
             HandleEntry::Thread(t) => Some(Arc::clone(&t.waitable)),
             HandleEntry::External(_) => None,
         }
@@ -325,7 +244,7 @@ pub(crate) fn lookup_thread_handle(h: HANDLE) -> Option<Arc<crate::thread::Threa
 }
 
 fn lookup_waitable(h: HANDLE) -> Option<Arc<WaitableObject>> {
-    lookup_handle(h)?.waitable()
+    lookup_handle(h)?.into_waitable()
 }
 
 pub fn register_external_handle<T: Send + Sync + 'static>(obj: Arc<T>) -> Option<HANDLE> {
@@ -801,13 +720,20 @@ pub unsafe extern "win64" fn WaitForMultipleObjectsEx(
             return WAIT_FAILED;
         }
     }
-    wait_objects(objs, &names[..count], bWaitAll != 0, dwMilliseconds, bAlertable != 0)
+    wait_objects(&held, &names[..count], bWaitAll != 0, dwMilliseconds, bAlertable != 0)
 }
 
-fn wait_objects(objs: &[Option<Arc<WaitableObject>>], names: &[u64], all: bool, dwMilliseconds: u32, alertable: bool) -> u32 {
+fn wait_objects<const N: usize>(
+    held: &[Option<Arc<WaitableObject>>; N],
+    names: &[u64],
+    all: bool,
+    dwMilliseconds: u32,
+    alertable: bool,
+) -> u32 {
+    let objs = &held[..names.len()];
     let tid = crate::thread::GetCurrentThreadId();
-    let mut waitables: [&dyn Waitable; MAX_OBJECTS] = [&NEVER; MAX_OBJECTS];
-    let mut owned_before = [false; MAX_OBJECTS];
+    let mut waitables: [&dyn Waitable; N] = [&NEVER; N];
+    let mut owned_before = [false; N];
     let mut taking = 0;
     for ((slot, owned), obj) in waitables.iter_mut().zip(&mut owned_before).zip(objs.iter().flatten()) {
         *slot = obj.state().waitable();
@@ -949,7 +875,7 @@ pub unsafe extern "win64" fn AcquireSRWLockExclusive(SRWLock: *mut SRWLOCK) {
             }
             continue;
         }
-        let _ = futex_wait(&repr.writer_seq, seq, None);
+        let _ = futex::wait(&repr.writer_seq, seq, Deadline::Never);
     }
 }
 
@@ -1001,7 +927,7 @@ pub unsafe extern "win64" fn ReleaseSRWLockExclusive(SRWLock: *mut SRWLOCK) {
             {
                 Ok(_) => {
                     repr.writer_seq.fetch_add(1, Ordering::SeqCst);
-                    futex_wake(&repr.writer_seq, 1);
+                    futex::wake(&repr.writer_seq, 1);
                     return;
                 }
                 Err(cur) => s = cur,
@@ -1015,7 +941,7 @@ pub unsafe extern "win64" fn ReleaseSRWLockExclusive(SRWLock: *mut SRWLOCK) {
             {
                 Ok(_) => {
                     if wake_readers {
-                        futex_wake(&repr.state, i32::MAX);
+                        futex::wake(&repr.state, u32::MAX);
                     }
                     return;
                 }
@@ -1059,7 +985,7 @@ pub unsafe extern "win64" fn AcquireSRWLockShared(SRWLock: *mut SRWLOCK) {
             continue;
         }
         waiting.get_or_insert_with(|| pengvin_probe::waiting(pengvin_probe::Wait::SrwLock, 0, SRWLock as usize));
-        let _ = futex_wait(&repr.state, wait_val, None);
+        let _ = futex::wait(&repr.state, wait_val, Deadline::Never);
         s = repr.state.load(Ordering::Relaxed);
     }
 }
@@ -1101,10 +1027,10 @@ pub unsafe extern "win64" fn ReleaseSRWLockShared(SRWLock: *mut SRWLOCK) {
     }
     if (next & SRW_WRITER_WAIT_MASK) != 0 {
         repr.writer_seq.fetch_add(1, Ordering::SeqCst);
-        futex_wake(&repr.writer_seq, 1);
+        futex::wake(&repr.writer_seq, 1);
     } else if (next & SRW_READER_WAIT) != 0 {
         repr.state.fetch_and(!SRW_READER_WAIT, Ordering::Release);
-        futex_wake(&repr.state, i32::MAX);
+        futex::wake(&repr.state, u32::MAX);
     }
 }
 
@@ -1251,10 +1177,10 @@ pub unsafe extern "win64" fn EnterCriticalSection(lpCriticalSection: *mut CRITIC
 
     let mut state = futex.swap(2, Ordering::Acquire);
     if state != 0 {
-        let holder = owner.load(Ordering::Relaxed) as u32;
+        let holder = if pengvin_probe::ON { owner.load(Ordering::Relaxed) as u32 } else { 0 };
         let _waiting = pengvin_probe::waiting(pengvin_probe::Wait::CriticalSection, holder, lpCriticalSection as usize);
         while state != 0 {
-            let _ = futex_wait(futex, 2, None);
+            let _ = futex::wait(futex, 2, Deadline::Never);
             state = futex.swap(2, Ordering::Acquire);
         }
     }
@@ -1310,7 +1236,7 @@ pub unsafe extern "win64" fn LeaveCriticalSection(lpCriticalSection: *mut CRITIC
     let futex = unsafe { cs_futex(lpCriticalSection) };
     if futex.fetch_sub(1, Ordering::Release) != 1 {
         futex.store(0, Ordering::Release);
-        futex_wake(futex, 1);
+        futex::wake(futex, 1);
     }
 }
 
@@ -1381,7 +1307,7 @@ pub unsafe extern "win64" fn WakeConditionVariable(ConditionVariable: *mut CONDI
     let repr = unsafe { cv_repr(ConditionVariable) };
     repr.seq.fetch_add(1, Ordering::SeqCst);
     if repr.waiters.load(Ordering::SeqCst) > 0 {
-        futex_wake(&repr.seq, 1);
+        futex::wake(&repr.seq, 1);
     }
 }
 
@@ -1396,7 +1322,7 @@ pub unsafe extern "win64" fn WakeAllConditionVariable(ConditionVariable: *mut CO
     let repr = unsafe { cv_repr(ConditionVariable) };
     repr.seq.fetch_add(1, Ordering::SeqCst);
     if repr.waiters.load(Ordering::SeqCst) > 0 {
-        futex_wake(&repr.seq, i32::MAX);
+        futex::wake(&repr.seq, u32::MAX);
     }
 }
 
@@ -1407,10 +1333,10 @@ fn cv_wait_raw(repr: &CvRepr, seq: u32, dwMilliseconds: u32) -> bool {
     let deadline = monotonic_deadline_ms(dwMilliseconds);
     let _waiting = pengvin_probe::waiting(pengvin_probe::Wait::ConditionVariable, 0, repr as *const CvRepr as usize);
     loop {
-        match futex_wait(&repr.seq, seq, deadline.as_ref()) {
-            FutexWaitResult::Woken | FutexWaitResult::Again => return true,
-            FutexWaitResult::TimedOut => return repr.seq.load(Ordering::Acquire) != seq,
-            FutexWaitResult::Interrupted => {
+        match futex::wait(&repr.seq, seq, deadline) {
+            Woke::Woken | Woke::Again => return true,
+            Woke::TimedOut => return repr.seq.load(Ordering::Acquire) != seq,
+            Woke::Interrupted => {
                 if repr.seq.load(Ordering::Acquire) != seq {
                     return true;
                 }
@@ -1531,6 +1457,81 @@ const INIT_ONCE_PENDING: usize = 1;
 const INIT_ONCE_PENDING_WAITERS: usize = 2;
 const INIT_ONCE_COMPLETE: usize = 3;
 
+unsafe extern "win64" fn InitOnceBeginInitialize(
+    InitOnce: *mut INIT_ONCE,
+    flags: u32,
+    pending: *mut BOOL,
+    Context: *mut *mut c_void,
+) -> BOOL {
+    if InitOnce.is_null() || pending.is_null() || flags > 1 {
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let word = unsafe { &*(InitOnce as *const AtomicUsize) };
+    let low32 = unsafe { &*(InitOnce as *const AtomicU32) };
+
+    loop {
+        let state = word.load(Ordering::Acquire);
+        if (state & 3) == INIT_ONCE_COMPLETE {
+            if !Context.is_null() {
+                // SAFETY: caller guarantees `Context` is writable.
+                unsafe { Context.write_unaligned((state & !3) as *mut c_void) };
+            }
+            unsafe { pending.write(FALSE) };
+            return TRUE;
+        }
+
+        if flags == 1 {
+            return FALSE;
+        }
+        if state == INIT_ONCE_UNINIT
+            && word
+                .compare_exchange(
+                    INIT_ONCE_UNINIT,
+                    INIT_ONCE_PENDING,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            unsafe { pending.write(TRUE) };
+            return TRUE;
+        }
+        if state == INIT_ONCE_PENDING {
+            let _ = word.compare_exchange(
+                INIT_ONCE_PENDING,
+                INIT_ONCE_PENDING_WAITERS,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+        let _ = futex::wait(low32, INIT_ONCE_PENDING_WAITERS as u32, Deadline::Never);
+    }
+}
+
+unsafe extern "win64" fn InitOnceComplete(once: *mut INIT_ONCE, flags: u32, ctx: *mut c_void) -> BOOL {
+    if once.is_null() || !matches!(flags, 0 | 4) || (flags == 4 && !ctx.is_null()) || ctx as usize & 3 != 0 {
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let word = unsafe { &*once.cast::<AtomicUsize>() };
+    let done = if flags == 4 { INIT_ONCE_UNINIT } else { ctx as usize | INIT_ONCE_COMPLETE };
+    let prev = word.try_update(Ordering::Release, Ordering::Relaxed, |state| {
+        matches!(state, INIT_ONCE_PENDING | INIT_ONCE_PENDING_WAITERS).then_some(done)
+    });
+    match prev {
+        Ok(INIT_ONCE_PENDING_WAITERS) => {
+            futex::wake(unsafe { &*once.cast::<AtomicU32>() }, u32::MAX);
+        }
+        Err(_) => {
+            crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        _ => {}
+    }
+    TRUE
+}
+
 /// # Safety
 ///
 /// `InitOnce` must point to a valid [`INIT_ONCE`], `InitFn` must be callable,
@@ -1549,63 +1550,25 @@ pub unsafe extern "win64" fn InitOnceExecuteOnce(
         crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     };
-    // SAFETY: `INIT_ONCE` is 8-byte aligned pointer-sized word; low 4 bytes at
-    // offset 0 on little-endian x86-64 serve as the futex word while pending.
-    let word = unsafe { &*(InitOnce as *const AtomicUsize) };
-    let low32 = unsafe { &*(InitOnce as *const AtomicU32) };
-
-    loop {
-        let state = word.load(Ordering::Acquire);
-        if (state & 3) == INIT_ONCE_COMPLETE {
-            if !Context.is_null() {
-                // SAFETY: caller guarantees `Context` is writable.
-                unsafe { Context.write_unaligned((state & !3) as *mut c_void) };
-            }
-            return TRUE;
-        }
-
-        if state == INIT_ONCE_UNINIT
-            && word
-                .compare_exchange(
-                    INIT_ONCE_UNINIT,
-                    INIT_ONCE_PENDING,
-                    Ordering::Acquire,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
-        {
-            let mut ctx: *mut c_void = ptr::null_mut();
-            // SAFETY: invoking caller's one-time initializer callback.
-            let ok = unsafe { init_fn(InitOnce, Parameter, &mut ctx) };
-            if ok != 0 {
-                let done = (ctx as usize & !3) | INIT_ONCE_COMPLETE;
-                let prev = word.swap(done, Ordering::Release);
-                if prev == INIT_ONCE_PENDING_WAITERS {
-                    futex_wake(low32, i32::MAX);
-                }
-                if !Context.is_null() {
-                    // SAFETY: caller guarantees `Context` is writable.
-                    unsafe { Context.write_unaligned(ctx) };
-                }
-                return TRUE;
-            }
-            let prev = word.swap(INIT_ONCE_UNINIT, Ordering::Release);
-            if prev == INIT_ONCE_PENDING_WAITERS {
-                futex_wake(low32, i32::MAX);
-            }
+    let mut pending = FALSE;
+    let mut ctx = ptr::null_mut();
+    if unsafe { InitOnceBeginInitialize(InitOnce, 0, &mut pending, &mut ctx) } == FALSE {
+        return FALSE;
+    }
+    if pending == TRUE {
+        if unsafe { init_fn(InitOnce, Parameter, &mut ctx) } == FALSE {
+            unsafe { InitOnceComplete(InitOnce, 4, ptr::null_mut()) };
             return FALSE;
         }
-
-        if state == INIT_ONCE_PENDING {
-            let _ = word.compare_exchange(
-                INIT_ONCE_PENDING,
-                INIT_ONCE_PENDING_WAITERS,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
+        if unsafe { InitOnceComplete(InitOnce, 0, ctx.map_addr(|addr| addr & !3)) } == FALSE {
+            unsafe { InitOnceComplete(InitOnce, 4, ptr::null_mut()) };
+            return FALSE;
         }
-        let _ = futex_wait(low32, INIT_ONCE_PENDING_WAITERS as u32, None);
     }
+    if !Context.is_null() {
+        unsafe { Context.write_unaligned(ctx) };
+    }
+    TRUE
 }
 
 const ADDRESS_BUCKETS: usize = 256;
@@ -1739,7 +1702,7 @@ pub unsafe extern "win64" fn WaitOnAddress(
         if token.load(Ordering::Acquire) != 0 {
             return TRUE;
         }
-        if futex_wait(&token, 0, deadline.as_ref()) == FutexWaitResult::TimedOut {
+        if futex::wait(&token, 0, deadline) == Woke::TimedOut {
             let mut q = bucket.queue.lock().unwrap_or_else(|e| e.into_inner());
             if token.load(Ordering::Acquire) != 0 {
                 return TRUE;
@@ -1776,7 +1739,7 @@ pub extern "win64" fn WakeByAddressSingle(Address: *const c_void) {
         }
     };
     if let Some(token) = woken {
-        futex_wake(&token, 1);
+        futex::wake(&token, 1);
     }
 }
 
@@ -1810,7 +1773,7 @@ pub extern "win64" fn WakeByAddressAll(Address: *const c_void) {
         }
     }
     for token in to_wake {
-        futex_wake(&token, 1);
+        futex::wake(&token, 1);
     }
 }
 
@@ -1976,6 +1939,8 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         "WakeAllConditionVariable" => WakeAllConditionVariable as *const () as usize,
         "SleepConditionVariableCS" => SleepConditionVariableCS as *const () as usize,
         "SleepConditionVariableSRW" => SleepConditionVariableSRW as *const () as usize,
+        "InitOnceBeginInitialize" => InitOnceBeginInitialize as *const () as usize,
+        "InitOnceComplete" => InitOnceComplete as *const () as usize,
         "InitOnceExecuteOnce" => InitOnceExecuteOnce as *const () as usize,
         "WaitOnAddress" => WaitOnAddress as *const () as usize,
         "WakeByAddressSingle" => WakeByAddressSingle as *const () as usize,

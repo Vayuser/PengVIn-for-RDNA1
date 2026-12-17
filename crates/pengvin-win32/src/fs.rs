@@ -565,7 +565,46 @@ fn parse_win_path(raw: &str) -> Result<(PathBuf, Vec<String>), u32> {
     Ok((anchor, parts))
 }
 
+/// The one settings shadow installed before the title starts. In a normal run path resolution
+/// checks an empty slot without taking a lock or doing any extra filesystem work.
+static SHADOW: std::sync::OnceLock<Shadow> = std::sync::OnceLock::new();
+
+struct Shadow {
+    original: PathBuf,
+    copy: PathBuf,
+}
+
+impl Shadow {
+    fn maps(&self, host: &Path) -> bool {
+        host == self.original || host.canonicalize().is_ok_and(|path| path == self.original)
+    }
+}
+
+/// Install an existing file as the title's private copy, including for aliases of `from`.
+pub fn redirect(from: &Path, to: &Path) -> io::Result<()> {
+    let shadow = Shadow { original: from.canonicalize()?, copy: to.canonicalize()? };
+    if shadow.original == shadow.copy {
+        return Err(io::Error::other("the shadow names the original file"));
+    }
+    SHADOW.set(shadow).map_err(|_| io::Error::other("a settings shadow is already installed"))
+}
+
 pub fn resolve_path(win_path: &str, mode: ResolveMode) -> Result<PathBuf, u32> {
+    resolve_with(win_path, mode, SHADOW.get())
+}
+
+fn resolve_with(win_path: &str, mode: ResolveMode, shadow: Option<&Shadow>) -> Result<PathBuf, u32> {
+    let host = resolve_on_disk(win_path, mode)?;
+    if let Some(shadow) = shadow.filter(|s| s.maps(&host)) {
+        if mode == ResolveMode::Existing && !shadow.copy.exists() {
+            return Err(ERROR_FILE_NOT_FOUND);
+        }
+        return Ok(shadow.copy.clone());
+    }
+    Ok(host)
+}
+
+fn resolve_on_disk(win_path: &str, mode: ResolveMode) -> Result<PathBuf, u32> {
     let (anchor, parts) = parse_win_path(win_path)?;
     if parts.is_empty() {
         return if anchor.exists() {
@@ -2083,6 +2122,23 @@ pub unsafe extern "win64" fn RemoveDirectoryA(lpPathName: *const c_char) -> BOOL
     remove_dir_inner(&path)
 }
 
+// A temporary sibling in the title's storage can be on a different filesystem from the
+// settings shadow. Stage beside the destination so replacing it still publishes a whole file.
+fn rename_with_shadow(src: &Path, dst: &Path, shadow: Option<&Shadow>) -> io::Result<()> {
+    match std::fs::rename(src, dst) {
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV)
+            && shadow.is_some_and(|s| src == s.copy || dst == s.copy)
+            && src.is_file() => {
+            let Some(dir) = dst.parent() else { return Err(e) };
+            let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+            io::copy(&mut File::open(src)?, staged.as_file_mut())?;
+            staged.persist(dst).map_err(|err| err.error)?;
+            std::fs::remove_file(src)
+        }
+        result => result,
+    }
+}
+
 fn move_file_inner(from: &str, to: &str, flags: u32) -> BOOL {
     let src = match resolve_path(from, ResolveMode::Existing) {
         Ok(p) => p,
@@ -2102,7 +2158,7 @@ fn move_file_inner(from: &str, to: &str, flags: u32) -> BOOL {
         set_last_error(ERROR_ALREADY_EXISTS);
         return 0;
     }
-    match std::fs::rename(&src, &dst) {
+    match rename_with_shadow(&src, &dst, SHADOW.get()) {
         Ok(()) => {
             invalidate_parent_cache(&src);
             invalidate_parent_cache(&dst);
@@ -3024,6 +3080,10 @@ pub unsafe extern "win64" fn SetCurrentDirectoryA(lpPathName: *const c_char) -> 
 
 
 fn start_find(pattern_path: &str) -> Result<FindHandle, u32> {
+    find_with(pattern_path, SHADOW.get())
+}
+
+fn find_with(pattern_path: &str, shadow: Option<&Shadow>) -> Result<FindHandle, u32> {
     let (anchor, parts) = parse_win_path(pattern_path)?;
     let Some((pattern, dir_parts)) = parts.split_last() else {
         return Err(ERROR_FILE_NOT_FOUND);
@@ -3052,10 +3112,13 @@ fn start_find(pattern_path: &str) -> Result<FindHandle, u32> {
         if !wildcard_matches(pattern, &name_str) {
             continue;
         }
-        let Ok(meta) = de.metadata() else {
-            continue;
+        let metadata = match shadow {
+            Some(shadow) if shadow.maps(&de.path()) => shadow.copy.metadata(),
+            _ => de.metadata(),
         };
-        entries.push(FindEntry { name, meta });
+        if let Ok(meta) = metadata {
+            entries.push(FindEntry { name, meta });
+        }
     }
     if entries.is_empty() {
         return Err(ERROR_FILE_NOT_FOUND);
@@ -3549,6 +3612,33 @@ mod tests {
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
+    }
+
+    #[test]
+    fn settings_aliases_and_directory_entries_see_the_replaced_shadow_only() {
+        let dir = TempDir::new("redirect");
+        let root = dir.path().join("real");
+        std::fs::create_dir_all(root.join("settings")).unwrap();
+        std::os::unix::fs::symlink(&root, dir.path().join("alias")).unwrap();
+        let real = root.join("settings/settings.xml");
+        let copy = dir.path().join("shadow.xml");
+        std::fs::write(&real, b"real").unwrap();
+        std::fs::write(&copy, b"overridden").unwrap();
+        let shadow = Shadow { original: real.canonicalize().unwrap(), copy: copy.clone() };
+        let path = format!("{}/alias/SETTINGS/Settings.XML", dir.path().display());
+        let read = || resolve_with(&path, ResolveMode::Existing, Some(&shadow));
+        assert_eq!(std::fs::read(read().unwrap()).unwrap(), b"overridden");
+        let temp = root.join("settings/temp.xml");
+        std::fs::write(&temp, b"replacement").unwrap();
+        let dst = resolve_with(&path, ResolveMode::Create, Some(&shadow)).unwrap();
+        rename_with_shadow(&temp, &dst, Some(&shadow)).unwrap();
+        assert_eq!(std::fs::read(read().unwrap()).unwrap(), b"replacement");
+        let found = || find_with(&path, Some(&shadow));
+        assert_eq!(found().unwrap().entries[0].meta.len(), 11);
+        std::fs::remove_file(copy).unwrap();
+        assert_eq!(read(), Err(ERROR_FILE_NOT_FOUND));
+        assert!(matches!(found(), Err(ERROR_FILE_NOT_FOUND)));
+        assert_eq!(std::fs::read(real).unwrap(), b"real");
     }
 
     #[test]

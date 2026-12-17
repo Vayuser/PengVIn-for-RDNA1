@@ -8,7 +8,9 @@ use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use super::{AudioSpec, SharedState, apply_volume_and_mute, mix_add_f32};
+use pengvin_linux::{clock, futex};
+
+use super::{AudioSpec, SharedState, SpatialPass, apply_volume_and_mute, mix_add_f32};
 
 const PW_DIRECTION_OUTPUT: c_int = 1;
 const PW_ID_ANY: u32 = 0xffff_ffff;
@@ -18,20 +20,19 @@ const PW_STREAM_STATE_STREAMING: c_int = 3;
 const SPA_TYPE_OBJECT: u32 = 15;
 const SPA_TYPE_OBJECT_FORMAT: u32 = 0x40003;
 const SPA_PARAM_ENUM_FORMAT: u32 = 3;
-const SCRATCH_FRAMES: usize = 8192;
+pub(super) const SCRATCH_FRAMES: usize = 8192;
 const STREAMING_TIMEOUT: Duration = Duration::from_secs(2);
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
 static QUANTUM: AtomicU32 = AtomicU32::new(0);
-static NOTIFY_SEQ: AtomicU32 = AtomicU32::new(0);
 static RT_SKIPS: AtomicU64 = AtomicU64::new(0);
 const RT_LOCK_SPINS: u32 = 256;
 static STREAM_STATE: (Mutex<c_int>, Condvar) = (Mutex::new(0), Condvar::new());
 
 struct HubEntry {
     rate: u32,
-    channels: u16,
+    channel_mask: u32,
     sinks: Arc<Mutex<Vec<Arc<SharedState>>>>,
     stream: Weak<StreamGuard>,
 }
@@ -46,119 +47,102 @@ pub(crate) fn native_failed() -> bool {
     FAILED.load(Ordering::Relaxed)
 }
 
-fn futex_wait_word(word: &AtomicU32, expected: u32, nanos: i64) {
-    let timeout = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: nanos as libc::c_long,
-    };
-    // SAFETY: a futex wait on a live static u32 with a relative timeout.
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            word.as_ptr(),
-            libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
-            expected,
-            &timeout as *const libc::timespec,
-        );
-    }
-}
-
-fn futex_wake_word(word: &AtomicU32, count: i32) {
-    // SAFETY: waking waiters on a live static u32 is a non-blocking syscall.
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            word.as_ptr(),
-            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
-            count,
-        );
-    }
-}
-
 fn wait_for_quantum(ms: u32) -> bool {
     if !ACTIVE.load(Ordering::Relaxed) {
         return false;
     }
     let start = QUANTUM.load(Ordering::Acquire);
-    futex_wait_word(&QUANTUM, start, i64::from(ms.clamp(1, 20)) * 1_000_000);
+    let until = clock::monotonic().saturating_add(Duration::from_millis(u64::from(ms.clamp(1, 20))));
+    futex::wait(&QUANTUM, start, clock::Deadline::Monotonic(until));
     true
 }
 
 fn tick_quantum() {
     QUANTUM.fetch_add(1, Ordering::Release);
     // The title's pump waits on `QUANTUM`; wake every waiter.
-    futex_wake_word(&QUANTUM, i32::MAX);
-    NOTIFY_SEQ.fetch_add(1, Ordering::Release);
-    futex_wake_word(&NOTIFY_SEQ, i32::MAX);
+    futex::wake(&QUANTUM, u32::MAX);
 }
 
-pub(super) fn notify_after_write() {
-    NOTIFY_SEQ.fetch_add(1, Ordering::Release);
-    futex_wake_word(&NOTIFY_SEQ, 1);
+pub(super) struct Pacer {
+    period_frames: u64,
+    period: Duration,
+    next: Duration,
+    retry_deadline: Duration,
+    notified: u64,
+    last_request: (u64, u64, SpatialPass),
 }
 
-fn should_notify_sink(shared: &SharedState, from_quantum: bool) -> Option<u32> {
-    if !shared.running.load(Ordering::Acquire) {
-        return None;
+impl Pacer {
+    pub(super) fn new(spec: AudioSpec) -> Self {
+        Self {
+            period_frames: u64::from(spec.period_frames),
+            period: spec.period_duration(),
+            next: Duration::ZERO,
+            retry_deadline: Duration::ZERO,
+            notified: 0,
+            last_request: (0, 0, SpatialPass::Quiet),
+        }
     }
-    let write_epoch = shared.pw_write_epoch.load(Ordering::Acquire);
-    if !from_quantum && write_epoch == shared.pw_woken_write_epoch.load(Ordering::Relaxed) {
-        return None;
-    }
-    let drained = shared.pw_drained_frames.load(Ordering::Acquire);
-    let notified = shared.pw_notified_frames.load(Ordering::Relaxed);
-    let period = u64::from(shared.period_frames);
-    if period == 0 {
-        return None;
-    }
-    let last_cycle = shared.pw_last_cycle_frames.load(Ordering::Acquire);
-    let (padding, avail) = {
+
+    fn request(&mut self, shared: &SharedState, now: Duration) -> bool {
+        if !shared.wakes() || now < self.next {
+            return false;
+        }
         let ring = shared.ring.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            ring.available_read_frames() as u32,
-            ring.available_write_frames() as u32,
-        )
-    };
-    if avail < shared.period_frames {
-        shared.pw_notified_frames.store(drained, Ordering::Relaxed);
-        return None;
+        let drained = shared.pw_drained_frames.load(Ordering::Acquire);
+        let cycle = u64::from(shared.pw_last_cycle_frames.load(Ordering::Acquire));
+        let pass = ring.spatial_pass;
+        let progress = (drained, ring.frames_written(), pass);
+        let padding = ring.available_read_frames() as u64;
+        let capacity = ring.queue_limit() as u64;
+        let reserve = ring.reserve_frames as u64;
+        let refill = reserve > 0 && padding < reserve + cycle.saturating_sub(self.period_frames);
+        drop(ring);
+        if progress == self.last_request {
+            return false;
+        }
+        if capacity.saturating_sub(padding) < self.period_frames {
+            self.notified = drained;
+            return false;
+        }
+        if pass == SpatialPass::PendingSilence && now < self.retry_deadline && cycle > 0 {
+            let available = padding + drained.saturating_sub(self.last_request.0);
+            let through_retry = (self.period_frames * 3 / 2).div_ceil(cycle) * cycle;
+            let through_next = (self.period_frames * 5 / 2).div_ceil(cycle) * cycle;
+            if available >= through_retry && available + self.period_frames >= through_next {
+                self.next = self.retry_deadline;
+                return false;
+            }
+        }
+        if drained.saturating_sub(self.notified) >= self.period_frames {
+            self.notified =
+                (self.notified + self.period_frames).max(drained.saturating_sub(capacity));
+        } else if refill || (cycle > self.period_frames && padding < cycle) {
+            self.notified = drained;
+        } else {
+            return false;
+        }
+        self.last_request = progress;
+        self.retry_deadline = now + self.period * 3 / 2;
+        let earliest = now + self.period * 9 / 10;
+        self.next = if refill { earliest } else { (self.next + self.period).max(earliest) };
+        true
     }
-    let owed = drained.saturating_sub(notified) >= period;
-    let needs_cushion = last_cycle > shared.period_frames && padding < last_cycle;
-    if !owed && !needs_cushion {
-        return None;
-    }
-    let capacity = u64::from(padding.saturating_add(avail));
-    let next = if owed {
-        notified
-            .saturating_add(period)
-            .max(drained.saturating_sub(capacity))
-    } else {
-        drained
-    };
-    shared.pw_notified_frames.store(next, Ordering::Relaxed);
-    shared
-        .pw_woken_write_epoch
-        .store(write_epoch, Ordering::Relaxed);
-    Some(padding)
 }
 
 fn notify_loop(sinks: Arc<Mutex<Vec<Arc<SharedState>>>>, stop: Arc<AtomicBool>) {
-    let mut seen_notify = NOTIFY_SEQ.load(Ordering::Acquire);
     let mut seen_quantum = QUANTUM.load(Ordering::Acquire);
     let mut ticks: u32 = 0;
     let mut reported_skips = RT_SKIPS.load(Ordering::Relaxed);
+    let mut deadline = clock::Deadline::Never;
     while !stop.load(Ordering::Acquire) {
-        futex_wait_word(&NOTIFY_SEQ, seen_notify, 20_000_000);
-        let now_notify = NOTIFY_SEQ.load(Ordering::Acquire);
-        if now_notify == seen_notify {
-            continue;
-        }
-        seen_notify = now_notify;
+        futex::wait(&QUANTUM, seen_quantum, deadline);
         let now_quantum = QUANTUM.load(Ordering::Acquire);
-        let from_quantum = now_quantum != seen_quantum;
-        seen_quantum = now_quantum;
-        if from_quantum {
+        if stop.load(Ordering::Acquire) || native_failed() {
+            break;
+        }
+        if now_quantum != seen_quantum {
+            seen_quantum = now_quantum;
             ticks = ticks.wrapping_add(1);
             if ticks.is_multiple_of(500) {
                 let skips = RT_SKIPS.load(Ordering::Relaxed);
@@ -173,20 +157,30 @@ fn notify_loop(sinks: Arc<Mutex<Vec<Arc<SharedState>>>>, stop: Arc<AtomicBool>) 
             }
         }
         let snapshot = sinks.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut until = None::<Duration>;
         for shared in snapshot {
-            if let Some(padding) = should_notify_sink(&shared, from_quantum) {
-                let cb = shared
-                    .period_callback
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                if let Some(cb) = cb
-                    && shared.record_wake(padding)
-                {
-                    cb();
-                }
+            let mut pacer = shared.pw_pacer.lock().unwrap_or_else(|e| e.into_inner());
+            let now = clock::monotonic();
+            let wake = pacer.request(&shared, now);
+            if pacer.next > now {
+                until = Some(until.map_or(pacer.next, |at| at.min(pacer.next)));
+            }
+            drop(pacer);
+            if !wake {
+                continue;
+            }
+            let cb = shared
+                .period_callback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(cb) = cb
+                && shared.wakes()
+            {
+                cb();
             }
         }
+        deadline = until.map_or(clock::Deadline::Never, clock::Deadline::Monotonic);
     }
 }
 
@@ -434,13 +428,17 @@ fn mix_sinks(sinks: &[Arc<SharedState>], frames: usize, ch: usize, scratch: &mut
         let Some(mut ring) = try_lock_rt(&sink.ring) else {
             continue;
         };
-        let read = ring.read_frames(&mut scratch[..samples]);
-        drop(ring);
-        scratch[read * ch..samples].fill(0.0);
-        sink.frames_played.fetch_add(frames as u64, Ordering::Relaxed);
+        let priming = sink.source == "spatial"
+            && !ring.primed
+            && frames < ring.period_frames
+            && ring.available_read_frames() < ring.reserve_frames + ring.period_frames;
+        let read = if priming { 0 } else { ring.read_cycle(&mut scratch[..samples]) };
         sink.pw_last_cycle_frames
             .store(frames as u32, Ordering::Release);
         sink.pw_drained_frames.fetch_add(frames as u64, Ordering::Release);
+        drop(ring);
+        scratch[read * ch..samples].fill(0.0);
+        sink.frames_played.fetch_add(frames as u64, Ordering::Relaxed);
         let volume = f32::from_bits(sink.volume_bits.load(Ordering::Relaxed));
         let muted = sink.muted.load(Ordering::Relaxed);
         apply_volume_and_mute(&mut scratch[..samples], volume, muted);
@@ -514,17 +512,27 @@ unsafe fn fill(st: &mut State, buf: *mut PwBuffer) {
     tick_quantum();
 }
 
-/// Built as little-endian words: pod header, object header, then five properties of 6 words each.
-fn format_pod(rate: u32, channels: u16) -> Vec<u32> {
-    let body: Vec<u32> = vec![
+/// Built as little-endian words: pod header, object header, then five properties of 6 words each,
+/// and for more than two channels the speaker of each (`SPA_FORMAT_AUDIO_position`, an array of
+/// ids), in the Windows order the title mixes in ([`super::super::speakers::spa_positions`]).
+fn format_pod(rate: u32, channel_mask: u32) -> Vec<u32> {
+    let mut body: Vec<u32> = vec![
         SPA_TYPE_OBJECT_FORMAT,
         SPA_PARAM_ENUM_FORMAT,
         1, 0, 4, 3, 1, 0,
         2, 0, 4, 3, 1, 0,
         0x10001, 0, 4, 3, 0x206, 0,
         0x10003, 0, 4, 4, rate, 0,
-        0x10004, 0, 4, 4, u32::from(channels), 0,
+        0x10004, 0, 4, 4, channel_mask.count_ones(), 0,
     ];
+    if let Some(positions) = super::super::speakers::spa_positions(channel_mask) {
+        // Key, flags, then an Array pod (type 13) of Id children (size 4, type 3), padded to 8 bytes.
+        body.extend([0x10005, 0, (8 + 4 * positions.len()) as u32, 13, 4, 3]);
+        body.extend(&positions);
+        if positions.len() % 2 == 1 {
+            body.push(0);
+        }
+    }
     let mut pod = vec![(body.len() * 4) as u32, SPA_TYPE_OBJECT];
     pod.extend(body);
     pod
@@ -560,27 +568,27 @@ fn sym<F: Copy>(lib: *mut c_void, name: &str) -> Result<F, String> {
     dl_sym(lib, name).ok_or_else(|| format!("symbol {name} missing from libpipewire"))
 }
 
-fn format_matches(stream_rate: u32, stream_channels: u16, spec: AudioSpec) -> Result<(), String> {
-    if stream_rate == spec.sample_rate && stream_channels == spec.channels {
+fn format_matches(stream_rate: u32, stream_mask: u32, spec: AudioSpec) -> Result<(), String> {
+    if stream_rate == spec.sample_rate && stream_mask == spec.channel_mask {
         Ok(())
     } else {
         Err(format!(
-            "shared native stream is {stream_rate} Hz {} ch; sink wants {} Hz {} ch",
-            stream_channels, spec.sample_rate, spec.channels
+            "shared native stream is {stream_rate} Hz mask {stream_mask:#x}; sink wants {} Hz mask {:#x}",
+            spec.sample_rate, spec.channel_mask
         ))
     }
 }
 
 pub(super) fn open(spec: AudioSpec, shared: Arc<SharedState>) -> Result<Handle, String> {
-    if !(1..=2).contains(&spec.channels) {
-        return Err(format!("{} channels: only mono and stereo are native", spec.channels));
+    if !(1..=8).contains(&spec.channels) {
+        return Err(format!("{} channels: up to 8 are native", spec.channels));
     }
     let mut hub = HUB.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = hub.as_ref()
         && let Some(stream) = entry.stream.upgrade()
         && !native_failed()
     {
-        format_matches(entry.rate, entry.channels, spec)?;
+        format_matches(entry.rate, entry.channel_mask, spec)?;
         let sink_id = shared.id;
         let count = {
             let mut list = entry.sinks.lock().unwrap_or_else(|e| e.into_inner());
@@ -607,7 +615,7 @@ pub(super) fn open(spec: AudioSpec, shared: Arc<SharedState>) -> Result<Handle, 
     let stream = Arc::new(open_stream(spec, Arc::clone(&sinks))?);
     *hub = Some(HubEntry {
         rate: spec.sample_rate,
-        channels: spec.channels,
+        channel_mask: spec.channel_mask,
         sinks: Arc::clone(&sinks),
         stream: Arc::downgrade(&stream),
     });
@@ -691,7 +699,7 @@ fn open_stream(spec: AudioSpec, sinks: Arc<Mutex<Vec<Arc<SharedState>>>>) -> Res
         if stream.is_null() {
             Err("pw_stream_new_simple returned null".to_string())
         } else {
-            let pod = format_pod(spec.sample_rate, spec.channels);
+            let pod = format_pod(spec.sample_rate, spec.channel_mask);
             let mut params: [*const c_void; 1] = [pod.as_ptr().cast()];
             let rc = connect(stream, PW_DIRECTION_OUTPUT, PW_ID_ANY, PW_STREAM_FLAGS, params.as_mut_ptr(), 1);
             if rc < 0 {
@@ -762,7 +770,7 @@ impl Drop for StreamGuard {
         ACTIVE.store(false, Ordering::Relaxed);
         if let Some((stop, notifier)) = self.notifier.take() {
             stop.store(true, Ordering::Release);
-            notify_after_write();
+            tick_quantum();
             let _ = notifier.join();
         }
         // SAFETY: the loop and stream are live until this drop; PipeWire requires the lock for
@@ -787,7 +795,7 @@ mod tests {
 
     #[test]
     fn format_pod_declares_planar_f32_with_rate_and_channels() {
-        let pod = format_pod(48_000, 2);
+        let pod = format_pod(48_000, 0x3);
         // Header size is the object body in bytes: object type and param id, then the properties.
         assert_eq!(pod[0] as usize, (pod.len() - 2) * 4);
         assert_eq!(pod[1], SPA_TYPE_OBJECT);
@@ -802,9 +810,35 @@ mod tests {
         assert_eq!(pod[32], 2);
     }
 
+    /// `SPA_FORMAT_AUDIO_position`: an Array pod of Id children naming each channel's speaker in the Windows
+    /// order (FL FR FC LFE, then the back pair, then the side pair), with no position for stereo.
     #[test]
-    fn should_notify_sink_keeps_up_across_cycles_shorter_and_longer_than_period() {
-        use super::super::{CtrlState, PacingState, PcmRing, SinkBackend};
+    fn format_pod_names_each_surround_channel() {
+        // SPA ids: FL 3, FR 4, FC 5, LFE 6, SL 7, SR 8, RL 12, RR 13.
+        let cases: [(u32, &[u32]); 3] = [
+            (0x3, &[]),
+            (0x3f, &[3, 4, 5, 6, 12, 13]),
+            (0x63f, &[3, 4, 5, 6, 12, 13, 7, 8]),
+        ];
+        for (mask, want) in cases {
+            let channels = mask.count_ones();
+            let pod = format_pod(48_000, mask);
+            assert_eq!(pod[0] as usize, (pod.len() - 2) * 4, "{channels} channels: object size");
+            let position = &pod[34..];
+            if want.is_empty() {
+                assert!(position.is_empty(), "{channels} channels: no position");
+                continue;
+            }
+            let n = want.len();
+            assert_eq!(&position[..6], [0x10005, 0, 8 + 4 * n as u32, 13, 4, 3], "{channels} channels: array header");
+            assert_eq!(&position[6..6 + n], want, "{channels} channels: positions");
+            assert_eq!(pod.len() % 2, 0, "{channels} channels: 8-byte aligned");
+        }
+    }
+
+    #[test]
+    fn paced_requests_keep_up_across_cycles_shorter_and_longer_than_period() {
+        use super::super::{CtrlState, PcmRing, SinkBackend};
         use std::time::Instant;
 
         let cases = [
@@ -833,13 +867,9 @@ mod tests {
                 frames_played: AtomicU64::new(0),
                 backend_kind: Mutex::new(SinkBackend::Null),
                 period_callback: Mutex::new(None),
-                period_frames: PERIOD as u32,
+                pw_pacer: Mutex::new(Pacer::new(AudioSpec::default())),
                 pw_drained_frames: AtomicU64::new(0),
-                pw_notified_frames: AtomicU64::new(0),
                 pw_last_cycle_frames: AtomicU32::new(0),
-                pw_write_epoch: AtomicU64::new(0),
-                pw_woken_write_epoch: AtomicU64::new(0),
-                pacing: Mutex::new(PacingState::default()),
             });
 
             let period_pcm = vec![0.25_f32; PERIOD * CH];
@@ -854,6 +884,11 @@ mod tests {
             let mut total_played = 0u64;
             let mut steady_underruns = 0u64;
 
+            let at = |n: usize| {
+                let frames = (n * cycle) as u64;
+                Duration::from_secs(1) + Duration::from_nanos(frames * 1_000_000_000 / 48_000)
+            };
+            let mut last = Duration::ZERO;
             for step in 0..cycles {
                 let before_underruns = shared.ring.lock().unwrap().underruns();
                 mix_sinks(&sinks, cycle, CH, &mut scratch, &mut mix);
@@ -862,22 +897,25 @@ mod tests {
                     steady_underruns += shared.ring.lock().unwrap().underruns() - before_underruns;
                 }
 
-                // Quantum tick wake.
-                if should_notify_sink(&shared, true).is_some() {
-                    // Before the title writes, a non-quantum check must not double-wake.
-                    assert!(
-                        should_notify_sink(&shared, false).is_none(),
-                        "case {name}: must not re-wake before title writes"
-                    );
-                    loop {
+                let mut now = at(step);
+                let mut pacer = shared.pw_pacer.lock().unwrap();
+                while now < at(step + 1) {
+                    if pacer.request(&shared, now) {
+                        assert!(now >= last + Duration::from_millis(9), "case {name}: burst");
+                        last = now;
+                        let next = pacer.next;
+                        assert!(
+                            !pacer.request(&shared, next),
+                            "case {name}: unanswered wake"
+                        );
                         let w = shared.ring.lock().unwrap().write_frames(&period_pcm);
                         assert_eq!(w, PERIOD, "case {name}: ring must accept a full period");
                         total_written += w as u64;
-                        shared.pw_write_epoch.fetch_add(1, Ordering::AcqRel);
-                        if should_notify_sink(&shared, false).is_none() {
-                            break;
-                        }
                     }
+                    if pacer.next <= now {
+                        break;
+                    }
+                    now = pacer.next;
                 }
             }
 

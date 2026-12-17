@@ -14,6 +14,7 @@ pub mod gpu;
 pub mod mem;
 pub mod holds;
 pub mod entries;
+pub mod limits;
 pub mod locks;
 pub mod memory;
 pub mod ops;
@@ -273,6 +274,7 @@ pub struct Recording {
     pub waits: HashMap<u32, (Option<Wait>, u32, u64)>,
     by_tid: HashMap<u64, u32>,
     pub facts: HashMap<String, facts::FactDef>,
+    gpu_stamps: bool,
     card: OnceLock<card::Card>,
     pub ended: u64,
     symbols: OnceLock<Symbols>,
@@ -316,8 +318,12 @@ impl Recording {
         let mut edges = HashMap::new();
         for (_, rows) in reader.tables(schema::BOUNDARIES.kind) {
             for i in 0..rows.count {
+                let slot = rows.numbers("slot")[i] as u32;
+                if (slot as usize) < sites.len() {
+                    continue;
+                }
                 edges.insert(
-                    rows.numbers("slot")[i] as u32,
+                    slot,
                     Edge {
                         kind: Boundary::from_code(rows.numbers("kind")[i] as u8),
                         timed: rows.numbers("timed")[i] != 0,
@@ -378,6 +384,9 @@ impl Recording {
         }
         let by_tid = threads.iter().enumerate().map(|(stream, thread)| (thread.tid, stream as u32)).collect();
         let facts = facts::described(&reader);
+        let gpu_stamps = facts.get("stamps").is_some_and(|def| {
+            reader.blocks(schema::FACT_KINDS + def.code).any(|entry| entry.count > 0)
+        });
         Ok(Self {
             path: path.to_path_buf(),
             reader,
@@ -392,6 +401,7 @@ impl Recording {
             waits,
             by_tid,
             facts,
+            gpu_stamps,
             card: OnceLock::new(),
             ended,
             symbols: OnceLock::new(),
@@ -414,7 +424,17 @@ impl Recording {
         })
     }
 
+    pub fn steady_stamps(&self, frame: u64) -> Option<bool> {
+        if self.deep_frames().range(frame.saturating_sub(2)..=frame).next().is_some() {
+            return None;
+        }
+        self.stamped(frame)
+    }
+
     pub fn stamped(&self, frame: u64) -> Option<bool> {
+        if !self.gpu_stamps {
+            return Some(false);
+        }
         let turns = self.bare();
         let Some(at) = turns.partition_point(|&(turn, _)| turn <= frame).checked_sub(1) else {
             return Some(true);
@@ -1131,10 +1151,10 @@ impl Recording {
         all
     }
 
-    pub fn lost_samples(&self) -> Option<f64> {
+    pub fn sample_loss_ceiling(&self) -> Option<f64> {
         let (kept, lost) = (self.fact("samples"), self.fact("lost_samples"));
         let share = lost as f64 / (kept + lost).max(1) as f64;
-        (share >= 0.02).then_some(share)
+        (lost > 0).then_some(share)
     }
 
     pub(crate) fn scan<A: Send + Default>(&self, from: u64, to: u64, mask: Option<&[bool]>, visit: impl Fn(&mut A, u32, &[Event]) + Sync) -> Vec<A> {

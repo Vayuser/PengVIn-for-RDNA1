@@ -1,5 +1,4 @@
 // shortcut: silent speech; the title sends voice enumeration and SSML at slot 0xa8.
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
 

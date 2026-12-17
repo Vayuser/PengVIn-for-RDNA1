@@ -141,7 +141,8 @@ pub struct Landed<T> {
 impl<T> Landed<T> {
     pub fn bytes(&self) -> &[u8] {
         // SAFETY: `memory` is out of its `Arc` (`Buffers::ended`), so no hold
-        // names it and no request writes it.
+        // names it and no request writes it; it is whole and not failed
+        // (`Streamed::whole`), so requests wrote every byte.
         unsafe { self.memory.bytes() }
     }
 }
@@ -153,6 +154,7 @@ struct Change<T> {
     texture: Option<Arc<T>>,
     open: u32,
     issued: bool,
+    making: bool,
     lost: bool,
     done: BTreeSet<(u32, u32)>,
     found: bool,
@@ -166,7 +168,7 @@ struct Record<T> {
     changes: VecDeque<Change<T>>,
     next_change: u64,
     content: Option<Content>,
-    born: std::time::Instant,
+    born: Option<std::time::Instant>,
 }
 
 impl<T> Record<T> {
@@ -508,7 +510,7 @@ impl<T, U> Streamed<T, U> {
             changes: VecDeque::new(),
             next_change: 0,
             content: None,
-            born: std::time::Instant::now(),
+            born: cfg!(feature = "diagnostics").then(std::time::Instant::now),
         };
         let new = (range.first, range.levels.max(range.first));
         open_change(&mut record, range.first, new, texture);
@@ -541,7 +543,7 @@ impl<T, U> Streamed<T, U> {
             changes: VecDeque::new(),
             next_change: 0,
             content: None,
-            born: std::time::Instant::now(),
+            born: cfg!(feature = "diagnostics").then(std::time::Instant::now),
         };
         // An upload or texture not queued goes after the handles' lock.
         let mut texture = texture;
@@ -677,7 +679,7 @@ impl<T, U> Streamed<T, U> {
             changes: VecDeque::new(),
             next_change: 0,
             content: Some(content),
-            born: std::time::Instant::now(),
+            born: cfg!(feature = "diagnostics").then(std::time::Instant::now),
         };
         open_change(
             &mut record,
@@ -742,7 +744,7 @@ impl<T, U> Streamed<T, U> {
             });
             return std::ptr::NonNull::<u8>::dangling().as_ptr();
         }
-        let memory = Memory::zeroed(len as usize, Arc::downgrade(&self.shelf));
+        let memory = Memory::taken(len as usize, Arc::downgrade(&self.shelf));
         let change = self.with_shard(handle, |h| match self.mip_record(&mut h.slots, handle) {
             Err(kind) => {
                 self.premise(kind, || {
@@ -793,20 +795,52 @@ impl<T, U> Streamed<T, U> {
         at
     }
 
+    #[cfg(test)]
     pub fn issued(&self, handle: u64) {
+        self.issued_unless(handle, |_| false);
+    }
+
+    pub fn issued_unless(
+        &self,
+        handle: u64,
+        unmade: impl Fn(&T) -> bool,
+    ) -> Option<(u64, Arc<T>)> {
         self.with_shard(handle, |h| {
             let r = match self.mip_record(&mut h.slots, handle) {
                 Ok(r) => r,
-                Err(kind) => return self.premise(kind, || format!("issued({handle:#x})")),
-            };
-            match r.open_change() {
-                Some(c) => c.issued = true,
-                None => {
-                    return self.premise(Premise::NoChange, || {
-                        format!("issued({handle:#x}) with no change open")
-                    });
+                Err(kind) => {
+                    self.premise(kind, || format!("issued({handle:#x})"));
+                    return None;
                 }
-            }
+            };
+            let Some(c) = r.open_change() else {
+                self.premise(Premise::NoChange, || {
+                    format!("issued({handle:#x}) with no change open")
+                });
+                return None;
+            };
+            c.issued = true;
+            let making = c
+                .texture
+                .as_ref()
+                .filter(|t| c.open == 0 && !c.found && unmade(t))
+                .map(|t| (c.id, t.clone()));
+            c.making = making.is_some();
+            let mut pending = Vec::new();
+            self.advance(handle, r, &mut h.gone_textures, &mut pending);
+            self.flush_ops(pending);
+            making
+        })
+    }
+
+    pub fn made(&self, handle: u64, change: u64, ok: bool) {
+        self.with_shard(handle, |h| {
+            let Ok(r) = h.slots.get(handle) else { return };
+            let Some(c) = r.changes.iter_mut().find(|c| c.id == change) else {
+                return;
+            };
+            c.making = false;
+            c.lost |= !ok;
             let mut pending = Vec::new();
             self.advance(handle, r, &mut h.gone_textures, &mut pending);
             self.flush_ops(pending);
@@ -846,7 +880,7 @@ impl<T, U> Streamed<T, U> {
         })
     }
 
-    pub fn unshown_why(&self, handle: u64) -> Option<(UnshownWhy, std::time::Duration)> {
+    pub fn unshown_why(&self, handle: u64) -> Option<(UnshownWhy, Option<std::time::Duration>)> {
         self.with_shard(handle, |h| {
             let r = h.slots.get(handle).ok()?;
             let why = match r.changes.front() {
@@ -858,7 +892,7 @@ impl<T, U> Streamed<T, U> {
                 Some(c) if c.open > 0 => UnshownWhy::NotLanded,
                 Some(_) => UnshownWhy::Detiled,
             };
-            Some((why, r.born.elapsed()))
+            Some((why, r.born.map(|born| born.elapsed())))
         })
     }
 
@@ -1059,7 +1093,11 @@ impl<T, U> Streamed<T, U> {
         gone: &mut Vec<Arc<T>>,
         pending: &mut Vec<Op<T, U>>,
     ) {
-        while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
+        while r
+            .changes
+            .front()
+            .is_some_and(|c| c.issued && c.open == 0 && !c.making)
+        {
             let Some(c) = r.changes.pop_front() else {
                 break;
             };
@@ -1239,6 +1277,7 @@ fn open_change<T>(r: &mut Record<T>, first: u32, new: (u32, u32), texture: Optio
         texture,
         open: 0,
         issued: false,
+        making: false,
         lost: false,
         done: BTreeSet::new(),
         found: false,

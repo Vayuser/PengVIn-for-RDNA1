@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use pengvin_probe::Mutex;
 
@@ -8,6 +8,9 @@ use crate::d3d12x::{list, sync, textures};
 use crate::object::This;
 use crate::vk::NativeImage;
 use crate::vk::ffi::*;
+
+pub mod dlss;
+pub mod xess;
 
 // FidelityFX resource descriptions (the API's `ffx_api_types.h`, MIT).
 const FFX_TEXTURE2D: u32 = 2;
@@ -46,6 +49,18 @@ pub struct Device {
 }
 
 static FP8_WANTED: AtomicBool = AtomicBool::new(false);
+
+static UPSCALER_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+
+pub fn upscaler_dispatched(recorded: bool) {
+    if recorded {
+        UPSCALER_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub fn upscaler_dispatches() -> u64 {
+    UPSCALER_DISPATCHES.load(Ordering::Relaxed)
+}
 
 pub fn want_fp8() {
     FP8_WANTED.store(true, Ordering::Relaxed);
@@ -87,11 +102,12 @@ pub struct Upscale {
     pub reactive: Option<Image>,
     pub transparency: Option<Image>,
     pub output: Image,
+    output_view: VkImageView,
 }
 
 fn texture(resource: *const c_void) -> Result<(u64, crate::resource::ResourceDesc, NativeImageHandle), String> {
     let made = crate::resource::made(resource.cast()).ok_or("not one of the title's resources")?;
-    textures::ensure_registered(made.address, &made.desc, textures::Claim { call: "an upscale by AMD's FidelityFX DLL", mip: 0 }).ok_or("no image of it")?;
+    textures::ensure_registered(made.address, &made.desc, textures::Claim { call: "external upscale", mip: 0 }).ok_or("no image of it")?;
     let (img, _) = textures::lookup(made.address, &made.desc).ok_or("no image of it")?;
     Ok((made.address, made.desc, img))
 }
@@ -116,10 +132,10 @@ static OWN: Mutex<Vec<Arc<NativeImage>>> = Mutex::new(Vec::new());
 
 const DXGI_R16G16B16A16_FLOAT: u32 = 10;
 
-fn own_image(width: u32, height: u32, format: u32, what: &str) -> Option<NativeImageHandle> {
+fn own_image(width: u32, height: u32, format: u32, what: &str) -> Option<Arc<NativeImage>> {
     let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(img) = own.iter().find(|i| i.desc.width == width && i.desc.height == height && i.desc.dxgi_format == format) {
-        return Some(handle(img));
+        return Some(img.clone());
     }
     let desc = crate::resource::ResourceDesc {
         dimension: 3,
@@ -136,10 +152,9 @@ fn own_image(width: u32, height: u32, format: u32, what: &str) -> Option<NativeI
     };
     let (img, _) = backend::get()?.create_native_image(&desc, None, false)?;
     sync::init_image(sync::ImageInit { image: img.clone(), aspect: img.format_info.aspect_mask(), mips: 1, layers: 1 });
-    tracing::info!(width, height, format, "FSR 4: an image of our own, {what}");
-    let h = handle(&img);
-    own.push(img);
-    Some(h)
+    tracing::info!(width, height, format, "upscaler: an image of our own, {what}");
+    own.push(img.clone());
+    Some(img)
 }
 
 fn handle(img: &NativeImage) -> NativeImageHandle {
@@ -297,6 +312,7 @@ pub fn upscale(
             reactive,
             transparency,
             output,
+            output_view,
         };
         let ran = run(&args);
         if ran {
@@ -316,6 +332,10 @@ pub fn upscale(
         ran
     })
     .ok_or_else(|| "the title's list is not recording".into())
+}
+
+pub fn hold_upscaler(cmd: VkCommandBuffer, lifetime: &Arc<()>) {
+    sync::hold(cmd, Arc::clone(lifetime));
 }
 
 pub fn finish_submitted() {

@@ -658,7 +658,7 @@ impl Draws<'_> {
             .into_iter()
             .map(|(stage, code, mut options)| {
                 if stage == VK_SHADER_STAGE_FRAGMENT_BIT {
-                    options.ps_quad_mask = recipe.quad_hidden != 0;
+                    options.target.quad_mask_word = recipe.quad_hidden != 0;
                 }
                 self.runner.context().host().shader_facts.apply(&mut options.target);
                 options.target.native_mix_f16 = self.runner.context().host().native_mix_f16;
@@ -1054,7 +1054,8 @@ fn main() {
             ran
         });
         drop(seen);
-        let pictures: Vec<(usize, Result<(Vec<u8>, Vec<u8>), String>)> = images
+        type Pictures = Result<(Vec<u8>, Vec<u8>), String>;
+        let pictures: Vec<(usize, Pictures)> = images
             .iter()
             .map(|i| (i.register, runner.read_image(&i.ours).and_then(|a| runner.read_image(&i.theirs).map(|b| (a, b))).map_err(|e| e.to_string())))
             .collect();

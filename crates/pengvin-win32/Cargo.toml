@@ -13,6 +13,7 @@ libc.workspace = true
 tracing.workspace = true
 pengvin-core.workspace = true
 serde.workspace = true
+tempfile.workspace = true
 pengvin-linux.workspace = true
 
 [lints]

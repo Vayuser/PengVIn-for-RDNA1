@@ -1,4 +1,4 @@
-//! Ordering: writer stores slot then marks block dirty (`fetch_or`, Release); a prologue swap (Acquire) that sees the dirty bit also sees the slot bytes.
+//! Ordering: writer stores slot then marks block dirty (a Release store to its own thread's word, or `fetch_or` on the shared one); a prologue swap (Acquire) that sees the dirty bit also sees the slot bytes.
 //! Lock order: `clocks.prologue` -> `URGENT_QUEUE` (leaf) / `ENGINE` (leaf) -> lane / queue locks -> ring lock (leaf).
 //! Urgent worker never takes `clocks.prologue` and drops `ENGINE` before `clocks.urgent_pool` or urgent lane lock.
 
@@ -30,13 +30,63 @@ const MAP_ALIGN: u64 = 64 << 10;
 const _: () = assert!(BLOCKS == 5120 && WORDS == 80 && BLOCKS.is_multiple_of(64));
 const _: () = assert!(BLOCK.is_multiple_of(SLOT) && STAGING_BYTES >= BINDLESS_POOL_BYTES);
 
+const SUMMARY: usize = WORDS.div_ceil(64);
+
+struct Mine {
+    words: [AtomicU64; WORDS],
+    summary: [AtomicU64; SUMMARY],
+}
+
+impl Mine {
+    #[inline]
+    fn mark_block(&self, block: u64) {
+        let w = (block >> 6) as usize;
+        let Some(word) = self.words.get(w) else {
+            return;
+        };
+        word.store(word.load(Ordering::Relaxed) | 1 << (block & 63), Ordering::Release);
+        let summary = &self.summary[w >> 6];
+        summary.store(summary.load(Ordering::Relaxed) | 1 << (w & 63), Ordering::Release);
+    }
+}
+
 struct Dirty {
     words: [AtomicU64; WORDS],
+    threads: Mutex<Vec<Arc<Mine>>>,
+}
+
+thread_local! {
+    static MINE: Arc<Mine> = {
+        let mine = Arc::new(Mine {
+            words: [const { AtomicU64::new(0) }; WORDS],
+            summary: [const { AtomicU64::new(0) }; SUMMARY],
+        });
+        DIRTY.threads.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&mine));
+        mine
+    };
 }
 
 impl Dirty {
     const fn new() -> Self {
-        Self { words: [const { AtomicU64::new(0) }; WORDS] }
+        Self {
+            words: [const { AtomicU64::new(0) }; WORDS],
+            threads: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[inline]
+    fn mark_slot_here(&self, off: u64) {
+        let first = off >> BLOCK_SHIFT;
+        let last = (off + SLOT - 1).min(BINDLESS_POOL_BYTES - 1) >> BLOCK_SHIFT;
+        let marked = MINE.try_with(|mine| {
+            mine.mark_block(first);
+            if last != first {
+                mine.mark_block(last);
+            }
+        });
+        if marked.is_err() {
+            self.mark_slot(off);
+        }
     }
 
     #[inline]
@@ -82,14 +132,52 @@ impl Dirty {
         for w in &self.words {
             w.store(0, Ordering::Release);
         }
+        self.threads.lock().unwrap_or_else(|e| e.into_inner()).retain(|mine| {
+            for w in mine.summary.iter().chain(&mine.words) {
+                w.store(0, Ordering::Release);
+            }
+            Arc::strong_count(mine) > 1
+        });
     }
 
     fn any(&self) -> bool {
         self.words.iter().any(|w| w.load(Ordering::Relaxed) != 0)
+            || self
+                .threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|mine| mine.summary.iter().any(|w| w.load(Ordering::Relaxed) != 0))
     }
 
     fn take(&self) -> [u64; WORDS] {
-        std::array::from_fn(|i| self.words[i].swap(0, Ordering::AcqRel))
+        let mut taken = std::array::from_fn(|i| {
+            let word = &self.words[i];
+            if word.load(Ordering::Acquire) == 0 {
+                0
+            } else {
+                word.swap(0, Ordering::AcqRel)
+            }
+        });
+        self.threads.lock().unwrap_or_else(|e| e.into_inner()).retain(|mine| {
+            let gone = Arc::strong_count(mine) == 1;
+            if gone {
+                std::sync::atomic::fence(Ordering::Acquire);
+            }
+            for (half, summary) in mine.summary.iter().enumerate() {
+                if summary.load(Ordering::Acquire) == 0 {
+                    continue;
+                }
+                let mut held = summary.swap(0, Ordering::AcqRel);
+                while held != 0 {
+                    let w = half * 64 + held.trailing_zeros() as usize;
+                    held &= held - 1;
+                    taken[w] |= mine.words[w].swap(0, Ordering::AcqRel);
+                }
+            }
+            !gone
+        });
+        taken
     }
 
     fn put_back(&self, from: u64, len: u64) {
@@ -226,7 +314,7 @@ impl CardBuffers {
             Err(e) => return Err(format!("the staging ring: {e:?}")),
         };
         let ring = Mutex::new(Ring::new(STAGING_BYTES));
-        if let Some((memory, cpu)) = crate::um::card_memory_for_keep_cpu(BINDLESS_POOL_BYTES as usize) {
+        if let Some((memory, cpu)) = crate::um::card_memory_for_keep_cpu(BINDLESS_POOL_BYTES as usize, crate::footprint::Site::BindlessPool) {
             match crate::um::keep_cpu_buffer(memory, BINDLESS_POOL_BYTES, usage) {
                 Some(buffer) => {
                     return Ok(Self {
@@ -240,7 +328,7 @@ impl CardBuffers {
                         ring,
                     });
                 }
-                None => crate::um::free_card_memory_for_keep_cpu(memory, BINDLESS_POOL_BYTES as usize),
+                None => crate::um::free_card_memory_for_keep_cpu(memory),
             }
         }
         let card = match vk.ctx.create_buffer(BINDLESS_POOL_BYTES, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true) {
@@ -279,7 +367,7 @@ impl Drop for CardBuffers {
             vk.ctx.destroy_buffer_alloc(b);
         } else if !self.card_cpu.is_null() {
             unsafe { (vk.ctx.dev.destroy_buffer)(vk.ctx.device, self.card_buf, std::ptr::null()) };
-            crate::um::free_card_memory_for_keep_cpu(self.card_mem, BINDLESS_POOL_BYTES as usize);
+            crate::um::free_card_memory_for_keep_cpu(self.card_mem);
         }
     }
 }
@@ -328,7 +416,11 @@ impl Engine {
     fn prepare(&mut self, dirty: &Dirty) -> Prepared {
         let taken = dirty.take();
         let spans = spans_of(&taken);
-        let mut out = Prepared { regions: Vec::new(), bytes: 0, lease: None };
+        let mut out = Prepared {
+            regions: Vec::with_capacity(spans.len()),
+            bytes: 0,
+            lease: None,
+        };
         if spans.is_empty() {
             return out;
         }
@@ -402,7 +494,6 @@ static POOL_START: AtomicU64 = AtomicU64::new(0);
 /// The commit order. Taken by prologues and by urgent staging and submission, never by markers.
 /// A leaf.
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
-static EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn engine() -> MutexGuard<'static, Option<Engine>> {
     ENGINE.lock().unwrap_or_else(|e| e.into_inner())
@@ -424,7 +515,7 @@ pub(crate) fn mark_dirty_slot(handle: u64) {
     let start = POOL_START.load(Ordering::Acquire);
     let off = handle.wrapping_sub(start);
     if start != 0 && off < BINDLESS_POOL_BYTES {
-        DIRTY.mark_slot(off);
+        DIRTY.mark_slot_here(off);
     }
 }
 
@@ -451,9 +542,9 @@ fn clamp(pool: u64, start: u64, bytes: u64) -> Option<(u64, u64)> {
     (from < to).then(|| (from - pool, to - pool))
 }
 
-static POOL_TABLE_SCAN: OnceLock<fn(u64, u64, fn(u64), fn())> = OnceLock::new();
+static POOL_TABLE_SCAN: OnceLock<crate::PoolTableScan> = OnceLock::new();
 
-pub(crate) fn set_pool_table_scan(scan: fn(u64, u64, fn(u64), fn())) {
+pub(crate) fn set_pool_table_scan(scan: crate::PoolTableScan) {
     let _ = POOL_TABLE_SCAN.set(scan);
 }
 
@@ -630,8 +721,7 @@ pub(crate) fn record_prologue_commits_synced(vk: &backend::VkBackend, cmd: VkCom
         (vk.fns.cmd_copy_buffer)(cmd, staging, card, prepared.regions.len() as u32, prepared.regions.as_ptr());
     }
     copied_barrier(vk, cmd, &commit_barrier());
-    let n = EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
-    if n.is_power_of_two() {
+    if stats.prologues.is_power_of_two() {
         tracing::info!(
             prologues = stats.prologues,
             spans = stats.spans,

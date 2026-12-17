@@ -1,6 +1,6 @@
 use crate::gfx10::{Fields, Instruction, Operand};
 
-use super::cfg::{Cfg, collect_sgpr_rw};
+use super::cfg::{Cfg, Terminator, collect_sgpr_rw};
 
 pub(crate) const UNKNOWN: u8 = 0;
 pub(crate) const LIVE: u8 = 1;
@@ -10,11 +10,26 @@ pub(crate) const ALL: u8 = 2;
 pub(crate) struct ExecState {
     pub exec: u8,
     sgpr: [u8; 128],
+    nonempty_masks: u128,
+    single_masks: u128,
 }
 
 impl ExecState {
+    const EXEC: u128 = 1 << 126;
+
+    pub(crate) fn exec_nonempty(&self) -> bool {
+        self.nonempty_masks & Self::EXEC != 0
+    }
+
+    pub(crate) fn exec_at_most_one(&self) -> bool {
+        self.single_masks & Self::EXEC != 0
+    }
+
     fn meet(&mut self, other: &Self) -> bool {
-        let mut changed = false;
+        let mut changed = self.nonempty_masks & !other.nonempty_masks != 0;
+        self.nonempty_masks &= other.nonempty_masks;
+        changed |= self.single_masks & !other.single_masks != 0;
+        self.single_masks &= other.single_masks;
         let mut join = |a: &mut u8, b: u8| {
             let v = if *a == b { b } else { UNKNOWN };
             if v != *a {
@@ -60,6 +75,12 @@ impl ExecState {
         let base = name.strip_suffix(suffix);
         let mut new_exec = UNKNOWN;
         let mut new_dst: Option<(u8, u8)> = None;
+        let mut nonempty = 0;
+        let mut single = 0;
+        if name.starts_with("s_movrel") || name.starts_with("s_set_gpr_idx") {
+            self.nonempty_masks = 0;
+            self.single_masks = 0;
+        }
         if let Fields::Sop {
             dst: Some(Operand::Scalar { code: dst, .. }),
             src,
@@ -67,6 +88,30 @@ impl ExecState {
         } = &fields
         {
             let dst = *dst;
+            if wave64 {
+                let one = |o: &Operand| matches!(o, Operand::Scalar { code: c @ 0..=104, dwords: 2 }
+                    if self.single_masks & (1u128 << *c) != 0);
+                match base {
+                    Some("s_lshl") if dst <= 104 && matches!(src.first(), Some(Operand::Const(129) | Operand::Literal(1))) => {
+                        single = 1u128 << dst;
+                    }
+                    Some("s_and_saveexec") if dst <= 104 && src.first().is_some_and(one) => single = Self::EXEC,
+                    Some("s_and") if dst == 126 && src.iter().any(one) => single = Self::EXEC,
+                    _ => {}
+                }
+            }
+            let copies_mask = match (base, src.first()) {
+                (Some("s_mov"), Some(Operand::Scalar { code, dwords })) => {
+                    (dst == 126 || dst + lanes <= 106)
+                        && *dwords == lanes
+                        && self.nonempty_masks & (1u128 << *code) != 0
+                }
+                (Some(op), _) if op.ends_with("_saveexec") => dst + lanes <= 106 && self.exec_nonempty(),
+                _ => false,
+            };
+            if copies_mask {
+                nonempty = 1u128 << dst;
+            }
             let v = |i: usize| src.get(i).map_or(UNKNOWN, |o| self.value(o, lanes));
             let result = match base {
                 Some("s_mov") => Some(v(0)),
@@ -115,6 +160,10 @@ impl ExecState {
         for c in 0..106 {
             if written[c] {
                 self.sgpr[c] = UNKNOWN;
+                let word = 1u128 << c;
+                let killed = word | if wave64 { word >> 1 } else { 0 };
+                self.nonempty_masks &= !killed;
+                self.single_masks &= !killed;
             }
         }
         if let Some((dst, r)) = new_dst
@@ -126,15 +175,74 @@ impl ExecState {
         }
         if exec_written {
             self.exec = new_exec;
+            self.nonempty_masks &= !Self::EXEC;
+            self.single_masks &= !Self::EXEC;
         }
+        self.nonempty_masks |= nonempty;
+        self.single_masks |= single;
     }
 }
 
-pub(crate) fn analyze(cfg: &Cfg, wave64: bool, pixel: bool, counted: bool) -> Vec<ExecState> {
+fn nonempty_successor(block: &super::cfg::BasicBlock, wave64: bool) -> Option<usize> {
+    let Terminator::Branch { cond_op, taken, not_taken } = block.term else {
+        return None;
+    };
+    if taken == not_taken {
+        return None;
+    }
+    match cond_op {
+        "s_cbranch_execz" => Some(not_taken),
+        "s_cbranch_execnz" => Some(taken),
+        "s_cbranch_scc0" | "s_cbranch_scc1" => {
+            let name = block.insts.last()?.name()?;
+            let op = name.strip_suffix(if wave64 { "_b64" } else { "_b32" })?;
+            (op.ends_with("_wrexec") || op.ends_with("_saveexec"))
+                .then_some(if cond_op == "s_cbranch_scc1" { taken } else { not_taken })
+        }
+        _ => None,
+    }
+}
+
+fn rq_sgpr_write_mask(rq: &super::rayquery::Plan, block_id: usize, wave64: bool) -> u128 {
+    let mut written = [false; 128];
+    rq.collect_block_sgpr_writes(block_id, wave64, &mut written);
+    (0..106)
+        .filter(|&c| written[c])
+        .fold(0u128, |bits, c| bits | 1u128 << c)
+}
+
+pub(crate) fn analyze(
+    cfg: &Cfg,
+    wave64: bool,
+    pixel: bool,
+    counted: bool,
+    rq: &super::rayquery::Plan,
+) -> Vec<ExecState> {
+    analyze_with_masks(cfg, wave64, pixel, counted, rq, false)
+}
+
+pub(crate) fn analyze_with_masks(
+    cfg: &Cfg,
+    wave64: bool,
+    pixel: bool,
+    counted: bool,
+    rq: &super::rayquery::Plan,
+    track_masks: bool,
+) -> Vec<ExecState> {
     let n = cfg.blocks.len();
+    let rq_sgpr_written: Vec<u128> = if rq.is_active() {
+        (0..n).map(|bi| rq_sgpr_write_mask(rq, bi, wave64)).collect()
+    } else {
+        Vec::new()
+    };
+    let track_masks = track_masks && !rq.is_active() && !cfg.blocks.iter().any(|block| {
+        matches!(block.term, Terminator::Call { .. } | Terminator::IndirectJump { .. })
+    });
     let entry = ExecState {
         exec: if pixel || counted { LIVE } else { ALL },
         sgpr: [UNKNOWN; 128],
+        single_masks: 0,
+        nonempty_masks: if track_masks && !counted { ExecState::EXEC } else { 0 },
     };
     let mut ins: Vec<Option<ExecState>> = vec![None; n];
     ins[0] = Some(entry);
@@ -143,10 +251,24 @@ pub(crate) fn analyze(cfg: &Cfg, wave64: bool, pixel: bool, counted: bool) -> Ve
         let Some(mut st) = ins[b].clone() else {
             continue;
         };
+        if let Some(&mask) = rq_sgpr_written.get(b) {
+            let mut rem = mask;
+            while rem != 0 {
+                let c = rem.trailing_zeros() as usize;
+                st.sgpr[c] = UNKNOWN;
+                rem &= rem - 1;
+            }
+        }
         for inst in &cfg.blocks[b].insts {
             st.step(inst, wave64, pixel);
         }
+        let nonempty = if track_masks { nonempty_successor(&cfg.blocks[b], wave64) } else { None };
+        if !track_masks {
+            st.single_masks = 0;
+        }
+        let masks = st.nonempty_masks;
         for s in cfg.successors(b) {
+            st.nonempty_masks = if nonempty == Some(s) { masks | ExecState::EXEC } else { masks };
             let changed = match &mut ins[s] {
                 Some(cur) => cur.meet(&st),
                 slot @ None => {
@@ -164,6 +286,8 @@ pub(crate) fn analyze(cfg: &Cfg, wave64: bool, pixel: bool, counted: bool) -> Ve
             s.unwrap_or(ExecState {
                 exec: UNKNOWN,
                 sgpr: [UNKNOWN; 128],
+                single_masks: 0,
+                nonempty_masks: 0,
             })
         })
         .collect()
@@ -265,6 +389,31 @@ fn class_of(inst: &Instruction, fields: &Fields, name: &str, quads: bool) -> Cla
         }
         _ => Class::Lane,
     }
+}
+
+pub(crate) fn empty_on_zero(insts: &[Instruction], wave64: bool, quads: bool) -> bool {
+    insts.iter().all(|inst| {
+        let name = inst.name().unwrap_or("");
+        if matches!(name, "s_clause" | "s_waitcnt" | "s_nop") {
+            return true;
+        }
+        let fields = inst.fields(wave64);
+        if class_of(inst, &fields, name, quads) != Class::Lane {
+            return false;
+        }
+        match fields {
+            Fields::Valu(v) => {
+                matches!(v.dst, Some(Operand::Vector { .. }))
+                    && v.carry.is_none()
+                    && !name.contains("_co_")
+                    && !name.starts_with("v_div_scale_")
+                    && !name.starts_with("v_mad_i64_")
+                    && !name.starts_with("v_mad_u64_")
+            }
+            Fields::Flat { .. } | Fields::Buffer { .. } | Fields::Image { .. } => true,
+            _ => false,
+        }
+    })
 }
 
 fn vgpr_rw(fields: &Fields, name: &str, read: &mut [bool; 256], write: &mut [bool; 256]) {
@@ -449,6 +598,7 @@ pub(crate) fn plan_region(
     quads: bool,
     break_on_lds: bool,
     break_on_scalar_vcmp: bool,
+    defer_region_ballots: bool,
 ) -> Option<RegionPlan> {
     let mut r_read = [false; 128];
     let mut r_write = [false; 128];
@@ -466,14 +616,22 @@ pub(crate) fn plan_region(
             Class::Breaker => break,
             Class::Lane => {
                 if (break_on_lds && is_lds_region_breaker(inst, &fields, name))
-                    || (break_on_scalar_vcmp && super::wave64::is_scalar_uniform_vcmp(&fields, name))
+                    || (break_on_scalar_vcmp
+                        && (super::wave64::is_scalar_uniform_vcmp(&fields, name)
+                            || matches!(name, "ds_append" | "ds_consume")))
                 {
                     break;
                 }
-                if break_on_scalar_vcmp {
+                if defer_region_ballots {
                     let mut iread = [false; 128];
                     let mut iwrite = [false; 128];
-                    collect_sgpr_rw(&fields, name, &mut iread, &mut iwrite);
+                    super::cfg::collect_sgpr_rw_with_implicit(
+                        &fields,
+                        name,
+                        wave64,
+                        &mut iread,
+                        &mut iwrite,
+                    );
                     let mut non_mask_read = iread;
                     if let Some(mask_base) = lane_mask_bit_src(&fields, name)
                         && r_mask_pair[usize::from(mask_base)] == Some((mask_base, 0))
@@ -495,13 +653,28 @@ pub(crate) fn plan_region(
                                 &v.src[..v.src.len().min(2)]
                             };
                             for s in data_srcs {
-                                if let Operand::Scalar { code, dwords } = *s {
-                                    for k in 0..dwords.max(1) {
-                                        let c = usize::from(code.saturating_add(k));
-                                        if c < 128 {
-                                            non_mask_read[c] = true;
+                                match *s {
+                                    Operand::Scalar { code, dwords } => {
+                                        for k in 0..dwords.max(1) {
+                                            let c = usize::from(code.saturating_add(k));
+                                            if c < 128 {
+                                                non_mask_read[c] = true;
+                                            }
                                         }
                                     }
+                                    Operand::Const(251) => {
+                                        non_mask_read[106] = true;
+                                        if wave64 {
+                                            non_mask_read[107] = true;
+                                        }
+                                    }
+                                    Operand::Const(252) => {
+                                        non_mask_read[126] = true;
+                                        if wave64 {
+                                            non_mask_read[127] = true;
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -526,7 +699,13 @@ pub(crate) fn plan_region(
                         }
                     }
                 } else {
-                    collect_sgpr_rw(&fields, name, &mut r_read, &mut r_write);
+                    super::cfg::collect_sgpr_rw_with_implicit(
+                        &fields,
+                        name,
+                        wave64,
+                        &mut r_read,
+                        &mut r_write,
+                    );
                 }
                 vgpr_rw(&fields, name, &mut rv_read, &mut rv_write);
                 r_scc |= reads_scc_like(&fields);
@@ -539,7 +718,13 @@ pub(crate) fn plan_region(
                 }
                 let mut read = [false; 128];
                 let mut written = [false; 128];
-                collect_sgpr_rw(&fields, name, &mut read, &mut written);
+                super::cfg::collect_sgpr_rw_with_implicit(
+                    &fields,
+                    name,
+                    wave64,
+                    &mut read,
+                    &mut written,
+                );
                 let clash = (0..128).any(|c| (written[c] && (r_read[c] || r_write[c])) || (read[c] && r_write[c]));
                 let mut vread = [false; 256];
                 let mut vwrite = [false; 256];
@@ -918,14 +1103,14 @@ pub(crate) fn region_reads(cfg: &Cfg, wave64: bool, pixel: bool, quads: bool, co
     if !cfg.modifies_exec {
         return found;
     }
-    let states = analyze(cfg, wave64, pixel, counted);
+    let states = analyze(cfg, wave64, pixel, counted, &super::rayquery::Plan::default());
     for blk in &cfg.blocks {
         let mut state = states.get(blk.id).cloned();
         let insts = &blk.insts;
         let mut i = 0;
         while i < insts.len() {
             let all = state.as_ref().is_some_and(|s| s.exec == ALL);
-            let plan = if all { None } else { plan_region(insts, i, wave64, quads, false, false) };
+            let plan = if all { None } else { plan_region(insts, i, wave64, quads, false, false, false) };
             let Some(plan) = plan else {
                 if let Some(s) = state.as_mut() {
                     s.step(&insts[i], wave64, pixel);
@@ -1302,6 +1487,7 @@ pub(crate) fn vgpr_live_in(
     exec_in: &[ExecState],
     wave64: bool,
     pixel: bool,
+    rq: &super::rayquery::Plan,
 ) -> Vec<VgprSet> {
     let n = cfg.blocks.len();
     if cfg.uses_dynamic_vgprs
@@ -1453,6 +1639,27 @@ pub(crate) fn vgpr_live_in(
         })
         .collect();
 
+    let rq_blocks: Vec<(VgprSet, u128)> = if rq.is_active() {
+        (0..n)
+            .map(|bi| {
+                let mut sgpr_r = [false; 128];
+                let mut vgpr_r = [false; 256];
+                let mut scc_r = false;
+                rq.collect_block_reads(bi, wave64, &mut sgpr_r, &mut vgpr_r, &mut scc_r);
+                let mut reads = VgprSet::default();
+                for (r, &used) in vgpr_r.iter().enumerate() {
+                    if used {
+                        reads.insert(r as u8);
+                    }
+                }
+                let written = rq_sgpr_write_mask(rq, bi, wave64);
+                (reads, written)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     while let Some(bi) = work.pop() {
         in_work[bi] = false;
         let mut cur = VgprSet::default();
@@ -1587,6 +1794,21 @@ pub(crate) fn vgpr_live_in(
                     }
                 }
             }
+        }
+        // Lifted ray queries replace `blk.insts` at `by_header`, and merge snapshots run at
+        // block entry before `blk.insts` (`lower_block_body`), reading inputs unconditionally.
+        if let Some(&(rq_reads, rq_sgpr_written)) = rq_blocks.get(bi) {
+            if rq_sgpr_written != 0 {
+                for slot in 0..k_saved {
+                    let r = usize::from(exec_regs[slot]);
+                    if (0..lanes).any(|k| rq_sgpr_written >> (r + k) & 1 != 0) {
+                        wid.union_with(cur_saved[slot]);
+                        cur_saved[slot] = VgprSet::default();
+                    }
+                }
+            }
+            cur.union_with(rq_reads);
+            wid.union_with(rq_reads);
         }
         let mut changed = in_curr[bi].union_with(cur) | in_widen[bi].union_with(wid);
         for slot in 0..k_saved {

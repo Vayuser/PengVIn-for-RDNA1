@@ -416,6 +416,7 @@ impl TebPeb {
             anyhow::bail!("arch_prctl(ARCH_SET_GS) failed: {}", std::io::Error::last_os_error());
         }
         TEB.with(|t| t.set(teb_base as usize));
+        crate::table_copies::lane_taken(teb_base as usize);
         LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(Live {
             teb: teb_base as usize,
             tls_array: tls_array as usize,
@@ -441,6 +442,7 @@ impl TebPeb {
 impl Drop for TebPeb {
     fn drop(&mut self) {
         TEB.with(|t| t.set(0));
+        crate::table_copies::lane_given(self.teb_base as usize);
         let later = {
             let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
             let at = live.iter().position(|l| l.teb == self.teb_base as usize);

@@ -9,6 +9,7 @@ pub mod icon;
 pub mod icon_data;
 pub mod menu;
 pub mod page;
+pub mod shared;
 pub mod sys;
 pub mod theme;
 pub mod ultrawide;
@@ -22,13 +23,17 @@ use std::time::Instant;
 #[derive(Clone, Copy, Debug)]
 pub struct BootAppliedState {
     pub upscaler: i32,
+    pub fsr_missing: bool,
     pub quality: i32,
     pub aspect: i32,
     pub res_preset: i32,
     pub rx: u32,
     pub ry: u32,
+    /// Whether `rx`x`ry` is forced on the title: false when it keeps its own modes.
+    pub sized: bool,
     pub aspect_override: Option<f32>,
     pub use_vi_ultrawide: bool,
+    pub hud_scale: f32,
     pub native_pool: bool,
 }
 
@@ -43,6 +48,10 @@ pub fn enabled() -> bool {
 
 pub fn boot_state() -> Option<BootAppliedState> {
     BOOT_STATE.get().copied()
+}
+
+pub fn boot_render_scale() -> Option<f32> {
+    ultrawide::boot_render_scale()
 }
 
 pub fn apply_boot_ultrawide(image_base: usize, fsr_active: bool) -> bool {
@@ -92,13 +101,17 @@ pub(crate) fn log(line: &str) {
     }
 }
 
+/// The backend this boot runs for the menu's `ups`: an FSR pick without FSR running is Native, since the menu's
+/// scale for anything but the title's own upscaler is 1.0 (`ultrawide::internal_scale`).
+fn booted_upscaler(ups: i32, fsr_active: bool) -> i32 {
+    let fsr = ups == gpu_caps::UpscalerBackend::Fsr3 as i32 || ups == gpu_caps::UpscalerBackend::Fsr4 as i32;
+    if fsr && !fsr_active { gpu_caps::UpscalerBackend::Native as i32 } else { ups }
+}
+
 pub fn prepare_boot_output(data_dir: &Path) {
     let _ = START_TIME.set(Instant::now());
     let _ = DATA_DIR.set(data_dir.to_path_buf());
     config::load();
-    if !config::ini_path().exists() {
-        return;
-    }
     let display = &crate::settings::get().display;
     let (base_w, base_h) = match display.output {
         Some(pengvin_loader::resolution::Output::Size(w, h)) => (w, h),
@@ -107,6 +120,9 @@ pub fn prepare_boot_output(data_dir: &Path) {
     let aspect_idx = config::aspect_ratio();
     let res_preset = config::output_res_preset();
     let aspect_override = config::aspect_ratio_value(aspect_idx);
+    let sized = display.output.is_some()
+        || aspect_override.is_some()
+        || pengvin_loader::resolution::three_by_two((base_w, base_h));
     let (mut rx, mut ry) = if let Some(ar) = aspect_override {
         let cur_ar = (base_w as f32) / (base_h as f32);
         if (cur_ar - ar).abs() < 0.06 {
@@ -124,19 +140,17 @@ pub fn prepare_boot_output(data_dir: &Path) {
 
     let ups = config::upscaler_backend();
     let qual = config::upscaler_quality();
-    let preset = display.fsr4.preset();
+    let fsr_files = crate::settings::get().paths.fsr4().join(pengvin_hle::modules::fidelityfx::DLL).is_file();
+    let preset = display.fidelityfx().preset().filter(|_| fsr_files || display.upscaler == pengvin_loader::resolution::Upscaler::Xess);
     let fsr_active = preset.is_some();
     match preset {
-        Some(preset) => {
-            pengvin_hle::modules::fidelityfx::set_prefer_fsr3(ups == 2);
-            log(&format!(
-                "boot: AMD FidelityFX Vulkan upscaler (method={}, quality={})",
-                gpu_caps::UpscalerBackend::from_i32(ups).name(),
-                preset.name()
-            ));
-        }
-        None if ups == 2 || ups == 3 => log(&format!(
-            "boot: AMD FSR selected but display.fsr4 is off (no {} under paths.deps, or overridden) -> Native 1.0x",
+        Some(preset) => log(&format!(
+            "boot: Vulkan upscaler (method={}, quality={})",
+            gpu_caps::UpscalerBackend::from_i32(ups).name(),
+            preset.name()
+        )),
+        None if display.fidelityfx().preset().is_some() => log(&format!(
+            "boot: display.upscaler asks for AMD FSR but there is no {} under paths.deps -> Native 1.0x",
             pengvin_hle::modules::fidelityfx::DLL
         )),
         None => {}
@@ -151,25 +165,28 @@ pub fn prepare_boot_output(data_dir: &Path) {
     ];
     let is_stock_16_9 = STOCK_16_9.contains(&(rx, ry))
         && aspect_override.is_none_or(|a| (a - (16.0 / 9.0)).abs() < 0.02);
-    let use_vi_ultrawide = !is_stock_16_9;
-    // Renderer 6 always allocates 1.0x targets (OWN_SCALE = 1.0); FSR allocates scaled targets
-    // unless Native/AA (100%) is selected.
-    let native_pool = preset.is_none_or(|preset| preset == pengvin_loader::resolution::Fsr4Preset::NativeAA);
+    let use_vi_ultrawide = sized && !is_stock_16_9;
+    let native_pool = pengvin_hle::modules::fidelityfx::switching()
+        || preset.is_none_or(|preset| preset == pengvin_loader::resolution::Fsr4Preset::NativeAA);
     log(&format!(
-        "boot: {} -> {rx}x{ry} (aspect={}, preset={}, native_pool={native_pool})",
+        "boot: {} -> {} (aspect={}, preset={}, native_pool={native_pool})",
         if use_vi_ultrawide { "VI-Ultrawide mode" } else { "stock 16:9 mode" },
+        if sized { format!("{rx}x{ry}") } else { "the title's modes".to_owned() },
         config::aspect_ratio_name(aspect_idx),
-        display::res_name(res_preset)
+        config::output_res_name(res_preset)
     ));
     let _ = BOOT_STATE.set(BootAppliedState {
-        upscaler: if (ups == 2 || ups == 3) && !fsr_active { 0 } else { ups },
+        upscaler: booted_upscaler(ups, fsr_active),
+        fsr_missing: !fsr_files,
         quality: qual,
         aspect: aspect_idx,
         res_preset,
         rx,
         ry,
+        sized,
         aspect_override,
         use_vi_ultrawide,
+        hud_scale: config::hud_scale(),
         native_pool,
     });
 }
@@ -178,15 +195,41 @@ pub fn install(image_base: usize, data_dir: &Path) {
     let _ = START_TIME.set(Instant::now());
     let _ = DATA_DIR.set(data_dir.to_path_buf());
     config::load();
-    engine::sync_gpu_pacing();
-    if config::ini_path().exists() {
-        engine::mark_engine_dirty();
-    }
+    engine::mark_engine_dirty(config::overrides());
     log(&format!(
         "pengvin-menu native (PengVIn fast) installing at image_base={image_base:#x}; data_dir={} ({})",
         data_dir.display(),
         config::summary()
     ));
     hook::install_at(image_base);
-    display::apply_saved_on_boot();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpu_caps::UpscalerBackend as B;
+
+    #[test]
+    fn the_backend_a_boot_records_renders_at_the_scale_that_runs() {
+        let cases = [
+            ("FSR 4 without its files", B::Fsr4, false, B::Native),
+            ("FSR 3 without its files", B::Fsr3, false, B::Native),
+            ("FSR 4 running", B::Fsr4, true, B::Fsr4),
+            ("the title's own", B::BuiltIn, false, B::BuiltIn),
+        ];
+        for (name, ups, fsr_active, want) in cases {
+            let booted = booted_upscaler(ups as i32, fsr_active);
+            assert_eq!(booted, want as i32, "case {name}");
+            for quality in 0..6 {
+                // Without FSR the menu's scale is what runs; the recorded backend must give that scale too.
+                if !fsr_active {
+                    assert_eq!(
+                        ultrawide::internal_scale(booted, quality),
+                        ultrawide::internal_scale(ups as i32, quality),
+                        "case {name}, quality {quality}"
+                    );
+                }
+            }
+        }
+    }
 }

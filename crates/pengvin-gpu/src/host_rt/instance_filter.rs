@@ -275,105 +275,41 @@ mod tests {
         assert_eq!(check_transform_3x4(&neg_zero), Ok(1.0));
     }
 
-    #[test]
-    fn accepts_uniform_non_uniform_shear_tiny_and_large_valid_scales() {
-        let uniform = [
-            [2.5, 0.0, 0.0, 0.0],
-            [0.0, 2.5, 0.0, 0.0],
-            [0.0, 0.0, 2.5, 0.0],
-        ];
-        assert_eq!(check_transform_3x4(&uniform), Ok(15.625));
+    fn scale(x: f32, y: f32, z: f32) -> [[f32; 4]; 3] {
+        [[x, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, z, 0.0]]
+    }
 
-        let non_uniform_shear = [
+    #[test]
+    fn valid_scales_survive_intermediate_underflow_and_overflow() {
+        let shear = [
             [2.0, 1.5, -0.25, 3.0],
             [0.0, -3.0, 4.0, -7.0],
             [0.0, 0.0, 0.5, 11.0],
         ];
-        assert_eq!(check_transform_3x4(&non_uniform_shear), Ok(-3.0));
-
-        let tiny_1e15 = [
-            [1e-15, 0.0, 0.0, 1.0],
-            [0.0, 1e-15, 0.0, 2.0],
-            [0.0, 0.0, 1e-15, 3.0],
-        ];
-        let det_1e15 = check_transform_3x4(&tiny_1e15).expect("1e-15 scale must be valid");
-        assert!(det_1e15 > 0.0 && det_1e15.is_finite());
-
-        let tiny_1e20 = [
-            [1e-20, 0.0, 0.0, 0.0],
-            [0.0, 1e-20, 0.0, 0.0],
-            [0.0, 0.0, 1e-20, 0.0],
-        ];
-        assert_eq!((1e-20f32 * 1e-20f32) * 1e-20f32, 0.0);
-        assert!(is_valid_transform_3x4(&tiny_1e20));
-
-        let sub = f32::from_bits(1);
-        let subnormal_diag = [
-            [sub, 0.0, 0.0, 0.0],
-            [0.0, sub, 0.0, 0.0],
-            [0.0, 0.0, sub, 0.0],
-        ];
-        assert!(is_valid_transform_3x4(&subnormal_diag));
-
-        let large_1e6 = [
-            [1e6, 0.0, 0.0, 0.0],
-            [0.0, 1e6, 0.0, 0.0],
-            [0.0, 0.0, 1e6, 0.0],
-        ];
-        assert_eq!(check_transform_3x4(&large_1e6), Ok(1e18));
-
-        let large_1e12 = [
-            [1e12, 0.0, 0.0, 0.0],
-            [0.0, 1e12, 0.0, 0.0],
-            [0.0, 0.0, 1e12, 0.0],
-        ];
-        assert!(is_valid_transform_3x4(&large_1e12));
-
-        let mixed_scale = [
-            [1e20, 0.0, 0.0, 0.0],
-            [0.0, 1e20, 0.0, 0.0],
-            [0.0, 0.0, 1e-30, 0.0],
-        ];
-        let det_mixed = check_transform_3x4(&mixed_scale).expect("mixed scale det=1e10 is valid");
-        assert!((det_mixed - 1e10).abs() / 1e10 < 1e-5);
+        assert_eq!(check_transform_3x4(&shear), Ok(-3.0));
+        assert_eq!(check_transform_3x4(&scale(2.5, 2.5, 2.5)), Ok(15.625));
+        assert_eq!(check_transform_3x4(&scale(1e6, 1e6, 1e6)), Ok(1e18));
+        for s in [f32::from_bits(1), 1e-20, 1e-15, 1e12] {
+            let det = check_transform_3x4(&scale(s, s, s)).unwrap();
+            assert!(det > 0.0 && det.is_finite(), "scale {s}");
+        }
+        let mixed = check_transform_3x4(&scale(1e20, 1e20, 1e-30)).unwrap();
+        assert!((mixed - 1e10).abs() / 1e10 < 1e-5);
     }
 
     #[test]
-    fn rejects_all_zero_zero_rows_zero_columns_and_dependent_rows() {
-        let zeros = [[0.0; 4]; 3];
-        assert_eq!(
-            check_transform_3x4(&zeros),
-            Err(TransformViolation::Singular)
-        );
-        assert!(!is_valid_transform_3x4(&zeros));
-
-        for zero_row in 0..3 {
+    fn zero_or_dependent_axes_are_singular_even_with_translation() {
+        let singular = |m| {
+            assert_eq!(check_transform_3x4(&m), Err(TransformViolation::Singular), "{m:?}");
+        };
+        singular([[0.0; 4]; 3]);
+        for axis in 0..3 {
             let mut m = IDENTITY_TRANSFORM_3X4;
-            m[0][3] = 10.0;
-            m[1][3] = 20.0;
-            m[2][3] = 30.0;
-            m[zero_row][0] = 0.0;
-            m[zero_row][1] = 0.0;
-            m[zero_row][2] = 0.0;
-            assert_eq!(
-                check_transform_3x4(&m),
-                Err(TransformViolation::Singular),
-                "zero row {zero_row}"
-            );
+            m[axis][axis] = 0.0;
+            singular(m);
+            m[axis][3] = 10.0;
+            singular(m);
         }
-
-        for zero_col in 0..3 {
-            let mut m = IDENTITY_TRANSFORM_3X4;
-            for row in &mut m {
-                row[zero_col] = 0.0;
-            }
-            assert_eq!(
-                check_transform_3x4(&m),
-                Err(TransformViolation::Singular),
-                "zero col {zero_col}"
-            );
-        }
-
         for (src, dst) in [(0, 1), (0, 2), (1, 2)] {
             let mut m = [
                 [1.0, 2.0, 3.0, 4.0],
@@ -381,42 +317,18 @@ mod tests {
                 [9.0, 10.0, 12.0, 13.0],
             ];
             m[dst] = m[src];
-            assert_eq!(
-                check_transform_3x4(&m),
-                Err(TransformViolation::Singular),
-                "duplicate rows {src} and {dst}"
-            );
+            singular(m);
         }
-
-        let rank1 = [
+        singular([
             [1.0, -2.0, 4.0, 0.5],
             [2.0, -4.0, 8.0, 1.5],
             [-3.0, 6.0, -12.0, 2.5],
-        ];
-        assert_eq!(
-            check_transform_3x4(&rank1),
-            Err(TransformViolation::Singular)
-        );
-
-        let rank2 = [
-            [1.0, 2.0, 3.0, 100.0],
-            [4.0, 5.0, 6.0, 200.0],
-            [7.0, 8.0, 9.0, 300.0],
-        ];
-        assert_eq!(
-            check_transform_3x4(&rank2),
-            Err(TransformViolation::Singular)
-        );
-
-        let rank2_sum = [
+        ]);
+        singular([
             [1.5, -2.25, 4.0, 0.0],
             [-0.5, 0.75, -1.25, 0.0],
             [1.0, -1.5, 2.75, 0.0],
-        ];
-        assert_eq!(
-            check_transform_3x4(&rank2_sum),
-            Err(TransformViolation::Singular)
-        );
+        ]);
     }
 
     #[test]
@@ -453,45 +365,14 @@ mod tests {
 
     #[test]
     fn rejects_overflow_to_inf_determinant() {
-        let pos_overflow = [
-            [1e20, 0.0, 0.0, 0.0],
-            [0.0, 1e20, 0.0, 0.0],
-            [0.0, 0.0, 1e20, 0.0],
-        ];
-        assert_eq!(
-            check_transform_3x4(&pos_overflow),
-            Err(TransformViolation::OverflowingDeterminant)
-        );
-
-        let neg_overflow = [
-            [-1e20, 0.0, 0.0, 0.0],
-            [0.0, 1e20, 0.0, 0.0],
-            [0.0, 0.0, 1e20, 0.0],
-        ];
-        assert_eq!(
-            check_transform_3x4(&neg_overflow),
-            Err(TransformViolation::OverflowingDeterminant)
-        );
-
-        let max_diag = [
-            [f32::MAX, 0.0, 0.0, 0.0],
-            [0.0, f32::MAX, 0.0, 0.0],
-            [0.0, 0.0, f32::MAX, 0.0],
-        ];
-        assert_eq!(
-            check_transform_3x4(&max_diag),
-            Err(TransformViolation::OverflowingDeterminant)
-        );
-
-        let non_diag_overflow = [
-            [0.0, 1e20, 0.0, 0.0],
-            [0.0, 0.0, 1e20, 0.0],
-            [1e20, 0.0, 0.0, 0.0],
-        ];
-        assert_eq!(
-            check_transform_3x4(&non_diag_overflow),
-            Err(TransformViolation::OverflowingDeterminant)
-        );
+        for m in [
+            scale(1e20, 1e20, 1e20),
+            scale(-1e20, 1e20, 1e20),
+            scale(f32::MAX, f32::MAX, f32::MAX),
+            [[0.0, 1e20, 0.0, 0.0], [0.0, 0.0, 1e20, 0.0], [1e20, 0.0, 0.0, 0.0]],
+        ] {
+            assert_eq!(check_transform_3x4(&m), Err(TransformViolation::OverflowingDeterminant), "{m:?}");
+        }
     }
 
     #[test]
@@ -519,68 +400,20 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_instance_applies_889_inactive_rule_and_is_idempotent() {
-        let mut placeholder = make_instance(
-            [[0.0; 4]; 3],
-            0x0012_3456,
-            0x40,
-            0x0300_0078,
-            0xffff_8001_c4b1_c600,
-        );
-        assert_eq!(
-            sanitize_instance(&mut placeholder),
-            Some(TransformViolation::Singular)
-        );
-        assert_eq!(
-            matrix_bits(&placeholder.transform.matrix),
-            matrix_bits(&IDENTITY_TRANSFORM_3X4)
-        );
-        assert_eq!(
-            placeholder.instanceCustomIndexAndMask >> 24,
-            0,
-            "mask must be 0"
-        );
-        assert_eq!(
-            placeholder.instanceCustomIndexAndMask & INSTANCE_CUSTOM_INDEX_MASK,
-            0x0012_3456,
-            "instanceCustomIndex must be preserved"
-        );
-        assert_eq!(
-            placeholder.instanceShaderBindingTableRecordOffsetAndFlags, 0x0300_0078,
-            "SBT offset and flags must be preserved"
-        );
-        assert_eq!(placeholder.accelerationStructureReference, 0);
-
-        let after_first = placeholder;
-        assert_eq!(sanitize_instance(&mut placeholder), None);
-        assert_eq!(
-            matrix_bits(&placeholder.transform.matrix),
-            matrix_bits(&after_first.transform.matrix)
-        );
-        assert_eq!(
-            placeholder.instanceCustomIndexAndMask,
-            after_first.instanceCustomIndexAndMask
-        );
-        assert_eq!(
-            placeholder.instanceShaderBindingTableRecordOffsetAndFlags,
-            after_first.instanceShaderBindingTableRecordOffsetAndFlags
-        );
-        assert_eq!(
-            placeholder.accelerationStructureReference,
-            after_first.accelerationStructureReference
-        );
-
-        let mut already_masked_bad = make_instance([[0.0; 4]; 3], 0x0000_0055, 0, 0x01, 0);
-        assert_eq!(
-            sanitize_instance(&mut already_masked_bad),
-            Some(TransformViolation::Singular)
-        );
-        assert_eq!(
-            matrix_bits(&already_masked_bad.transform.matrix),
-            matrix_bits(&IDENTITY_TRANSFORM_3X4)
-        );
-        assert_eq!(already_masked_bad.instanceCustomIndexAndMask, 0x0000_0055);
-        assert_eq!(already_masked_bad.accelerationStructureReference, 0);
+    fn sanitizing_a_placeholder_preserves_its_index_and_flags_and_is_idempotent() {
+        for (index, mask, flags, blas) in [
+            (0x0012_3456, 0x40, 0x0300_0078, 0xffff_8001_c4b1_c600),
+            (0x55, 0, 0x01, 0),
+        ] {
+            let mut instance = make_instance([[0.0; 4]; 3], index, mask, flags, blas);
+            for expected in [Some(TransformViolation::Singular), None] {
+                assert_eq!(sanitize_instance(&mut instance), expected);
+                assert_eq!(matrix_bits(&instance.transform.matrix), matrix_bits(&IDENTITY_TRANSFORM_3X4));
+                assert_eq!(instance.instanceCustomIndexAndMask, index);
+                assert_eq!(instance.instanceShaderBindingTableRecordOffsetAndFlags, flags);
+                assert_eq!(instance.accelerationStructureReference, 0);
+            }
+        }
 
         let valid_matrix = [
             [1.0, 0.0, 0.0, -42.5],
@@ -616,17 +449,7 @@ mod tests {
         let mut nan_m = IDENTITY_TRANSFORM_3X4;
         nan_m[0][3] = f32::NAN;
         let non_finite = make_instance(nan_m, 3, 0x80, 0x30, 0x3000);
-        let overflow = make_instance(
-            [
-                [1e20, 0.0, 0.0, 0.0],
-                [0.0, 1e20, 0.0, 0.0],
-                [0.0, 0.0, 1e20, 0.0],
-            ],
-            4,
-            0x01,
-            0x40,
-            0x4000,
-        );
+        let overflow = make_instance(scale(1e20, 1e20, 1e20), 4, 0x01, 0x40, 0x4000);
         let valid_b = make_instance(
             [
                 [0.5, 0.0, 0.0, 9.0],

@@ -154,18 +154,6 @@ impl RayInput {
             pad1: 0,
         }
     }
-
-    pub fn is_vulkan_valid(&self) -> bool {
-        if self.active == 0 {
-            return false;
-        }
-        let finite = self.origin.iter().all(|v| v.is_finite())
-            && self.dir.iter().all(|v| v.is_finite())
-            && self.tmin.is_finite()
-            && self.tmax.is_finite();
-        let len_sq = dot3(self.dir, self.dir);
-        finite && len_sq > 0.0 && self.tmin >= 0.0 && self.tmax > self.tmin
-    }
 }
 
 #[derive(Clone)]
@@ -182,7 +170,6 @@ pub struct BlasSpec {
 pub struct ConsoleBvh4 {
     pub bytes: Vec<u8>,
     pub root_ptr: u32,
-    pub leaf_count: usize,
 }
 
 pub fn tri_bounds(tri: &[[f32; 3]; 3]) -> ([f32; 3], [f32; 3]) {
@@ -251,7 +238,6 @@ pub fn build_console_blas(blas: &BlasSpec) -> ConsoleBvh4 {
         }
     }
 
-    let leaf_count = items.len();
     fn build_node(bytes: &mut Vec<u8>, items: &mut [LeafItem]) -> (u32, ([f32; 3], [f32; 3])) {
         if items.len() == 1 {
             return (items[0].ptr, items[0].bounds);
@@ -340,7 +326,6 @@ pub fn build_console_blas(blas: &BlasSpec) -> ConsoleBvh4 {
     ConsoleBvh4 {
         bytes,
         root_ptr,
-        leaf_count,
     }
 }
 

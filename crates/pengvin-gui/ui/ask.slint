@@ -1,7 +1,7 @@
 // The title's text-entry dialog (`pengvin ask`, #1624): the title's own heading and description, a field
 // with its default text, and OK / Cancel. Enter accepts, Esc cancels; OK waits while the text is over the limit.
 // `count` is Rust's: characters, as the title's side cuts them, not Slint's grapheme clusters.
-import { Ink, Action, ActionKind, TextField } from "kit.slint";
+import { Ink, Action, ActionKind, TextField, SectionTitle, Caption } from "kit.slint";
 
 export component AskWindow inherits Window {
     in property <string> heading;
@@ -26,20 +26,20 @@ export component AskWindow inherits Window {
             reject
         }
         VerticalLayout {
-            padding: 24px; spacing: 14px; alignment: start;
-            if root.heading != "": Text { text: root.heading; color: Ink.text; font-size: 18px; font-weight: 700; wrap: word-wrap; }
-            if root.description != "": Text { text: root.description; color: Ink.muted; font-size: 15px; wrap: word-wrap; }
+            padding: Ink.space-5; spacing: Ink.space-3; alignment: start;
+            if root.heading != "": SectionTitle { text: root.heading; wrap: word-wrap; overflow: clip; }
+            if root.description != "": Caption { text: root.description; font-size: Ink.body-size; }
             field := TextField {
                 text <=> root.text;
                 error: !root.fits;
                 accepted(typed) => { if root.fits { root.ok(typed); } }
             }
             HorizontalLayout {
-                spacing: 10px;
+                spacing: Ink.space-2; padding-top: Ink.space-2;
                 Text {
                     text: root.count(root.text) + " / " + root.max-length;
                     color: root.fits ? Ink.muted : Ink.warn-text;
-                    font-size: 13px; vertical-alignment: center; horizontal-stretch: 1;
+                    font-size: Ink.caption-size; vertical-alignment: center; horizontal-stretch: 1;
                 }
                 Action { label: "Cancel"; activate => { root.cancel(); } }
                 Action { label: "OK"; kind: ActionKind.primary; enabled: root.fits; activate => { root.ok(root.text); } }

@@ -9,6 +9,7 @@ static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 pub fn set_main_image(base: usize) {
     MAIN_IMAGE_BASE.store(base, Ordering::Release);
     crate::fly::start(base);
+    pengvin_loader::route::set_graphics_stamp(pengvin_gpu::upscaler::scene_stamp);
     pengvin_loader::route::set_counters(|| {
         (pengvin_gpu::presents(), pengvin_gpu::um::unshown_reaches())
     });

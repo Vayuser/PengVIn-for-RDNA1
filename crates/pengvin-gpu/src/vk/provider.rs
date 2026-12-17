@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::CStr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -112,6 +113,14 @@ impl Provider {
         }
     }
 
+    /// What `card_waits` would hand a submission without flushing the feed: the last bind and the last copy.
+    pub fn standing_waits(&self) -> Vec<(VkSemaphore, u64)> {
+        match self {
+            Self::Driver(_) => Vec::new(),
+            Self::Arena(memory) => memory.standing_waits(),
+        }
+    }
+
     pub(crate) fn pages_from(&self, pool: u64) -> Option<PagesFrom> {
         match self {
             Self::Driver(driver) => Some(PagesFrom {
@@ -153,6 +162,7 @@ impl Provider {
     pub fn claim(&self, at: u64, end: u64) {
         if let Self::Arena(memory) = self {
             memory.feed.claim(at, end);
+            memory.arena.invalidate_feed();
         }
     }
 
@@ -166,6 +176,7 @@ impl Provider {
     pub fn announce(&self, at: u64, end: u64) {
         if let Self::Arena(memory) = self {
             memory.feed.announce(at, end);
+            memory.arena.invalidate_feed();
         }
     }
 
@@ -269,7 +280,7 @@ impl<T> Default for Ranges<T> {
     }
 }
 
-impl<T: Copy> Ranges<T> {
+impl<T: Copy + Eq> Ranges<T> {
     fn over(&self, start: u64, end: u64) -> Vec<(u64, u64, T)> {
         let mut parts: Vec<(u64, u64, T)> = self
             .0
@@ -308,6 +319,24 @@ impl<T: Copy> Ranges<T> {
         self.0.insert(start, (end, shows));
     }
 
+    fn insert_coalesced(&mut self, mut start: u64, mut end: u64, shows: T) {
+        self.remove(start, end);
+        if let Some((&prev_from, &(prev_to, prev_shows))) = self.0.range(..start).next_back()
+            && prev_to == start
+            && prev_shows == shows
+        {
+            self.0.remove(&prev_from);
+            start = prev_from;
+        }
+        if let Some(&(next_to, next_shows)) = self.0.get(&end)
+            && next_shows == shows
+        {
+            self.0.remove(&end);
+            end = next_to;
+        }
+        self.0.insert(start, (end, shows));
+    }
+
     fn at(&self, addr: u64) -> Option<(u64, u64, T)> {
         let (&from, &(to, shows)) = self.0.range(..=addr).next_back()?;
         (to > addr).then_some((from, to, shows))
@@ -333,14 +362,139 @@ struct Ram {
 /// Lock order: taken after the title's side, with no other of ours held, so a submission reads it while a bind waits on the arena and lanes.
 #[derive(Default)]
 struct Shown {
+    cpu_generation: u64,
+    card_generation: u64,
     card: Ranges<Source>,
     /// The card memory each bound address is in, and that memory's offset less the address.
     pieces: Ranges<(VkDeviceMemory, u64)>,
     /// Bytes of the pieces bound after the bind that published `card` and `pieces`.
     piece_bytes: u64,
     stores: HashMap<Store, u64>,
-    /// A read through these ranges uses `pread` and never faults at a title address.
+    window: Option<PoolWindow>,
     pools: HashMap<u64, Pool>,
+}
+
+// Pool offsets only grow, even after free. Beyond this prefix reads fall back to pread.
+const POOL_WINDOW: usize = 1 << 40;
+
+struct PoolWindow {
+    base: usize,
+    reserved: usize,
+    mapped: u64,
+    backed: Vec<Cell<u64>>,
+}
+
+impl PoolWindow {
+    fn reserve() -> Option<Self> {
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                POOL_WINDOW,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if base == libc::MAP_FAILED {
+            return None;
+        }
+        if (base as usize) < pengvin_linux::mem::SPACE.end {
+            unsafe { libc::munmap(base, POOL_WINDOW) };
+            return None;
+        }
+        Some(Self {
+            base: base as usize,
+            reserved: POOL_WINDOW,
+            mapped: 0,
+            backed: Vec::new(),
+        })
+    }
+
+    fn extend(&mut self, pool: &Pool) {
+        let end = pool.start + pool.bytes;
+        if pool.start != self.mapped || end > POOL_WINDOW as u64 {
+            return;
+        }
+        let target = (self.base + pool.start as usize) as *mut _;
+        // SAFETY: make has grown the file through end. Only replace the next page-aligned
+        // part of our reservation, never a range already published to readers.
+        let result = unsafe {
+            libc::mmap(
+                target,
+                pool.bytes as usize,
+                libc::PROT_READ,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                pool.fd.as_raw_fd(),
+                pool.start as libc::off_t,
+            )
+        };
+        if result == target {
+            self.mapped = end;
+            self.backed.resize_with((end / PAGE).div_ceil(64) as usize, Default::default);
+            return;
+        }
+        pool_file_error("mmap", VK_ERROR_MEMORY_MAP_FAILED);
+        // MAP_FIXED may have removed the reservation before failing. Never replace
+        // a mapping another thread acquired in that gap.
+        let restored = unsafe {
+            libc::mmap(
+                target,
+                pool.bytes as usize,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE
+                    | libc::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        if restored != target {
+            // The kernel may have kept the old reservation. Release only the known tail
+            // and keep Drop away from the uncertain range.
+            if end < POOL_WINDOW as u64 {
+                unsafe { libc::munmap((self.base + end as usize) as *mut _, POOL_WINDOW - end as usize) };
+            }
+            self.reserved = pool.start as usize;
+        }
+    }
+
+    fn forget(&self, pool: &Pool) {
+        let mut page = pool.start / PAGE;
+        let end = (pool.start + pool.bytes).min(self.mapped) / PAGE;
+        while page < end {
+            let bits = &self.backed[(page / 64) as usize];
+            let count = (64 - page % 64).min(end - page);
+            let mask = (u64::MAX >> (64 - count)) << (page % 64);
+            bits.set(bits.get() & !mask);
+            page += count;
+        }
+    }
+
+    // Only free can punch holes. Cache positive probes until then.
+    fn backed(&self, start: u64) -> bool {
+        let page = start / PAGE;
+        let bits = &self.backed[(page / 64) as usize];
+        let bit = 1 << (page % 64);
+        if bits.get() & bit == 0 {
+            let at = (self.base + start as usize) as *mut _;
+            let mut resident = 0;
+            // SAFETY: this is one aligned page in the mapped prefix, so mincore writes one byte.
+            if unsafe { libc::mincore(at, PAGE as usize, &mut resident) } != 0 || resident & 1 == 0 {
+                return false;
+            }
+            bits.set(bits.get() | bit);
+        }
+        true
+    }
+}
+
+// Shown can outlive Ram through ArenaMemory's second Arc. Keep the mapping until its last reader.
+impl Drop for PoolWindow {
+    fn drop(&mut self) {
+        if self.reserved != 0 {
+            unsafe { libc::munmap(self.base as *mut _, self.reserved) };
+        }
+    }
 }
 
 fn view((at, end, source): (u64, u64, Source)) -> View {
@@ -352,7 +506,27 @@ fn view((at, end, source): (u64, u64, Source)) -> View {
     }
 }
 
+impl Shown {
+    fn update_card(&mut self, updates: &[(u64, u64, Option<Source>)]) {
+        for &(at, end, source) in updates {
+            match source {
+                Some(source) => self.card.insert(at, end, source),
+                None => self.card.remove(at, end),
+            }
+            self.card_generation += 1;
+        }
+    }
+}
+
 impl feed::Title for Shown {
+    fn cpu_generation(&self) -> Option<(u64, u64)> {
+        Some((self.cpu_generation, pengvin_linux::mem::Table::store_generation()))
+    }
+
+    fn card_generation(&self) -> Option<u64> {
+        Some(self.card_generation)
+    }
+
     /// Every row of the table's that maps a pool's pages, whatever its access: a page the CPU
     /// wrote before it lost its write access is listed all the same.
     fn cpu(&self) -> Vec<View> {
@@ -374,7 +548,19 @@ impl feed::Title for Shown {
     }
 
     fn card(&self, at: u64, end: u64) -> Vec<View> {
-        self.card.over(at, end).into_iter().map(view).collect()
+        let mut out: Vec<View> = Vec::new();
+        for entry in self.card.over(at, end) {
+            let next = view(entry);
+            match out.last_mut() {
+                Some(last)
+                    if last.end == next.at && last.pool == next.pool && last.delta == next.delta =>
+                {
+                    last.end = next.end;
+                }
+                _ => out.push(next),
+            }
+        }
+        out
     }
 
     fn read(&self, pool: u64, offset: u64, out: &mut [u8]) -> Result<bool, VkResult> {
@@ -403,6 +589,34 @@ impl feed::Title for Shown {
         .map(|()| true)
     }
 
+    fn read_changed(&self, pool: u64, offset: u64, out: &mut [u8]) -> Result<bool, VkResult> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let Some(made) = self.pools.get(&pool) else {
+            return Ok(false);
+        };
+        let start = made.file_range(offset, out.len())?;
+        let Some(window) = &self.window else {
+            return self.read(pool, offset, out);
+        };
+        if out.len() != PAGE as usize
+            || !aligned(start)
+            || start >= window.mapped
+            || !window.backed(start)
+        {
+            return self.read(pool, offset, out);
+        }
+        let src = (window.base + start as usize) as *const AtomicU64;
+        for (i, dst) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            // SAFETY: The held closure locks Shown for the read. Free punches holes under
+            // that same lock, and the mapped prefix never shrinks. Each aligned x86-64
+            // load samples both 4-byte words once while the title writes via another VMA.
+            let word = unsafe { (*src.add(i)).load(Ordering::Relaxed) };
+            dst.copy_from_slice(&word.to_ne_bytes());
+        }
+        Ok(true)
+    }
+
     fn write_pool(&self, pool: u64, offset: u64, bytes: &[u8]) -> Result<bool, VkResult> {
         let Some(pool) = self.pools.get(&pool) else {
             return Ok(false);
@@ -426,9 +640,54 @@ impl feed::Title for Shown {
         Ok(true)
     }
 
+    fn sparse_run(&self, pool: u64, offset: u64, end: u64) -> Option<(bool, u64)> {
+        let pool = self.pools.get(&pool)?;
+        if offset >= end || end > pool.bytes {
+            return Some((false, end));
+        }
+        let Ok(file_start) = libc::off_t::try_from(pool.start + offset) else {
+            return Some((false, end));
+        };
+        // SAFETY: `pool.fd` is an open memfd owned by `self.pools`; every other reader/writer on
+        // this fd uses positional `pread`/`pwrite` or `mmap`, so moving the fd's file offset with
+        // `lseek(SEEK_DATA/SEEK_HOLE)` while holding the `Shown` lock cannot race with them.
+        let found = unsafe { libc::lseek(pool.fd.as_raw_fd(), file_start, libc::SEEK_DATA) };
+        if found < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) {
+                return Some((true, end));
+            }
+            return Some((false, end));
+        }
+        let found = found as u64;
+        if found >= pool.start + end {
+            return Some((true, end));
+        }
+        let data_at = (found.saturating_sub(pool.start) & !(PAGE - 1)).clamp(offset, end);
+        if data_at > offset {
+            return Some((true, data_at));
+        }
+        // SAFETY: same as above (`pool.fd` is valid and all other accesses are positional/`mmap`).
+        let hole = unsafe { libc::lseek(pool.fd.as_raw_fd(), file_start, libc::SEEK_HOLE) };
+        if hole < 0 {
+            return Some((false, end));
+        }
+        let hole = hole as u64;
+        if hole >= pool.start + end {
+            return Some((false, end));
+        }
+        let min_end = offset.saturating_add(PAGE).min(end);
+        let hole_at = (hole.saturating_sub(pool.start) & !(PAGE - 1)).clamp(min_end, end);
+        Some((false, hole_at))
+    }
+
     fn piece_of(&self, page: u64) -> Option<(u64, u64)> {
         let (_, _, (memory, delta)) = self.pieces.at(page)?;
         Some((memory, page.wrapping_add(delta)))
+    }
+
+    fn piece_run(&self, page: u64) -> Option<(u64, u64, u64)> {
+        let (_, to, (memory, delta)) = self.pieces.at(page)?;
+        Some((to, memory, delta))
     }
 
     fn piece_bytes(&self) -> u64 {
@@ -503,7 +762,15 @@ impl Ram {
         };
         self.end = end as u64;
         self.made += 1;
-        self.told().pools.insert(self.made, made.clone());
+        let mut told = self.told();
+        if made.start == 0 {
+            told.window = PoolWindow::reserve();
+        }
+        if let Some(window) = &mut told.window {
+            window.extend(&made);
+        }
+        told.pools.insert(self.made, made.clone());
+        drop(told);
         self.pools.insert(self.made, made);
         *pool = self.made;
         VK_SUCCESS
@@ -512,7 +779,10 @@ impl Ram {
     /// A closed store's number may be reused: the last pool told of it is the one it stores.
     fn stored(&self, pool: u64, store: Store) {
         if self.pools.contains_key(&pool) {
-            self.told().stores.insert(store, pool);
+            let mut told = self.told();
+            if told.stores.insert(store, pool) != Some(pool) {
+                told.cpu_generation += 1;
+            }
         }
     }
 
@@ -581,8 +851,15 @@ impl Ram {
         if discard != 0 {
             return pool_file_error("fallocate(PUNCH_HOLE)", VK_ERROR_MEMORY_MAP_FAILED);
         }
+        if let Some(window) = &told.window {
+            window.forget(made);
+        }
         told.pools.remove(&pool);
+        let stores = told.stores.len();
         told.stores.retain(|_, named| *named != pool);
+        if told.stores.len() != stores {
+            told.cpu_generation += 1;
+        }
         drop(told);
         self.pools.remove(&pool);
         VK_SUCCESS
@@ -632,7 +909,9 @@ impl<C: Card, U: feed::Copies, W: feed::Watch> ArenaMemory<C, U, W> {
         let held = |then: &mut dyn FnMut(&dyn feed::Title)| {
             then(&*self.shown.lock().unwrap_or_else(|e| e.into_inner()))
         };
-        self.feed.card_wrote(at, bytes, &held)
+        let result = self.feed.card_wrote(at, bytes, &held);
+        self.arena.invalidate_feed();
+        result
     }
 
     fn card_waits(&self, lanes: feed::Lanes<'_>) -> Result<CardWaits, VkResult> {
@@ -653,6 +932,10 @@ impl<C: Card, U: feed::Copies, W: feed::Watch> ArenaMemory<C, U, W> {
             )),
             feed::Flushed::Wait(sem, val) => Ok(CardWaits::Wait(sem, val)),
         }
+    }
+
+    fn standing_waits(&self) -> Vec<(VkSemaphore, u64)> {
+        self.arena.wait().into_iter().chain(self.feed.wait()).collect()
     }
 }
 
@@ -809,15 +1092,7 @@ fn bind<C: Card>(
         }
         batch_undo = arena.apply_batch(&ops);
         if first.is_none() {
-            {
-                let mut told = shown.lock().unwrap_or_else(|e| e.into_inner());
-                for (at, end, source) in card_updates {
-                    match source {
-                        Some(source) => told.card.insert(at, end, source),
-                        None => told.card.remove(at, end),
-                    }
-                }
-            }
+            shown.lock().unwrap_or_else(|e| e.into_inner()).update_card(&card_updates);
             for change in extra_changes {
                 arena.invalidate(change);
             }
@@ -830,15 +1105,11 @@ fn bind<C: Card>(
     match arena.flush_with_commit(&give, &pools, &extra_changes, stopped, |binds, pieces| {
         let mut told = shown.lock().unwrap_or_else(|e| e.into_inner());
         told.piece_bytes = pieces;
-        for &(at, end, source) in &card_updates {
-            match source {
-                Some(source) => told.card.insert(at, end, source),
-                None => told.card.remove(at, end),
-            }
-        }
+        told.update_card(&card_updates);
         for bind in binds {
+            told.card_generation += 1;
             match bind.piece {
-                Some(piece) => told.pieces.insert(
+                Some(piece) => told.pieces.insert_coalesced(
                     bind.at,
                     bind.at + bind.size,
                     (piece.memory, piece.offset.wrapping_sub(bind.at)),
@@ -1019,7 +1290,7 @@ mod tests {
             Some(driver_pages()),
             Some(door_fd),
         );
-        Provider::Driver(driver.ok().expect("every entry point"))
+        Provider::Driver(driver.expect("every entry point"))
     }
 
     fn tag(
@@ -1252,6 +1523,28 @@ mod tests {
     }
 
     #[test]
+    fn changed_reads_follow_pool_growth_and_fall_back_beyond_the_window() {
+        use feed::Title;
+
+        let mut ram = Ram::default();
+        let first = pool(&mut ram, PAGE, PAGE);
+        let second = pool(&mut ram, PAGE, 2 * PAGE);
+        let beyond = pool(&mut ram, PAGE, POOL_WINDOW as u64);
+        let mut now = [0; PAGE as usize];
+        for (id, offset) in [(first, 0), (second, PAGE), (beyond, POOL_WINDOW as u64 - PAGE)] {
+            let bytes: [u8; PAGE as usize] =
+                std::array::from_fn(|i| (i as u8).wrapping_add(id as u8));
+            let shown = ram.told();
+            assert_eq!(shown.write_pool(id, offset, &bytes), Ok(true));
+            assert_eq!(shown.read_changed(id, offset, &mut now), Ok(true));
+            assert_eq!(now, bytes);
+        }
+        assert_eq!(ram.free(second, &mut 0), VK_SUCCESS);
+        assert_eq!(ram.told().read_changed(second, PAGE, &mut now), Ok(false));
+        assert_eq!(ram.told().window.as_ref().unwrap().backed[0].get(), 1);
+    }
+
+    #[test]
     fn arena_pool_count_can_exceed_the_process_descriptor_limit() {
         use feed::Title;
 
@@ -1309,12 +1602,12 @@ mod tests {
         let read = |at: usize| unsafe { (at as *const u64).read_volatile() };
         // SAFETY: the addresses just mapped.
         unsafe {
-            (at as *mut u64).write_volatile(0x6f6e_65);
-            ((at + K64) as *mut u64).write_volatile(0x7477_6f);
+            (at as *mut u64).write_volatile(0x006f_6e65);
+            ((at + K64) as *mut u64).write_volatile(0x0074_776f);
         }
-        assert_eq!((read(at), read(at + K64)), (0x6f6e_65, 0x7477_6f));
-        assert_eq!(read(window + first as usize), 0x6f6e_65);
-        assert_eq!(read(window + second as usize), 0x7477_6f);
+        assert_eq!((read(at), read(at + K64)), (0x006f_6e65, 0x0074_776f));
+        assert_eq!(read(window + first as usize), 0x006f_6e65);
+        assert_eq!(read(window + second as usize), 0x0074_776f);
         assert_eq!(read(window), 0, "another part of the first page");
         assert!(
             mem::close(store).is_err(),
@@ -1356,7 +1649,10 @@ mod tests {
             views.into_iter().filter(|view| view.pool == pool).collect()
         };
         assert!(ours(&ram).is_empty(), "a store the feed was not told of");
+        let before = ram.told().cpu_generation().unwrap();
         ram.stored(pool, store);
+        let mapped = ram.told().cpu_generation().unwrap();
+        assert_ne!(before.0, mapped.0);
         let at = at as u64;
         let view = View {
             at,
@@ -1376,6 +1672,7 @@ mod tests {
         );
         assert_eq!(ram.told().read(pool + 1, 0, &mut bytes), Ok(false));
         mem::unmap(at as usize, K64 as usize).expect("unmapped");
+        assert_ne!(mapped.1, ram.told().cpu_generation().unwrap().1);
         assert!(ours(&ram).is_empty(), "an unmapped view");
         mem::close(store).expect("closed");
         mem::release(at as usize).expect("released");
@@ -1449,6 +1746,37 @@ mod tests {
             let freed = self.ram.lock().unwrap().free(self.pool, &mut bound);
             (freed, bound)
         }
+    }
+
+    #[test]
+    fn the_feed_resolves_both_pager_windows_until_their_views_are_removed() {
+        use feed::Title;
+        let door = Door::new();
+        let twin = AT + 8 * CARD_PAGE;
+        assert_eq!(door.bind(&[door.page(0, AT), door.page(0, twin)]), Ok(()));
+        let card_at = |at| door.ram.lock().unwrap().told().card(at, at + CARD_PAGE);
+        for at in [AT, twin] {
+            assert_eq!(
+                card_at(at),
+                [View {
+                    at,
+                    end: at + CARD_PAGE,
+                    pool: door.pool,
+                    delta: 0u64.wrapping_sub(at),
+                }]
+            );
+        }
+
+        assert_eq!(door.hide(twin), Ok(()));
+        assert!(card_at(twin).is_empty());
+        assert_eq!(door.free(), (FAILED, 0));
+        assert_eq!(door.hide(AT), Ok(()));
+        assert!(card_at(AT).is_empty());
+        assert_eq!(door.free(), (VK_SUCCESS, u32::MAX));
+
+        let next = pool(&mut door.ram.lock().unwrap(), CARD_PAGE, CARD_PAGE);
+        assert_eq!(door.bind(&[pages(AT, CARD_PAGE, next, 0)]), Ok(()));
+        assert_eq!(card_at(AT)[0].pool, next);
     }
 
     #[test]
@@ -1787,9 +2115,14 @@ mod tests {
             &mut self,
             staged: &[u8],
             regions: &[feed::Region],
+            zeros: &[(u64, u64)],
             _: &[(VkSemaphore, u64)],
             _: u64,
         ) -> Result<feed::SendResult, VkResult> {
+            for &(dst, len) in zeros {
+                let at = (dst - AT) as usize;
+                self.0.borrow_mut()[at..at + len as usize].fill(0);
+            }
             for region in regions {
                 let from = region.from as usize;
                 let at = (region.at - AT) as usize;
@@ -1801,9 +2134,60 @@ mod tests {
     }
     struct Unwatched;
     impl feed::Watch for Unwatched {
-        fn written(&mut self, _: u64, _: u64) -> feed::Written {
+        fn written(&mut self, _: &mut feed::WatchRun) -> feed::Written {
             feed::Written::All
         }
+    }
+
+    #[test]
+    fn feed_reads_leave_holes_sparse_even_when_the_watch_lists_them() {
+        use feed::Title;
+        use std::os::unix::fs::MetadataExt;
+
+        let mut ram = Ram::default();
+        let id = pool(&mut ram, PAGE, 2 * PAGE);
+        let file = std::fs::File::from(ram.pools[&id].fd.try_clone().unwrap());
+        let source = Source {
+            pool: id,
+            delta: AT.wrapping_neg(),
+        };
+        let cpu = ram.told().cpu_generation().unwrap().0;
+        ram.told().update_card(&[(AT, AT + PAGE, Some(source))]);
+        assert_eq!(ram.told().cpu_generation().unwrap().0, cpu);
+        let uploads = Uploads(std::rc::Rc::new(RefCell::new(vec![0; PAGE as usize])));
+        let feed = Feed::new(uploads, Unwatched, CLOCK);
+        let flush = |changes: Vec<feed::Change>| {
+            feed.flush(
+                &|| (changes.clone(), None),
+                &|| Ok(vec![]),
+                &|then| then(&*ram.told()),
+            )
+            .unwrap();
+        };
+        flush(vec![feed::Change::Given(AT, PAGE)]);
+        feed.announce(AT, AT + PAGE);
+        flush(vec![]);
+        feed.claim(AT, AT + PAGE);
+        flush(vec![]);
+        assert_eq!(file.metadata().unwrap().blocks(), 0);
+
+        // The first scan can list every page committed before the watch began.
+        let mut now = [0; PAGE as usize];
+        let shown = ram.told();
+        assert_eq!(shown.read_changed(id, 0, &mut now), Ok(true));
+        assert_eq!(file.metadata().unwrap().blocks(), 0);
+        for value in [7, 9] {
+            assert_eq!(shown.write_pool(id, 0, &[value]), Ok(true));
+            assert_eq!(shown.read_changed(id, 0, &mut now), Ok(true));
+            assert_eq!(now[0], value);
+        }
+        assert_eq!(shown.window.as_ref().unwrap().backed[0].get(), 1);
+
+        // A mapped read starting in the cached page would fault in the next hole.
+        let blocks = file.metadata().unwrap().blocks();
+        assert_eq!(shown.read_changed(id, 8, &mut now), Ok(true));
+        assert!(now.iter().all(|&b| b == 0));
+        assert_eq!(file.metadata().unwrap().blocks(), blocks);
     }
 
     #[test]
@@ -2045,11 +2429,13 @@ mod tests {
             &mut self,
             _: &[u8],
             regions: &[feed::Region],
+            zeros: &[(u64, u64)],
             _: &[(VkSemaphore, u64)],
             _: u64,
         ) -> Result<feed::SendResult, VkResult> {
             let mut sent = self.0.borrow_mut();
             sent.extend(regions.iter().map(|region| (region.at, region.len)));
+            sent.extend_from_slice(zeros);
             Ok(feed::SendResult::Ok)
         }
     }
@@ -2071,6 +2457,33 @@ mod tests {
 
     fn fed(memory: &SentMemory) {
         memory.card_waits(&|| Ok(Vec::new())).unwrap();
+    }
+
+    #[test]
+    fn standing_waits_name_the_last_bind_and_copy_without_sending_or_taking_changes() {
+        let (memory, sent) = sent_memory();
+        let one = pool(&mut memory.ram(), PAGE, CARD_PAGE);
+        let two = pool(&mut memory.ram(), PAGE, CARD_PAGE);
+        let other = AT + 4 * CARD_PAGE;
+        assert!(memory.standing_waits().is_empty());
+
+        give(&memory, &[pages(AT, CARD_PAGE, one, 0)]);
+        let bound = memory.arena.wait().expect("the bind has a point");
+        assert_eq!(memory.standing_waits(), [bound]);
+        assert!(sent.borrow().is_empty(), "standing waits sent a copy");
+
+        let CardWaits::Ready(waits) = memory.card_waits(&|| Ok(Vec::new())).unwrap() else {
+            panic!("ring unexpectedly full");
+        };
+        assert_eq!(*sent.borrow(), [(AT, CARD_PAGE)]);
+        assert_eq!(memory.standing_waits(), waits);
+
+        give(&memory, &[pages(other, CARD_PAGE, two, 0)]);
+        let rebound = memory.arena.wait().expect("the bind has a point");
+        assert_ne!(rebound, bound);
+        assert_eq!(memory.standing_waits(), [rebound, waits[1]]);
+        fed(&memory);
+        assert_eq!(*sent.borrow(), [(AT, CARD_PAGE), (other, CARD_PAGE)]);
     }
 
     #[test]
@@ -2383,6 +2796,93 @@ mod tests {
         unsafe {
             memory.feed.destroy();
             memory.arena.destroy();
+        }
+    }
+
+    #[test]
+    fn ranges_coalesce_adjacent_equal_entries_and_split_on_removal() {
+        let mut ranges = Ranges::default();
+        let a = Source { pool: 1, delta: 0 };
+        let b = Source { pool: 2, delta: 0 };
+        ranges.insert_coalesced(0, PAGE, a);
+        ranges.insert_coalesced(2 * PAGE, 3 * PAGE, a);
+        ranges.insert_coalesced(PAGE, 2 * PAGE, a);
+        assert_eq!(ranges.over(0, 4 * PAGE), vec![(0, 3 * PAGE, a)]);
+        assert_eq!(ranges.0.len(), 1);
+
+        ranges.insert_coalesced(3 * PAGE, 4 * PAGE, b);
+        assert_eq!(ranges.0.len(), 2);
+
+        ranges.remove(PAGE, 2 * PAGE);
+        assert_eq!(
+            ranges.over(0, 4 * PAGE),
+            vec![(0, PAGE, a), (2 * PAGE, 3 * PAGE, a), (3 * PAGE, 4 * PAGE, b)]
+        );
+    }
+
+    #[test]
+    fn adjacent_sub_grain_binds_keep_bound_count_while_coalescing_feed_views() {
+        let door = Door::new();
+        door.bind(&[
+            pages(AT, PAGE, door.pool, 0),
+            pages(AT + PAGE, PAGE, door.pool, PAGE),
+        ])
+        .unwrap();
+        let mut page_info = [VkUnifiedMemoryPagePENGVIN::default()];
+        assert_eq!(
+            door.ram.lock().unwrap().pages(door.pool, 0, &mut page_info),
+            VK_SUCCESS
+        );
+        assert_eq!(
+            page_info[0].bound, 2,
+            "Ram::pages must count both bind entries in the same grain"
+        );
+        let views = feed::Title::card(&*door.ram.lock().unwrap().told(), AT, AT + CARD_PAGE);
+        assert_eq!(
+            views,
+            vec![View {
+                at: AT,
+                end: AT + 2 * PAGE,
+                pool: door.pool,
+                delta: 0u64.wrapping_sub(AT),
+            }],
+            "Title::card coalesces adjacent equal-source entries"
+        );
+    }
+
+    #[test]
+    fn shown_sparse_run_skips_memfd_holes_and_bounds_written_data_runs() {
+        let mut ram = Ram::default();
+        let mut pool = 0;
+        assert_eq!(ram.make(PAGE, 10 * PAGE, &mut pool), VK_SUCCESS);
+        {
+            let told = ram.told();
+            assert_eq!(
+                feed::Title::sparse_run(&*told, pool, 0, 10 * PAGE),
+                Some((true, 10 * PAGE))
+            );
+            assert_eq!(
+                feed::Title::write_pool(&*told, pool, 5 * PAGE + 12, &[0xAB, 0xCD]),
+                Ok(true)
+            );
+            assert_eq!(
+                feed::Title::sparse_run(&*told, pool, 0, 10 * PAGE),
+                Some((true, 5 * PAGE))
+            );
+            assert_eq!(
+                feed::Title::sparse_run(&*told, pool, 5 * PAGE, 10 * PAGE),
+                Some((false, 6 * PAGE))
+            );
+            // Sub-page end must not panic in clamp.
+            assert_eq!(
+                feed::Title::sparse_run(&*told, pool, 5 * PAGE, 5 * PAGE + 100),
+                Some((false, 5 * PAGE + 100))
+            );
+            assert_eq!(
+                feed::Title::sparse_run(&*told, pool, 6 * PAGE, 10 * PAGE),
+                Some((true, 10 * PAGE))
+            );
+            assert_eq!(feed::Title::sparse_run(&*told, pool + 99, 0, PAGE), None);
         }
     }
 }

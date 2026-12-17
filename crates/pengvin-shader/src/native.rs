@@ -292,9 +292,9 @@ pub struct ExportFormats {
 pub fn export_slots(col: u32, mask: u32) -> [Option<u8>; 8] {
     let mut slots = [None; 8];
     let mut free = (0..8u8).filter(|k| mask >> (4 * k) & 0xf != 0);
-    for k in 0..8 {
+    for (k, slot) in slots.iter_mut().enumerate() {
         if col >> (4 * k) & 0xf != 0 {
-            slots[k] = free.next();
+            *slot = free.next();
         }
     }
     slots
@@ -1177,9 +1177,27 @@ pub const PS_INPUT_FP16: u32 = 1 << 19;
 pub const PS_INPUT_ATTR1_VALID: u32 = 1 << 25;
 
 pub fn interpolation_matches(code: &[u8], cntl: &[u32], in_control: u32, wave64: bool) -> Result<(), ShaderError> {
+    checked_interpolation(code, cntl, in_control, wave64).map(drop)
+}
+
+pub(crate) struct PixelInputs {
+    pub instructions: Vec<crate::gfx10::Instruction>,
+    pub repeated: bool,
+    pub mixed: bool,
+}
+
+pub(crate) fn checked_interpolation(
+    code: &[u8],
+    cntl: &[u32],
+    in_control: u32,
+    wave64: bool,
+) -> Result<PixelInputs, ShaderError> {
     use crate::gfx10::{Fields, Operand};
     let insts = crate::gfx10::decode(code)
-        .ok().ok_or(Malformed("0x1c8 pixel shader code that does not decode"))?;
+        .map_err(|_| Malformed("0x1c8 pixel shader code that does not decode"))?;
+    let mut first = 0u64;
+    let mut moves = 0u64;
+    let mut repeated = false;
     for i in &insts {
         let Some(name) = i.name().filter(|n| n.starts_with("v_interp_")) else {
             continue;
@@ -1213,13 +1231,22 @@ pub fn interpolation_matches(code: &[u8], cntl: &[u32], in_control: u32, wave64:
             "v_interp_mov_f32" => src == Some(Operand::Const(2)),
             _ => false,
         };
+        let bit = 1u64 << index;
+        match name {
+            "v_interp_p1ll_f16" | "v_interp_p1_f32" => {
+                repeated |= first & bit != 0;
+                first |= bit;
+            }
+            "v_interp_mov_f32" if !fp16 => moves |= bit,
+            _ => {}
+        }
         if !known {
             return Err(refused(
                 "a 0x1c8 pixel shader interpolation its input's SPI_PS_INPUT_CNTL mode does not give",
             ));
         }
     }
-    Ok(())
+    Ok(PixelInputs { instructions: insts, repeated, mixed: moves & first != 0 })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

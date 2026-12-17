@@ -13,7 +13,19 @@
 # [display]
 # output = "monitor"             # render size: "monitor" or WIDTHxHEIGHT like "2560x1440"; default: unset
 # fullscreen = true              # default: false
-# fsr4 = "quality"               # "off", "native", "ultra_quality", "quality", "balanced", "performance" or "ultra_performance"; default: "off"; needs AMD's DLLs: pengvin setup fsr4
+# upscaler = "fsr4"              # "title" (the title's own), "fsr4", "fsr3" or "off"; default: "title"; FSR needs AMD's DLLs: pengvin setup fsr4
+# upscaler_quality = "quality"   # "native", "ultra_quality", "quality", "balanced", "performance" or "ultra_performance"; default: "quality"
+# vignette = false               # false removes both the vignette and the screen colour gradient; default: true
+# depth_of_field = false         # blur outside the camera's focus; default: true; changes apply on the next launch
+# heat_haze = true               # keep the title's atmospheric distortion from hot air (default on, changes live)
+# perf_hud = "full"              # F3 cycles off, mini, fps, frame, full and ultra (mini: one line, no panel) and saves the level here; default: off; benchmark flights start in ultra
+# perf_hud_alpha = 0.9           # Panel opacity from 0 to 1; default: 0.9 in ultra, 1 in the other visible modes
+# perf_hud_background = 0.5      # The panel's background opacity from 0 to 1, times perf_hud_alpha; its figures keep perf_hud_alpha; default: 1
+# perf_hud_scale = 1.0           # Panel scale from 0.5 to 2, limited by the output size; default: 1
+# perf_hud_corner = "top_right"  # "top_left", "top_right", "bottom_left" or "bottom_right"; default: "top_left"
+#
+# The pause menu's PengVIn page also lets you adjust window mode, output size, frame rate, VSync,
+# the upscaler, graphics effects and the performance overlay. Changes are saved to the active profile.
 
 # [run]
-# precompile = "first"           # shaders compiled before the title starts: "first" (the ones it used on earlier runs), "all" or "off"; default: "first"
+# precompile = "all"             # shaders compiled before the title starts: "all", "first" (previously used shaders) or "off"; default: "all"

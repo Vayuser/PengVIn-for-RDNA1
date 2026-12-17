@@ -1,8 +1,9 @@
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::Layout;
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::{Arc, LazyLock, RwLock};
 
 use pengvin_formats::texture;
 
@@ -126,7 +127,13 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
     })
 }
 
-pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+const LAYOUTS_KEPT: usize = 8192;
+
+type Layouts = crate::d3d12x::slot_map::FastMap<(texture::Resource, texture::Pipes), Option<Arc<texture::Texture>>>;
+
+static LAYOUTS: LazyLock<RwLock<Layouts>> = LazyLock::new(|| RwLock::new(Layouts::default()));
+
+pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<Arc<texture::Texture>> {
     use texture::{Dimension, Resource};
     let dimension = match desc.dimension {
         2 => Dimension::Tex1d,
@@ -134,21 +141,27 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         TEXTURE_3D => Dimension::Tex3d,
         _ => return None,
     };
-    texture::Texture::of(
-        &Resource {
-            dimension,
-            width: u32::try_from(desc.width).ok()?,
-            height: desc.height,
-            depth_or_array: u32::from(desc.depth_or_array_size),
-            mips: u32::from(desc.mip_levels),
-            format: desc.format,
-            samples: desc.sample_count,
-            layout: desc.layout,
-            flags: desc.flags,
-        },
-        crate::console::current().pipes(),
-    )
-    .ok()
+    let resource = Resource {
+        dimension,
+        width: u32::try_from(desc.width).ok()?,
+        height: desc.height,
+        depth_or_array: u32::from(desc.depth_or_array_size),
+        mips: u32::from(desc.mip_levels),
+        format: desc.format,
+        samples: desc.sample_count,
+        layout: desc.layout,
+        flags: desc.flags,
+    };
+    let key = (resource, crate::console::current().pipes());
+    if let Some(known) = LAYOUTS.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return known.clone();
+    }
+    let made = texture::Texture::of(&key.0, key.1).ok().map(Arc::new);
+    let mut layouts = LAYOUTS.write().unwrap_or_else(|e| e.into_inner());
+    if layouts.len() >= LAYOUTS_KEPT {
+        layouts.clear();
+    }
+    layouts.entry(key).or_insert(made).clone()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -718,6 +731,7 @@ struct Resource {
     backing: Backing,
     clear: Option<[u32; 5]>,
     residency: u64,
+    _hud_usage: Option<crate::d3d12x::usage::Charge>,
 }
 
 impl Resource {
@@ -742,15 +756,13 @@ impl Drop for Resource {
             crate::um::unkeep(self.residency);
         }
         let va = self.data() as u64;
-        if self.desc.dimension == BUFFER {
-            if self.desc.width != 0 {
-                let held = match self.backing {
-                    Backing::Committed(_) => crate::host_rt::Held::Committed,
-                    Backing::Placed { .. } => crate::host_rt::Held::Placed,
-                    Backing::Address(_) => crate::host_rt::Held::Address,
-                };
-                crate::host_rt::buffer_destroyed(va, self.desc.width, held);
-            }
+        if self.desc.dimension == BUFFER && self.desc.width != 0 {
+            let held = match self.backing {
+                Backing::Committed(_) => crate::host_rt::Held::Committed,
+                Backing::Placed { .. } => crate::host_rt::Held::Placed,
+                Backing::Address(_) => crate::host_rt::Held::Address,
+            };
+            crate::host_rt::buffer_destroyed(va, self.desc.width, held);
         }
         crate::d3d12x::textures::destroyed(va, &self.desc);
     }
@@ -797,6 +809,7 @@ fn hand_out_resource(
         backing,
         clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
         residency: 0,
+        _hud_usage: None,
     });
     let acceleration = state & ACCELERATION_STRUCTURE_STATE != 0 || desc.flags & ACCELERATION_STRUCTURE_FLAG != 0;
     if desc.dimension == BUFFER && desc.width != 0 {
@@ -806,6 +819,9 @@ fn hand_out_resource(
         resource.residency = crate::um::keep(resource.data() as usize, desc.width as usize, crate::um::Keep::Card);
     }
     let info = footprint_with(&resource.desc, allow_host_rt_size(heap_flags));
+    resource._hud_usage = info.map(|info| {
+        crate::d3d12x::usage::Charge::resource(&desc, acceleration, info.size)
+    });
     crate::d3d12x::textures::created_with_size(
         resource.data() as u64,
         &resource.desc,
@@ -874,10 +890,17 @@ pub(crate) extern "win64" fn create_committed3(
     create_committed(this, heap, heap_flags, desc, COMMON, clear, iid, out)
 }
 
-/// A handle is an index plus one; a removed pool leaves `None`.
-static PAGE_POOLS: pengvin_probe::Mutex<Vec<Option<(u64, u32)>>> = pengvin_probe::Mutex::new(Vec::new());
+struct PagePools {
+    last: usize,
+    live: BTreeSet<usize>,
+}
 
-fn page_pools() -> pengvin_probe::MutexGuard<'static, Vec<Option<(u64, u32)>>> {
+static PAGE_POOLS: pengvin_probe::Mutex<PagePools> = pengvin_probe::Mutex::new(PagePools {
+    last: 0,
+    live: BTreeSet::new(),
+});
+
+fn page_pools() -> pengvin_probe::MutexGuard<'static, PagePools> {
     PAGE_POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -892,19 +915,21 @@ pub(crate) extern "win64" fn register_page_pool(
     }
     tracing::debug!(address = format_args!("{address:#x}"), pages, "page pool");
     let mut pools = page_pools();
-    pools.push(Some((address, pages)));
+    let Some(handle) = pools.last.checked_add(1) else {
+        return E_OUTOFMEMORY;
+    };
+    pools.last = handle;
+    pools.live.insert(handle);
     // SAFETY: checked non-null; the title passes room for a handle.
-    unsafe { out.write(pools.len()) };
+    unsafe { out.write(handle) };
     S_OK
 }
 
 pub(crate) extern "win64" fn unregister_page_pool(_: This, handle: usize) -> HRESULT {
-    match page_pools().get_mut(handle.wrapping_sub(1)) {
-        Some(pool @ Some(_)) => {
-            *pool = None;
-            S_OK
-        }
-        _ => E_INVALIDARG,
+    if page_pools().live.remove(&handle) {
+        S_OK
+    } else {
+        E_INVALIDARG
     }
 }
 

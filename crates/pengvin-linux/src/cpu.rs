@@ -66,6 +66,14 @@ impl CpuSet {
         out
     }
 
+    pub fn or(&self, other: &CpuSet) -> CpuSet {
+        let mut out = *self;
+        for (a, b) in out.bits.iter_mut().zip(other.bits) {
+            *a |= b;
+        }
+        out
+    }
+
     pub fn without(&self, other: &CpuSet) -> CpuSet {
         let mut out = *self;
         for (a, b) in out.bits.iter_mut().zip(other.bits) {
@@ -334,6 +342,7 @@ pub fn read(root: &Path) -> Topology {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
+    Domains { sim: usize, render: usize },
     Domain(usize),
     PerformanceCores,
     OneDomain,
@@ -342,7 +351,8 @@ pub enum Why {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Placement {
-    pub title: CpuSet,
+    pub sim: CpuSet,
+    pub render: CpuSet,
     pub workers: CpuSet,
     pub io_workers: usize,
     pub why: Why,
@@ -350,7 +360,11 @@ pub struct Placement {
 
 impl Placement {
     pub fn partitioned(&self) -> bool {
-        self.title != self.workers
+        self.sim != self.workers
+    }
+
+    pub fn all(&self) -> CpuSet {
+        self.sim.or(&self.render).or(&self.workers)
     }
 }
 
@@ -368,22 +382,11 @@ pub fn place(topology: &Topology, allowed: &CpuSet) -> Placement {
         some => some,
     };
     let whole = |why| Placement {
-        title: usable,
+        sim: usable,
+        render: usable,
         workers: usable,
         io_workers: io_count(topology, &usable),
         why,
-    };
-    let split = |title: CpuSet, why| {
-        let workers = usable.without(&title);
-        if title.len() < MIN_TITLE_CPUS || workers.len() < MIN_WORKER_CPUS {
-            return whole(Why::TooSmall);
-        }
-        Placement {
-            title,
-            workers,
-            io_workers: io_count(topology, &workers),
-            why,
-        }
     };
     let mut domains: Vec<(usize, CpuSet)> = Vec::new();
     for (i, d) in topology.l3.iter().enumerate() {
@@ -393,19 +396,35 @@ pub fn place(topology: &Topology, allowed: &CpuSet) -> Placement {
         }
     }
     if domains.len() >= 2 {
-        let best = domains
-            .iter()
-            .filter(|(_, cpus)| cpus.len() >= MIN_TITLE_CPUS)
-            .max_by_key(|(i, cpus)| {
-                (
-                    topology.l3[*i].size,
-                    cpus.len(),
-                    std::cmp::Reverse(cpus.first()),
-                )
-            });
-        return match best {
-            Some(&(i, cpus)) => split(cpus, Why::Domain(i)),
-            None => whole(Why::TooSmall),
+        let Some((sim_at, sim)) = largest(topology, &domains, None) else {
+            return whole(Why::TooSmall);
+        };
+        let rest = usable.without(&sim);
+        if rest.len() < MIN_WORKER_CPUS {
+            return whole(Why::TooSmall);
+        }
+        let Some((render_at, render)) = largest(topology, &domains, Some(sim_at)) else {
+            return Placement {
+                sim,
+                render: sim,
+                workers: rest,
+                io_workers: io_count(topology, &rest),
+                why: Why::Domain(sim_at),
+            };
+        };
+        let workers = match rest.without(&render) {
+            apart if apart.len() >= MIN_WORKER_CPUS => apart,
+            _ => rest,
+        };
+        return Placement {
+            sim,
+            render,
+            workers,
+            io_workers: io_count(topology, &workers),
+            why: Why::Domains {
+                sim: sim_at,
+                render: render_at,
+            },
         };
     }
     let performance = topology.of_kind(Kind::Performance).and(&usable);
@@ -415,7 +434,8 @@ pub fn place(topology: &Topology, allowed: &CpuSet) -> Placement {
             return whole(Why::TooSmall);
         }
         return Placement {
-            title: usable,
+            sim: usable,
+            render: usable,
             workers: efficiency,
             io_workers: io_count(topology, &efficiency),
             why: Why::PerformanceCores,
@@ -424,17 +444,38 @@ pub fn place(topology: &Topology, allowed: &CpuSet) -> Placement {
     whole(Why::OneDomain)
 }
 
+fn largest(
+    topology: &Topology,
+    domains: &[(usize, CpuSet)],
+    besides: Option<usize>,
+) -> Option<(usize, CpuSet)> {
+    domains
+        .iter()
+        .filter(|(i, cpus)| Some(*i) != besides && cpus.len() >= MIN_TITLE_CPUS)
+        .max_by_key(|(i, cpus)| {
+            (
+                topology.l3[*i].size,
+                cpus.len(),
+                std::cmp::Reverse(cpus.first()),
+            )
+        })
+        .copied()
+}
+
 pub fn allowed() -> CpuSet {
     crate::sys::affinity(0).map_or_else(|_| CpuSet::new(), CpuSet::from)
 }
 
+pub fn pin(tid: i32, cpus: &CpuSet) -> std::io::Result<()> {
+    crate::sys::set_affinity(tid, &cpus.bits)
+}
+
 pub fn pin_current(cpus: &CpuSet) -> std::io::Result<()> {
-    crate::sys::set_affinity(0, &cpus.bits)
+    pin(0, cpus)
 }
 
 pub fn unpin_current() -> std::io::Result<()> {
-    let placement = &host().1;
-    pin_current(&placement.title.iter().chain(placement.workers.iter()).collect())
+    pin_current(&host().1.all())
 }
 
 pub fn host() -> &'static (Topology, Placement) {

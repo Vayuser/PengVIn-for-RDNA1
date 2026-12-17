@@ -2,6 +2,8 @@
 use std::ptr;
 use std::sync::atomic::AtomicU32;
 
+use crate::clock::{self, Deadline};
+
 const FUTEX_WAIT_BITSET_PRIVATE: libc::c_int = libc::FUTEX_WAIT_BITSET | libc::FUTEX_PRIVATE_FLAG;
 const FUTEX_WAKE_PRIVATE: libc::c_int = libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG;
 const FUTEX_BITSET_MATCH_ANY: u32 = u32::MAX;
@@ -13,9 +15,14 @@ const FUTEX_WAITV_FLAGS: u32 = FUTEX_32 | libc::FUTEX_PRIVATE_FLAG as u32;
 pub(crate) const MAX_WORDS: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Woke {
+pub enum Woke {
+    /// A wake came.
+    Woken,
+    /// The word no longer held what was expected.
     Again,
     TimedOut,
+    /// A signal ended the wait.
+    Interrupted,
 }
 
 #[repr(C)]
@@ -39,21 +46,31 @@ fn errno() -> libc::c_int {
 }
 
 fn result(rc: libc::c_long) -> Woke {
-    if rc < 0 && errno() == libc::ETIMEDOUT {
-        Woke::TimedOut
-    } else {
-        Woke::Again
+    if rc >= 0 {
+        return Woke::Woken;
+    }
+    match errno() {
+        libc::ETIMEDOUT => Woke::TimedOut,
+        libc::EINTR => Woke::Interrupted,
+        _ => Woke::Again,
     }
 }
 
-pub(crate) fn wait(word: &AtomicU32, expected: u32, deadline: Option<&libc::timespec>) -> Woke {
-    let timeout = deadline.map_or(ptr::null(), |d| d as *const libc::timespec);
-    // SAFETY: `word` is a live aligned u32; `timeout` is null or a valid absolute timespec.
+/// Sleeps while `word` holds `expected`, until a [`wake`] or `deadline`.
+pub fn wait(word: &AtomicU32, expected: u32, deadline: Deadline) -> Woke {
+    let (on, at) = match deadline {
+        Deadline::Never => (0, None),
+        Deadline::Monotonic(at) => (0, Some(clock::timespec(at))),
+        Deadline::Realtime(at) => (libc::FUTEX_CLOCK_REALTIME, Some(clock::timespec(at))),
+    };
+    let timeout = at.as_ref().map_or(ptr::null(), |d| d as *const libc::timespec);
+    // SAFETY: `word` is a live aligned u32; `timeout` is null or a valid absolute timespec on the
+    // clock `on` names.
     result(unsafe {
         libc::syscall(
             libc::SYS_futex,
             word.as_ptr(),
-            FUTEX_WAIT_BITSET_PRIVATE,
+            FUTEX_WAIT_BITSET_PRIVATE | on,
             expected,
             timeout,
             ptr::null::<u32>(),
@@ -93,7 +110,8 @@ pub(crate) fn wait_any<'a>(
     })
 }
 
-pub(crate) fn wake(word: &AtomicU32, n: u32) -> u32 {
+/// Wakes at most `n` waiters on `word`; how many it woke.
+pub fn wake(word: &AtomicU32, n: u32) -> u32 {
     // SAFETY: `word` is a live aligned u32.
     let woke = unsafe {
         libc::syscall(

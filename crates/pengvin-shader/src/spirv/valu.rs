@@ -21,14 +21,11 @@ const LOG2_SERIES: [u64; 12] = [
 const LOG2_CENTRE: u64 = 0x3faf_0ed9_9bed_9b38;
 const LOG2_SCALE: u64 = 0x4006_a09e_667f_3bcc;
 
-const LOG2_POINT: u32 = 55;
-
-fn log2_fixed(bits: u64) -> i64 {
-    let exponent = ((bits >> 52) & 0x7ff) as i32;
-    let significand = i128::from(bits & ((1 << 52) - 1) | 1 << 52);
-    let shift = exponent - 1075 + LOG2_POINT as i32;
-    let magnitude = if shift >= 0 { significand << shift } else { significand >> -shift };
-    (if bits >> 63 == 1 { -magnitude } else { magnitude }) as i64
+fn log2_ds_split(bits: u64) -> (f32, f32) {
+    let v = f64::from_bits(bits);
+    let hi = v as f32;
+    let lo = (v - f64::from(hi)) as f32;
+    (hi, lo)
 }
 
 #[cfg(test)]
@@ -64,31 +61,50 @@ pub(crate) enum Wide {
 }
 
 impl<'a> LoweringCtx<'a> {
-    /// `OpGroupNonUniformShuffle` on an inactive lane is undefined on hosts whose shuffle returns stale registers in divergent flow or partial pixel quads;
-    /// with `Target::guarded_lane_shuffle` inactive lanes shuffle from `SubgroupLocalInvocationId` and an inactive requested lane gives 0.
-    fn safe_subgroup_shuffle(&mut self, val: u32, lane: u32) -> u32 {
+    /// `OpGroupNonUniformShuffle` on an inactive lane is undefined on hosts whose shuffle returns stale registers in divergent flow or partial pixel quads, or when a workgroup has partial subgroups (`!every_lane_on_host`).
+    /// When guarded, inactive lanes shuffle from `SubgroupLocalInvocationId` and the returned `Option<u32>` is `Some(active)` indicating whether `lane` is active in the hardware subgroup.
+    pub(crate) fn safe_subgroup_shuffle_status(
+        &mut self,
+        val: u32,
+        lane: u32,
+        guard_partial: bool,
+    ) -> (u32, Option<u32>) {
         let u32_ty = self.b.ty_u32();
         self.b.add_capability(CAP_GROUP_NON_UNIFORM);
         self.b.add_capability(CAP_GROUP_NON_UNIFORM_SHUFFLE);
         let scope = self.b.const_u32(SCOPE_SUBGROUP);
-        if !self.opts.target.guarded_lane_shuffle {
-            return self
+        let guard = self.opts.target.guarded_lane_shuffle
+            || (guard_partial && !super::every_lane_on_host(self.opts));
+        if !guard {
+            let read = self
                 .b
                 .emit_res(OP_GROUP_NON_UNIFORM_SHUFFLE, u32_ty, &[scope, val, lane]);
+            return (read, None);
         }
         self.b.add_capability(CAP_GROUP_NON_UNIFORM_BALLOT);
         let bool_ty = self.b.ty_bool();
         let uvec4_ty = self.b.ty_uvec4();
-        let yes = self.b.const_bool(true);
-        let mask = self
-            .b
-            .emit_res(OP_GROUP_NON_UNIFORM_BALLOT, uvec4_ty, &[scope, yes]);
+        let cur_lbl = self.b.current_label();
+        let mask = match self.active_subgroup_mask {
+            Some((lbl, m)) if lbl == cur_lbl && self.opts.target.nvidia_shapes => m,
+            _ => {
+                let yes = self.b.const_bool(true);
+                let m = self
+                    .b
+                    .emit_res(OP_GROUP_NON_UNIFORM_BALLOT, uvec4_ty, &[scope, yes]);
+                if self.opts.target.nvidia_shapes {
+                    self.active_subgroup_mask = Some((cur_lbl, m));
+                }
+                m
+            }
+        };
         let lo = self.b.composite_extract(u32_ty, mask, 0);
         let c0 = self.b.const_u32(0);
         let c1 = self.b.const_u32(1);
         let c31 = self.b.const_u32(31);
         let c32 = self.b.const_u32(32);
-        let (in_range, word) = if self.wave64 {
+        let hw_wave64 = self.wave64 && !self.w64.active();
+        let (in_range, word) = if hw_wave64 {
             let hi = self.b.composite_extract(u32_ty, mask, 1);
             let c64 = self.b.const_u32(64);
             let in_64 = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[lane, c64]);
@@ -104,12 +120,60 @@ impl<'a> LoweringCtx<'a> {
         let bit = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[shifted, c1]);
         let has_bit = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[bit, c0]);
         let active = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[in_range, has_bit]);
-        let me = self.subgroup_local_id();
+        let me = self.hw_subgroup_local_id();
         let safe_lane = self.b.select(u32_ty, active, lane, me);
         let read = self
             .b
             .emit_res(OP_GROUP_NON_UNIFORM_SHUFFLE, u32_ty, &[scope, val, safe_lane]);
-        self.b.select(u32_ty, active, read, c0)
+        (read, Some(active))
+    }
+
+    fn safe_subgroup_shuffle(&mut self, val: u32, lane: u32) -> u32 {
+        let (read, active) = self.safe_subgroup_shuffle_status(val, lane, false);
+        match active {
+            Some(active) => {
+                let u32_ty = self.b.ty_u32();
+                let c0 = self.b.const_u32(0);
+                self.b.select(u32_ty, active, read, c0)
+            }
+            None => read,
+        }
+    }
+
+    pub(super) fn native_compute_readfirstlane(&self) -> bool {
+        self.opts.stage == super::ShaderStage::Compute
+            && self.opts.target.gfx == super::HostGfx::Gfx12
+            && self.opts.target.native_lanes()
+            && self.harness.is_none()
+            && self.opts.probe.is_none()
+    }
+
+    fn first_exec_lane(&mut self) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        let bool_ty = self.b.ty_bool();
+        let uvec4_ty = self.b.ty_uvec4();
+        let scope = self.b.const_u32(SCOPE_SUBGROUP);
+        let zero = self.b.const_u32(0);
+        let lo = self.read_sgpr(126);
+        let native = self.native_compute_readfirstlane();
+        if native && !self.wave64 {
+            let mask = if self.exec_nonempty {
+                lo
+            } else {
+                let one = self.b.const_u32(1);
+                self.b.glsl(u32_ty, GLSL_U_MAX, &[lo, one])
+            };
+            return self.b.glsl(u32_ty, GLSL_FIND_I_LSB, &[mask]);
+        }
+        let hi = if self.wave64 { self.read_sgpr(127) } else { zero };
+        let mask = self.b.composite_construct(uvec4_ty, &[lo, hi, zero, zero]);
+        let first = self.b.emit_res(OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB, u32_ty, &[scope, mask]);
+        if native && self.exec_nonempty {
+            return first;
+        }
+        let any = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[lo, hi]);
+        let any = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[any, zero]);
+        self.b.select(u32_ty, any, first, zero)
     }
 
     pub(crate) fn lower_valu(
@@ -143,28 +207,20 @@ impl<'a> LoweringCtx<'a> {
                         || self.w64.uniform_readfirstlanes.contains(&inst.offset)
                     {
                         self.w64_readfirstlane_uniform(src0)
+                    } else if let Some(Operand::Scalar { code, .. }) = v.dst
+                        && self.defer_w64_readfirstlane(code, src0)
+                    {
+                        return Ok(());
                     } else {
+                        self.flush_pending_rfl();
                         self.w64_readfirstlane(src0)
                     }
                 } else {
                     self.b.add_capability(CAP_GROUP_NON_UNIFORM);
                     self.b.add_capability(CAP_GROUP_NON_UNIFORM_BALLOT);
                     let u32_ty = self.b.ty_u32();
-                    let bool_ty = self.b.ty_bool();
-                    let uvec4_ty = self.b.ty_uvec4();
+                    let lane = self.first_exec_lane();
                     let scope = self.b.const_u32(SCOPE_SUBGROUP);
-                    let zero = self.b.const_u32(0);
-                    let lo = self.read_sgpr(126);
-                    let hi = if self.wave64 { self.read_sgpr(127) } else { zero };
-                    let mask = self.b.composite_construct(uvec4_ty, &[lo, hi, zero, zero]);
-                    let first = self.b.emit_res(
-                        OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB,
-                        u32_ty,
-                        &[scope, mask],
-                    );
-                    let any = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[lo, hi]);
-                    let any = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[any, zero]);
-                    let lane = self.b.select(u32_ty, any, first, zero);
                     self.b.emit_res(
                         OP_GROUP_NON_UNIFORM_BROADCAST,
                         u32_ty,
@@ -189,7 +245,7 @@ impl<'a> LoweringCtx<'a> {
                         } else {
                             let src0 = self.read_op_u32(&v.src[0]);
                             let k = self.b.const_u32(u32::from(lane));
-                            let shuffled = self.w64_shuffle(src0, k, false);
+                            let shuffled = self.w64_shuffle(src0, k);
                             let (shuffled, live) = if self.w64_yield_splits_blocks()
                                 && self.lane_live.is_none()
                             {
@@ -226,7 +282,7 @@ impl<'a> LoweringCtx<'a> {
                 let mask = self.b.const_u32(if self.wave64 { 63 } else { 31 });
                 let lane = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[lane_raw, mask]);
                 let res = if self.w64.active() {
-                    self.w64_shuffle(src0, lane, false)
+                    self.w64_shuffle(src0, lane)
                 } else {
                     self.safe_subgroup_shuffle(src0, lane)
                 };
@@ -354,20 +410,27 @@ impl<'a> LoweringCtx<'a> {
                     row_base
                 };
                 let target_lane = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[base, nib]);
-                let scope = self.b.const_u32(SCOPE_SUBGROUP);
-                let res = self.b.emit_res(
-                    OP_GROUP_NON_UNIFORM_SHUFFLE,
-                    u32_ty,
-                    &[scope, src0, target_lane],
-                );
+                let (res, hw_on) = self.safe_subgroup_shuffle_status(src0, target_lane, true);
                 if let Some(Operand::Vector { reg, .. }) = v.dst {
                     let fi = v.opsel & 1 != 0;
-                    let res = match self.exec_bit_of(target_lane) {
-                        Some(on) if !fi => {
-                            let off = if v.opsel & 2 != 0 { self.b.const_u32(0) } else { self.read_vgpr(reg) };
+                    let exec_on = (!fi)
+                        .then(|| self.exec_bit_of_hw_lane(target_lane))
+                        .flatten();
+                    let on = match (hw_on, exec_on) {
+                        (Some(a), Some(b)) => Some(self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[a, b])),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    };
+                    let res = match on {
+                        Some(on) => {
+                            let off = if v.opsel & 2 != 0 {
+                                self.b.const_u32(0)
+                            } else {
+                                self.read_vgpr(reg)
+                            };
                             self.b.select(u32_ty, on, res, off)
                         }
-                        _ => res,
+                        None => res,
                     };
                     self.write_vgpr(reg, res);
                 }
@@ -382,17 +445,48 @@ impl<'a> LoweringCtx<'a> {
                 let one = self.b.const_u32(1);
                 let zero = self.b.const_u32(0);
                 let c32 = self.b.const_u32(32);
+                if self.opts.target.native_lanes() && self.b.const_u32_val(s0) == Some(u32::MAX) {
+                    let mesh = self.opts.target.gfx == super::HostGfx::Gfx12
+                        && self.opts.stage == super::ShaderStage::Mesh
+                        && !self.w64.active();
+                    let result = if name == "v_mbcnt_lo_u32_b32" {
+                        let low = self.b.glsl(u32_ty, GLSL_U_MIN, &[lane, c32]);
+                        let sum = self.b.emit_res(OP_I_ADD, u32_ty, &[s1, low]);
+                        if mesh {
+                            self.mbcnt_low = Some((self.b.current_label(), sum, s1));
+                        }
+                        sum
+                    } else if mesh
+                        && let Some((label, low, base)) = self.mbcnt_low
+                        && label == self.b.current_label()
+                        && low == s1
+                    {
+                        self.b.emit_res(OP_I_ADD, u32_ty, &[base, lane])
+                    } else {
+                        let low = self.b.glsl(u32_ty, GLSL_U_MIN, &[lane, c32]);
+                        let high = self.b.emit_res(OP_I_SUB, u32_ty, &[lane, low]);
+                        self.b.emit_res(OP_I_ADD, u32_ty, &[s1, high])
+                    };
+                    self.write_valu_dst_u32(v, result);
+                    return Ok(());
+                }
+                let c31 = self.b.const_u32(31);
                 let masked = if name == "v_mbcnt_lo_u32_b32" {
                     let ge32 = self.b.emit_res(OP_U_GREATER_THAN_EQUAL, bool_ty, &[lane, c32]);
-                    let sh = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[one, lane]);
+                    let lo_bit = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[lane, c31]);
+                    let sh = self
+                        .b
+                        .emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[one, lo_bit]);
                     let low_mask = self.b.emit_res(OP_I_SUB, u32_ty, &[sh, one]);
                     let all_ones = self.b.const_u32(0xFFFF_FFFF);
                     let mask = self.b.select(u32_ty, ge32, all_ones, low_mask);
                     self.b.emit_res(OP_BITWISE_AND, u32_ty, &[s0, mask])
                 } else {
                     let ge32 = self.b.emit_res(OP_U_GREATER_THAN_EQUAL, bool_ty, &[lane, c32]);
-                    let hi_lane = self.b.emit_res(OP_I_SUB, u32_ty, &[lane, c32]);
-                    let sh = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[one, hi_lane]);
+                    let hi_bit = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[lane, c31]);
+                    let sh = self
+                        .b
+                        .emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[one, hi_bit]);
                     let hi_mask = self.b.emit_res(OP_I_SUB, u32_ty, &[sh, one]);
                     let mask = self.b.select(u32_ty, ge32, hi_mask, zero);
                     self.b.emit_res(OP_BITWISE_AND, u32_ty, &[s0, mask])
@@ -435,30 +529,39 @@ impl<'a> LoweringCtx<'a> {
                 let a = self.read_valu_f32(v, 0);
                 let b = self.read_valu_f32(v, 1);
                 let r = self.b.emit_res(OP_F_ADD, f32_ty, &[a, b]);
-                self.write_valu_dst_f32_flushed(v, r);
+                self.write_sum_f32(v, [a, b], r);
             }
             "v_sub_f32" => {
                 let a = self.read_valu_f32(v, 0);
                 let b = self.read_valu_f32(v, 1);
                 let r = self.b.emit_res(OP_F_SUB, f32_ty, &[a, b]);
-                self.write_valu_dst_f32_flushed(v, r);
+                self.write_sum_f32(v, [a, b], r);
             }
             "v_subrev_f32" => {
                 let a = self.read_valu_f32(v, 0);
                 let b = self.read_valu_f32(v, 1);
                 let r = self.b.emit_res(OP_F_SUB, f32_ty, &[b, a]);
-                self.write_valu_dst_f32_flushed(v, r);
+                self.write_sum_f32(v, [a, b], r);
             }
             "v_mul_f32" | "v_mul_legacy_f32" => {
                 let a = self.read_valu_f32(v, 0);
                 let b = self.read_valu_f32(v, 1);
                 let r = self.b.emit_res(OP_F_MUL, f32_ty, &[a, b]);
                 if name == "v_mul_f32" && self.flush_f32 {
-                    let bits = self.settle_product_bits(a, b, r);
-                    let bits = self.flush_f32_bits(bits);
+                    let bits = if self.can_skip_settle(v.omod) {
+                        let u = self.b.bitcast(u32_ty, r);
+                        self.flush_f32_dst_bits(u)
+                    } else {
+                        let bits = self.settle_product_bits(a, b, r);
+                        self.flush_f32_bits(bits)
+                    };
                     self.write_f32_bits(v, r, Some(bits));
                 } else {
-                    let mut r = self.settle_product(a, b, r);
+                    let mut r = if self.flush_f32 && self.can_skip_settle(v.omod) {
+                        r
+                    } else {
+                        self.settle_product(a, b, r)
+                    };
                     if name == "v_mul_legacy_f32" {
                         let z = self.b.const_f32(0.0);
                         let aa = self.b.glsl(f32_ty, GLSL_F_ABS, &[a]);
@@ -488,7 +591,11 @@ impl<'a> LoweringCtx<'a> {
                     Some(Operand::Vector { reg, .. }) => self.read_vgpr(reg),
                     _ => self.b.const_u32(0),
                 };
-                let acc_u = self.flush_f32_input(acc_u);
+                let acc_u = if self.flush_f32 && !self.fp_clean.src_is_clean(self.at as usize, 3) {
+                    self.flush_f32_input(acc_u)
+                } else {
+                    acc_u
+                };
                 let c = self.b.bitcast(f32_ty, acc_u);
                 if name == "v_mac_f32" {
                     self.write_mad_f32(v, [a, b, c]);
@@ -680,11 +787,7 @@ impl<'a> LoweringCtx<'a> {
                 self.write_valu_dst_f32(v, num);
                 if let Some(Operand::Scalar { code, .. }) = v.carry {
                     let cf = self.b.const_bool(false);
-                    let (lo, hi) = self.ballot_lane_bool(cf, true);
-                    self.write_sgpr(code, lo);
-                    if self.wave64 {
-                        self.write_sgpr(code.saturating_add(1), hi);
-                    }
+                    self.write_lane_mask(code, cf, false);
                 }
             }
             "v_div_fmas_f32" => {
@@ -692,9 +795,16 @@ impl<'a> LoweringCtx<'a> {
                 let b = self.read_valu_f32(v, 1);
                 let c = self.read_valu_f32(v, 2);
                 let fma = self.b.glsl(f32_ty, GLSL_FMA, &[a, b, c]);
-                let vcc_lo = self.read_sgpr(106);
-                let vcc_hi = self.read_sgpr(107);
-                let vcc = self.lane_bit_from_mask(vcc_lo, vcc_hi);
+                let vcc = if self.opts.target.nvidia_shapes || self.w64.active() {
+                    self.read_lane_mask_bit(&Operand::Scalar {
+                        code: 106,
+                        dwords: 1 + u8::from(self.wave64),
+                    })
+                } else {
+                    let vcc_lo = self.read_sgpr(106);
+                    let vcc_hi = self.read_sgpr(107);
+                    self.lane_bit_from_mask(vcc_lo, vcc_hi)
+                };
                 let scale = self.b.const_f32(2.0_f32.powi(32));
                 let scaled = self.b.emit_res(OP_F_MUL, f32_ty, &[fma, scale]);
                 let r = self.b.select(f32_ty, vcc, scaled, fma);
@@ -736,8 +846,12 @@ impl<'a> LoweringCtx<'a> {
                 };
                 let [x, y, z] =
                     [0, 1, 2].map(|i| (!self.flush_f32 || returned[i]).then(|| self.b.bitcast(f32_ty, bits[i])));
-                let [fx, fy, fz] = [(xb, x), (yb, y), (zb, z)].map(|(u, f)| {
-                    let flushed = self.flush_f32_input(u);
+                let [fx, fy, fz] = [(0usize, xb, x), (1, yb, y), (2, zb, z)].map(|(idx, u, f)| {
+                    let flushed = if self.flush_f32 && !self.fp_clean.src_is_clean(self.at as usize, idx) {
+                        self.flush_f32_input(u)
+                    } else {
+                        u
+                    };
                     match f {
                         Some(f) if flushed == u => f,
                         _ => self.b.bitcast(f32_ty, flushed),
@@ -990,11 +1104,7 @@ impl<'a> LoweringCtx<'a> {
                 self.write_valu_dst_f64(v, num);
                 if let Some(Operand::Scalar { code, .. }) = v.carry {
                     let cf = self.b.const_bool(false);
-                    let (lo, hi) = self.ballot_lane_bool(cf, true);
-                    self.write_sgpr(code, lo);
-                    if self.wave64 {
-                        self.write_sgpr(code.saturating_add(1), hi);
-                    }
+                    self.write_lane_mask(code, cf, false);
                 }
             }
             "v_div_fixup_f64" => {
@@ -1323,11 +1433,7 @@ impl<'a> LoweringCtx<'a> {
                     dwords: 1 + u8::from(self.wave64),
                 });
                 if let Operand::Scalar { code, .. } = carry_dst {
-                    let (lo, hi) = self.ballot_lane_bool(c_bool, true);
-                    self.write_sgpr(code, lo);
-                    if self.wave64 {
-                        self.write_sgpr(code.saturating_add(1), hi);
-                    }
+                    self.write_lane_mask(code, c_bool, false);
                 }
             }
             "v_add_co_ci_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" => {
@@ -1385,11 +1491,7 @@ impl<'a> LoweringCtx<'a> {
                     dwords: 1 + u8::from(self.wave64),
                 });
                 if let Operand::Scalar { code, .. } = carry_dst {
-                    let (lo, hi) = self.ballot_lane_bool(cout, true);
-                    self.write_sgpr(code, lo);
-                    if self.wave64 {
-                        self.write_sgpr(code.saturating_add(1), hi);
-                    }
+                    self.write_lane_mask(code, cout, false);
                 }
             }
             "v_add3_u32" => {
@@ -1527,11 +1629,7 @@ impl<'a> LoweringCtx<'a> {
                 self.write_valu_dst_u64(v, sum);
                 if let Some(Operand::Scalar { code, .. }) = v.carry {
                     let overflow = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[sum, c]);
-                    let (lo, hi) = self.ballot_lane_bool(overflow, true);
-                    self.write_sgpr(code, lo);
-                    if self.wave64 {
-                        self.write_sgpr(code.saturating_add(1), hi);
-                    }
+                    self.write_lane_mask(code, overflow, false);
                 }
             }
             "v_min_i32" | "v_min_u32" | "v_max_i32" | "v_max_u32" => {
@@ -2112,22 +2210,22 @@ impl<'a> LoweringCtx<'a> {
             && v.src
                 .iter()
                 .all(|o| !matches!(o, Operand::Vector { .. } | Operand::Attr { .. }));
-        let (lo, hi) = if is_scalar_uniform {
-            let zero = self.b.const_u32(0);
-            let exec_lo = self.read_sgpr(126);
-            let exec_hi = if self.wave64 {
-                self.read_sgpr(127)
-            } else {
-                zero
-            };
-            (
-                self.b.select(u32_ty, pred, exec_lo, zero),
-                self.b.select(u32_ty, pred, exec_hi, zero),
-            )
-        } else {
-            self.ballot_lane_bool(pred, true)
-        };
         if is_cmpx {
+            let (lo, hi) = if is_scalar_uniform {
+                let zero = self.b.const_u32(0);
+                let exec_lo = self.read_sgpr(126);
+                let exec_hi = if self.wave64 {
+                    self.read_sgpr(127)
+                } else {
+                    zero
+                };
+                (
+                    self.b.select(u32_ty, pred, exec_lo, zero),
+                    self.b.select(u32_ty, pred, exec_hi, zero),
+                )
+            } else {
+                self.ballot_lane_bool(pred, true)
+            };
             self.write_sgpr(126, lo);
             if self.wave64 {
                 self.write_sgpr(127, hi);
@@ -2146,10 +2244,7 @@ impl<'a> LoweringCtx<'a> {
                 Some(Operand::Scalar { code, .. }) => code,
                 _ => 106,
             };
-            self.write_sgpr(dst_code, lo);
-            if self.wave64 {
-                self.write_sgpr(dst_code.saturating_add(1), hi);
-            }
+            self.write_lane_mask(dst_code, pred, is_scalar_uniform);
         }
         let _ = (bool_ty, u32_ty);
         Ok(())
@@ -2158,7 +2253,10 @@ impl<'a> LoweringCtx<'a> {
     fn wide_log2(&mut self, a: u32) -> u32 {
         let (u32_ty, f32_ty) = (self.b.ty_u32(), self.b.ty_f32());
         let bits = self.b.bitcast(u32_ty, a);
-        let x = {
+        let x = if self.flush_f32 {
+            // Caller (`v_log_f32`) already flushed `a` via `read_valu_f32`.
+            bits
+        } else {
             let _tally = super::op_tally::helper("source flush");
             self.flush_f32_bits(bits)
         };
@@ -2166,18 +2264,22 @@ impl<'a> LoweringCtx<'a> {
         self.b.func_call(f32_ty, f, &[x])
     }
 
-    /// The module's one function for [`Self::wide_log2`] of the flushed bits `x`, all in integers: NVIDIA's compiler refuses modules with the f64 form it replaces.
-    /// Its f32 equals the f64 form's for every f32 (all 2^31 positive normals checked on the CPU); a NaN comes back as it came, +inf for +inf, -inf for 0, the default NaN otherwise.
+    /// The module's one function for [`Self::wide_log2`] of the flushed bits `x`, using pure
+    /// 32-bit float double-single arithmetic (relies on single-rounded `GLSL.std.450 Fma` and f32
+    /// RNE; zero `u64` / `f64` ops): within `<= 1 ULP` of `log2_in_f64` over all 2^31 positive
+    /// normals (3,530 of 2.13B inputs differ by 1 ULP); a NaN comes back as it came, +inf for
+    /// +inf, -inf for 0, the default NaN otherwise.
     fn log2_fn(&mut self) -> u32 {
         if let Some(f) = self.log2_fn {
             return f;
         }
-        let (u32_ty, u64_ty, f32_ty, bool_ty) = (self.b.ty_u32(), self.b.ty_u64(), self.b.ty_f32(), self.b.ty_bool());
+        let (u32_ty, f32_ty, bool_ty) = (self.b.ty_u32(), self.b.ty_f32(), self.b.ty_bool());
         let saved_cache = std::mem::take(&mut self.cache);
-        let (state, p) = self.b.begin_helper_function(f32_ty, &[u32_ty], FUNC_CONTROL_NONE);
+        let (state, p) = self.b.begin_helper_function("log2", f32_ty, &[u32_ty], FUNC_CONTROL_NONE);
         let x = p[0];
-        let [low, one_exponent, shift, bias, root, half, one] =
-            [0x007f_ffff, 0x3f80_0000, 23, 127, 0x3fb5_04f3, 0x0080_0000, 1].map(|k| self.b.const_u32(k));
+        let [low, one_exponent, shift, bias, root, half, one, zero] =
+            [0x007f_ffff, 0x3f80_0000, 23, 127, 0x3fb5_04f3, 0x0080_0000, 1, 0]
+                .map(|k| self.b.const_u32(k));
         let fraction = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[x, low]);
         let m = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[fraction, one_exponent]);
         let biased = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[x, shift]);
@@ -2188,110 +2290,76 @@ impl<'a> LoweringCtx<'a> {
         let raised = self.b.emit_res(OP_I_ADD, u32_ty, &[e, one]);
         let e = self.b.select(u32_ty, over, raised, e);
 
-        let k64 = |l: &mut Self, v: u64| l.b.const_u64(v);
-        let [zero64, one64, lead, two] = [0, 1, 0x80_0000, 0x100_0000].map(|v| k64(self, v));
-        let point = LOG2_POINT;
-        let [up_hi, up_lo] = [point - 23, point - 24].map(|v| k64(self, u64::from(v)));
-        let frac = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[m, low]);
-        let frac = self.b.emit_res(OP_U_CONVERT, u64_ty, &[frac]);
-        let at_one = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[m, shift]);
-        let at_one = self.b.emit_res(OP_I_EQUAL, bool_ty, &[at_one, bias]);
-        let above = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u64_ty, &[frac, up_hi]);
-        let below = self.b.emit_res(OP_BITWISE_OR, u64_ty, &[frac, lead]);
-        let below = self.b.emit_res(OP_I_SUB, u64_ty, &[below, two]);
-        let below = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u64_ty, &[below, up_lo]);
-        let t = self.b.select(u64_ty, at_one, above, below);
-        let wide_ty = self.b.ty_struct(vec![u64_ty, u64_ty], super::builder::StructKind::CarryResult);
-        let [hi_shift, lo_shift] = [64 - point, point].map(|v| k64(self, u64::from(v)));
-        let mul = |l: &mut Self, a: u32, b: u32| {
-            let wide = l.b.emit_res(OP_S_MUL_EXTENDED, wide_ty, &[a, b]);
-            let lo = l.b.composite_extract(u64_ty, wide, 0);
-            let hi = l.b.composite_extract(u64_ty, wide, 1);
-            let hi = l.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u64_ty, &[hi, hi_shift]);
-            let lo = l.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u64_ty, &[lo, lo_shift]);
-            l.b.emit_res(OP_BITWISE_OR, u64_ty, &[hi, lo])
+        let two_sum = |l: &mut Self, a: u32, b: u32| -> (u32, u32) {
+            let s = l.b.emit_res(OP_F_ADD, f32_ty, &[a, b]);
+            let v = l.b.emit_res(OP_F_SUB, f32_ty, &[s, a]);
+            let sv = l.b.emit_res(OP_F_SUB, f32_ty, &[s, v]);
+            let ea = l.b.emit_res(OP_F_SUB, f32_ty, &[a, sv]);
+            let eb = l.b.emit_res(OP_F_SUB, f32_ty, &[b, v]);
+            let err = l.b.emit_res(OP_F_ADD, f32_ty, &[ea, eb]);
+            (s, err)
         };
-        let [centre, scale] = [LOG2_CENTRE, LOG2_SCALE].map(|k| k64(self, log2_fixed(k) as u64));
-        let d = self.b.emit_res(OP_I_SUB, u64_ty, &[t, centre]);
-        let u = mul(self, d, scale);
-        let mut q = k64(self, log2_fixed(LOG2_SERIES[0]) as u64);
-        for &c in &LOG2_SERIES[1..] {
-            let c = k64(self, log2_fixed(c) as u64);
-            let product = mul(self, q, u);
-            q = self.b.emit_res(OP_I_ADD, u64_ty, &[product, c]);
+        let fast_two_sum = |l: &mut Self, a: u32, b: u32| -> (u32, u32) {
+            let s = l.b.emit_res(OP_F_ADD, f32_ty, &[a, b]);
+            let sa = l.b.emit_res(OP_F_SUB, f32_ty, &[s, a]);
+            let err = l.b.emit_res(OP_F_SUB, f32_ty, &[b, sa]);
+            (s, err)
+        };
+        let two_prod = |l: &mut Self, a: u32, b: u32| -> (u32, u32) {
+            let prod = l.b.emit_res(OP_F_MUL, f32_ty, &[a, b]);
+            let nprod = l.b.emit_res(OP_F_NEGATE, f32_ty, &[prod]);
+            let err = l.b.glsl(f32_ty, GLSL_FMA, &[a, b, nprod]);
+            (prod, err)
+        };
+        let ds_mul = |l: &mut Self, a: (u32, u32), b: (u32, u32)| -> (u32, u32) {
+            let (prod, err) = two_prod(l, a.0, b.0);
+            let err = l.b.glsl(f32_ty, GLSL_FMA, &[a.1, b.0, err]);
+            let err = l.b.glsl(f32_ty, GLSL_FMA, &[a.0, b.1, err]);
+            fast_two_sum(l, prod, err)
+        };
+        let ds_add = |l: &mut Self, a: (u32, u32), b: (u32, u32)| -> (u32, u32) {
+            let (s, err) = two_sum(l, a.0, b.0);
+            let err = l.b.emit_res(OP_F_ADD, f32_ty, &[err, a.1]);
+            let err = l.b.emit_res(OP_F_ADD, f32_ty, &[err, b.1]);
+            fast_two_sum(l, s, err)
+        };
+
+        // Sterbenz guarantees `t = m - 1.0` is exact in f32 on [sqrt(0.5), sqrt(2)].
+        let mf = self.b.bitcast(f32_ty, m);
+        let fone = self.b.const_f32(1.0);
+        let fzero = self.b.const_f32(0.0);
+        let t = self.b.emit_res(OP_F_SUB, f32_ty, &[mf, fone]);
+        let (c_hi, c_lo) = log2_ds_split(LOG2_CENTRE);
+        let (s_hi, s_lo) = log2_ds_split(LOG2_SCALE);
+        let neg_c_hi = self.b.const_f32(-c_hi);
+        let neg_c_lo = self.b.const_f32(-c_lo);
+        let (d0, d1) = two_sum(self, t, neg_c_hi);
+        let d1 = self.b.emit_res(OP_F_ADD, f32_ty, &[d1, neg_c_lo]);
+        let d = fast_two_sum(self, d0, d1);
+        let scale = (self.b.const_f32(s_hi), self.b.const_f32(s_lo));
+        let u = ds_mul(self, d, scale);
+
+        let mut qf = self.b.const_f32(log2_ds_split(LOG2_SERIES[0]).0);
+        for &coeff in &LOG2_SERIES[1..7] {
+            let c = self.b.const_f32(log2_ds_split(coeff).0);
+            qf = self.b.glsl(f32_ty, GLSL_FMA, &[qf, u.0, c]);
         }
-        let c52 = self.b.const_u32(52);
-        let zero = self.b.const_u32(0);
-        let rn53 = |l: &mut Self, v: u32| {
-            let negative = l.b.emit_res(OP_S_LESS_THAN, bool_ty, &[v, zero64]);
-            let flipped = l.b.emit_res(OP_S_NEGATE, u64_ty, &[v]);
-            let a = l.b.select(u64_ty, negative, flipped, v);
-            let none = l.b.emit_res(OP_I_EQUAL, bool_ty, &[a, zero64]);
-            let msb = l.msb_u64(a);
-            let msb = l.b.select(u32_ty, none, zero, msb);
-            let top = l.b.glsl(u32_ty, GLSL_U_MAX, &[msb, c52]);
-            let drop = l.b.emit_res(OP_I_SUB, u32_ty, &[top, c52]);
-            let d = l.b.glsl(u32_ty, GLSL_U_MAX, &[drop, one]);
-            let d64 = l.b.emit_res(OP_U_CONVERT, u64_ty, &[d]);
-            let kept = l.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u64_ty, &[a, d64]);
-            let last = l.b.emit_res(OP_BITWISE_AND, u64_ty, &[kept, one64]);
-            let kept = l.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u64_ty, &[kept, d64]);
-            let rest = l.b.emit_res(OP_I_SUB, u64_ty, &[a, kept]);
-            let d1 = l.b.emit_res(OP_I_SUB, u32_ty, &[d, one]);
-            let d1 = l.b.emit_res(OP_U_CONVERT, u64_ty, &[d1]);
-            let half = l.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u64_ty, &[one64, d1]);
-            let step = l.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u64_ty, &[one64, d64]);
-            let more = l.b.emit_res(OP_U_GREATER_THAN, bool_ty, &[rest, half]);
-            let tie = l.b.emit_res(OP_I_EQUAL, bool_ty, &[rest, half]);
-            let odd = l.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[last, zero64]);
-            let tie = l.b.emit_res(OP_LOGICAL_AND, bool_ty, &[tie, odd]);
-            let up = l.b.emit_res(OP_LOGICAL_OR, bool_ty, &[more, tie]);
-            let raised = l.b.emit_res(OP_I_ADD, u64_ty, &[kept, step]);
-            let rounded = l.b.select(u64_ty, up, raised, kept);
-            let whole = l.b.emit_res(OP_I_EQUAL, bool_ty, &[drop, zero]);
-            let r = l.b.select(u64_ty, whole, a, rounded);
-            let flipped = l.b.emit_res(OP_S_NEGATE, u64_ty, &[r]);
-            l.b.select(u64_ty, negative, flipped, r)
-        };
-        let tq = mul(self, t, q);
-        let tq = rn53(self, tq);
-        let e64 = self.b.emit_res(OP_S_CONVERT, u64_ty, &[e]);
-        let point64 = k64(self, u64::from(point));
-        let e64 = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u64_ty, &[e64, point64]);
-        let r = self.b.emit_res(OP_I_ADD, u64_ty, &[e64, tq]);
-        let r = rn53(self, r);
-        let negative = self.b.emit_res(OP_S_LESS_THAN, bool_ty, &[r, zero64]);
-        let flipped = self.b.emit_res(OP_S_NEGATE, u64_ty, &[r]);
-        let size = self.b.select(u64_ty, negative, flipped, r);
-        let none = self.b.emit_res(OP_I_EQUAL, bool_ty, &[size, zero64]);
-        let msb = self.msb_u64(size);
-        let c31 = self.b.const_u32(31);
-        let msb = self.b.select(u32_ty, none, c31, msb);
-        let drop = self.b.emit_res(OP_I_SUB, u32_ty, &[msb, shift]);
-        let drop64 = self.b.emit_res(OP_U_CONVERT, u64_ty, &[drop]);
-        let mant = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u64_ty, &[size, drop64]);
-        let kept = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u64_ty, &[mant, drop64]);
-        let rest = self.b.emit_res(OP_I_SUB, u64_ty, &[size, kept]);
-        let drop1 = self.b.emit_res(OP_I_SUB, u32_ty, &[drop, one]);
-        let drop1 = self.b.emit_res(OP_U_CONVERT, u64_ty, &[drop1]);
-        let halfway = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u64_ty, &[one64, drop1]);
-        let mant = self.b.emit_res(OP_U_CONVERT, u32_ty, &[mant]);
-        let more = self.b.emit_res(OP_U_GREATER_THAN, bool_ty, &[rest, halfway]);
-        let tie = self.b.emit_res(OP_I_EQUAL, bool_ty, &[rest, halfway]);
-        let last = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[mant, one]);
-        let odd = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[last, zero]);
-        let tie = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[tie, odd]);
-        let up = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[more, tie]);
-        let up = self.b.select(u32_ty, up, one, zero);
-        let mant = self.b.emit_res(OP_I_ADD, u32_ty, &[mant, up]);
-        let field = self.b.const_u32(126 - point);
-        let ex = self.b.emit_res(OP_I_ADD, u32_ty, &[msb, field]);
-        let ex = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[ex, shift]);
-        let bits = self.b.emit_res(OP_I_ADD, u32_ty, &[ex, mant]);
-        let sign_bit = self.b.const_u32(0x8000_0000);
-        let sign = self.b.select(u32_ty, negative, sign_bit, zero);
-        let bits = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[bits, sign]);
-        let r = self.b.select(u32_ty, none, zero, bits);
+        let mut q = (qf, fzero);
+        for &coeff in &LOG2_SERIES[7..] {
+            let (hi, lo) = log2_ds_split(coeff);
+            let c = (self.b.const_f32(hi), self.b.const_f32(lo));
+            let qu = ds_mul(self, q, u);
+            q = ds_add(self, qu, c);
+        }
+        let (tp, tep) = two_prod(self, t, q.0);
+        let tq_lo = self.b.glsl(f32_ty, GLSL_FMA, &[t, q.1, tep]);
+        let tq = fast_two_sum(self, tp, tq_lo);
+
+        let ef = self.b.emit_res(OP_CONVERT_S_TO_F, f32_ty, &[e]);
+        let (sum, err) = two_sum(self, ef, tq.0);
+        let err = self.b.emit_res(OP_F_ADD, f32_ty, &[err, tq.1]);
+        let res_f = self.b.emit_res(OP_F_ADD, f32_ty, &[sum, err]);
+        let r = self.b.bitcast(u32_ty, res_f);
 
         let [magnitude, sign, default_nan, minus_inf, inf] =
             [0x7fff_ffff, 0x8000_0000, 0xffc0_0000, 0xff80_0000, 0x7f80_0000].map(|k| self.b.const_u32(k));
@@ -2676,10 +2744,11 @@ impl<'a> LoweringCtx<'a> {
                     crate::HostGfx::Gfx10_3 | crate::HostGfx::Gfx12 => true,
                     crate::HostGfx::Gfx11 => self.opts.target.gfx11_mix_flushes_denormals,
                 } && (name == "v_fma_mix_f32" || self.opts.target.native_mix_f16);
-                let u = if hardware_flushes
+                let u = if (hardware_flushes
                     && !self.flush_f32
                     && !self.software_only
-                    && !self.opts.strip_custom_ext_for_validation
+                    && !self.opts.strip_custom_ext_for_validation)
+                    || (self.flush_f32 && self.fp_clean.src_is_clean(self.at as usize, i))
                 {
                     u
                 } else {
@@ -2688,11 +2757,21 @@ impl<'a> LoweringCtx<'a> {
                 };
                 self.b.bitcast(f32_ty, u)
             };
-            if (v.neg_hi >> i) & 1 != 0 {
-                f = self.b.glsl(f32_ty, GLSL_F_ABS, &[f]);
-            }
-            if (v.neg >> i) & 1 != 0 {
-                f = self.b.emit_res(OP_F_NEGATE, f32_ty, &[f]);
+            if let Some(mut k) = self.b.const_f32_val(f) {
+                if (v.neg_hi >> i) & 1 != 0 {
+                    k &= 0x7fff_ffff;
+                }
+                if (v.neg >> i) & 1 != 0 {
+                    k ^= 0x8000_0000;
+                }
+                f = self.b.const_f32_bits(k);
+            } else {
+                if (v.neg_hi >> i) & 1 != 0 {
+                    f = self.b.glsl(f32_ty, GLSL_F_ABS, &[f]);
+                }
+                if (v.neg >> i) & 1 != 0 {
+                    f = self.b.emit_res(OP_F_NEGATE, f32_ty, &[f]);
+                }
             }
             ops[i] = f;
         }
@@ -2701,11 +2780,16 @@ impl<'a> LoweringCtx<'a> {
             match name {
                 "v_fma_mix_f32" if self.flush_f32 => {
                     let r = self.mixed_fma_f32(ops, false);
-                    let mut u = self.settle_fused(ops, r);
-                    if v.clamp {
-                        u = self.clamp_flushed_f32(u);
+                    if (v.opsel_hi & 7) == 7 {
+                        // All three inputs are f16 (multiples of 2^-24), so exact `a * b + c` is
+                        // a multiple of 2^-48 and can never fall in `(0, 2^-126)`.
+                        let u = self.b.bitcast(u32_ty, r);
+                        let scope = self.flush_scope(self.b.current_label());
+                        self.flushed_f32.insert((scope, u), u);
+                        self.write_f32_bits(v, r, Some(u));
+                    } else {
+                        self.write_fused_f32(v, ops, r);
                     }
-                    self.write_vgpr(reg, u);
                 }
                 "v_fma_mix_f32" => {
                     let r = self.mixed_fma_f32(ops, v.clamp);
@@ -2780,7 +2864,7 @@ impl<'a> LoweringCtx<'a> {
         }
         let (u32_ty, u64_ty, f32_ty, bool_ty) = (self.b.ty_u32(), self.b.ty_u64(), self.b.ty_f32(), self.b.ty_bool());
         let saved_cache = std::mem::take(&mut self.cache);
-        let (state, p) = self.b.begin_helper_function(f32_ty, &[f32_ty, f32_ty, f32_ty], FUNC_CONTROL_NONE);
+        let (state, p) = self.b.begin_helper_function("fma odd", f32_ty, &[f32_ty, f32_ty, f32_ty], FUNC_CONTROL_NONE);
         let [ua, ub, uc] = [p[0], p[1], p[2]].map(|x| self.b.bitcast(u32_ty, x));
         let k = |l: &mut Self, v: u32| l.b.const_u32(v);
         let k64 = |l: &mut Self, v: u64| l.b.const_u64(v);
@@ -2967,6 +3051,32 @@ impl<'a> LoweringCtx<'a> {
         f
     }
 
+    fn flush_f32_dst_bits(&mut self, u: u32) -> u32 {
+        if !self.flush_f32 || !self.fp_clean.dst_no_zero_sign(self.at as usize) {
+            return self.flush_f32_bits(u);
+        }
+        let block = self.flush_scope(self.b.current_label());
+        if let Some(&r) = self.flushed_f32.get(&(block, u)) {
+            return r;
+        }
+        let r = match self.b.const_u32_val(u) {
+            Some(k) => self.b.const_u32(if k & 0x7F80_0000 == 0 { 0 } else { k }),
+            None => {
+                let _tally = super::op_tally::helper_unless_named("result flush");
+                let u32_ty = self.b.ty_u32();
+                let bool_ty = self.b.ty_bool();
+                let exponent = self.b.const_u32(0x7F80_0000);
+                let zero = self.b.const_u32(0);
+                let bits = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[u, exponent]);
+                let small = self.b.emit_res(OP_I_EQUAL, bool_ty, &[bits, zero]);
+                self.b.select(u32_ty, small, zero, u)
+            }
+        };
+        // Only cache the output id as flushed (do not alias `u` since `-0.0` was canonicalized to `+0.0`).
+        self.flushed_f32.insert((block, r), r);
+        r
+    }
+
     /// An f32 denormal flushed to a zero of its sign in integer operations: a float identity is the driver's to fold.
     pub(super) fn flush_f32_bits(&mut self, u: u32) -> u32 {
         if !self.flush_f32 {
@@ -3007,6 +3117,33 @@ impl<'a> LoweringCtx<'a> {
         if self.flush_f32 { self.flush_f32_bits(u) } else { u }
     }
 
+    /// The bits of an f32 result proven to be no denormal, taken as flushed.
+    fn proven_flushed_bits(&mut self, f: u32) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        let u = self.b.bitcast(u32_ty, f);
+        let scope = self.flush_scope(self.b.current_label());
+        self.flushed_f32.insert((scope, u), u);
+        u
+    }
+
+    /// Whether the flushed f32 `x` is a constant that keeps every sum with another flushed f32
+    /// from being a denormal: a zero, or 2^-102 or more. With |x| >= 2^-102 and the other operand
+    /// y a zero or FLT_MIN and above: y = 0 gives x; |y| >= 2^-103 puts both on the grid of
+    /// 2^-126, so the exact sum is a zero or 2^-126 and above; |y| < 2^-103 <= |x| / 2 leaves
+    /// more than |x| / 2. The bound is tight: 2^-103 - (2^-103 - 2^-127) is 2^-127.
+    fn keeps_sums_normal(&self, x: u32) -> bool {
+        self.b.const_f32_val(x).is_some_and(|k| k << 1 == 0 || (k >> 23) & 0xff >= 127 - 102)
+    }
+
+    fn write_sum_f32(&mut self, v: &Valu, [a, b]: [u32; 2], r: u32) {
+        if self.flush_f32 && (self.keeps_sums_normal(a) || self.keeps_sums_normal(b)) {
+            let bits = self.proven_flushed_bits(r);
+            self.write_f32_bits(v, r, Some(bits));
+        } else {
+            self.write_valu_dst_f32_flushed(v, r);
+        }
+    }
+
     fn settle_product(&mut self, a: u32, b: u32, prod: u32) -> u32 {
         if !self.flush_f32 {
             return prod;
@@ -3020,11 +3157,35 @@ impl<'a> LoweringCtx<'a> {
     /// is below 2^-126. One fused `|a| * |b| - FLT_MIN` decides by its sign bit, so the product's
     /// own flush is not emitted apart (`NoContraction` does not fuse; NVIDIA's FFMA does).
     fn settle_product_bits(&mut self, a: u32, b: u32, prod: u32) -> u32 {
-        let _tally = super::op_tally::helper("settle");
         let u32_ty = self.b.ty_u32();
         let f32_ty = self.b.ty_f32();
         let bool_ty = self.b.ty_bool();
         let u = self.b.bitcast(u32_ty, prod);
+        // By a constant k the exact product is below 2^-126 exactly where the other factor's
+        // magnitude is below the least float t with t * |k| >= 2^-126: one integer compare, and
+        // none where |k| >= 1 or k is a zero, as a flushed factor is a zero or FLT_MIN and above.
+        let constant = match (self.b.const_f32_val(a), self.b.const_f32_val(b)) {
+            (Some(k), _) => Some((k, b)),
+            (_, Some(k)) => Some((k, a)),
+            _ => None,
+        };
+        if let Some((k, x)) = constant {
+            let settled = match least_factor_not_tiny(k) {
+                Some(least) => {
+                    let bits = self.b.bitcast(u32_ty, x);
+                    let magnitude = self.b.const_u32(0x7fff_ffff);
+                    let m = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[bits, magnitude]);
+                    let least = self.b.const_u32(least);
+                    let tiny = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[m, least]);
+                    self.zero_where(tiny, u)
+                }
+                None => u,
+            };
+            let scope = self.flush_scope(self.b.current_label());
+            self.flushed_f32.insert((scope, settled), settled);
+            return settled;
+        }
+        let _tally = super::op_tally::helper("settle");
         // The magnitudes by their bits: `FAbs` of a NaN is the host's.
         let magnitude = self.b.const_u32(0x7fff_ffff);
         let [abs_a, abs_b] = [a, b].map(|x| {
@@ -3056,7 +3217,13 @@ impl<'a> LoweringCtx<'a> {
         let prod = self.b.emit_res(OP_F_MUL, f32_ty, &[a, b]);
         let prod = self.settle_product(a, b, prod);
         let r = self.b.emit_res(OP_F_ADD, f32_ty, &[prod, c]);
-        self.write_valu_dst_f32_flushed(v, r);
+        // the settled product is a float like any other, so the sum's bound holds
+        if self.flush_f32 && self.keeps_sums_normal(c) {
+            let bits = self.proven_flushed_bits(r);
+            self.write_f32_bits(v, r, Some(bits));
+        } else {
+            self.write_valu_dst_f32_flushed(v, r);
+        }
     }
 
     /// The destination register of a fused write that can wait for its group's one decision: a
@@ -3066,6 +3233,7 @@ impl<'a> LoweringCtx<'a> {
             return None;
         };
         let plain = self.fused_grouping
+            && !(self.w64.active() && self.w64.coop.is_some())
             && v.omod == 0
             && !v.clamp
             && v.sdwa.is_none_or(|s| s.dst_sel == 6)
@@ -3082,7 +3250,12 @@ impl<'a> LoweringCtx<'a> {
         let crate::gfx10::Fields::Valu(v) = fields else {
             return true;
         };
-        if name.starts_with("v_movrel") || name.starts_with("v_swaprel") {
+        if name.starts_with("v_movrel")
+            || name.starts_with("v_swaprel")
+            || (self.w64_hoist.is_some()
+                && (super::wave64::is_ballot_producer(name)
+                    || matches!(name, "v_readfirstlane_b32" | "v_readlane_b32")))
+        {
             return true;
         }
         let touches = |op: &Operand| match *op {
@@ -3103,6 +3276,7 @@ impl<'a> LoweringCtx<'a> {
         let Some(any) = self.fused_any.take() else {
             return;
         };
+        let _tally = super::op_tally::structure(super::op_tally::OUTSIDE, "fused group");
         let u32_ty = self.b.ty_u32();
         let f = self.fused_tiny_fn();
         let before = self.b.current_label();
@@ -3136,18 +3310,47 @@ impl<'a> LoweringCtx<'a> {
         }
     }
 
+    /// True when `±FLT_MIN` settlement may be skipped at `self.at`. `omod = 3` (halving)
+    /// canonicalizes `-0.0` to `+0.0`, whereas `-FLT_MIN * 0.5` flushes to `-0.0`, so halving
+    /// additionally requires all reachable consumers to be indifferent to zero sign.
+    fn can_skip_settle(&self, omod: u8) -> bool {
+        let at = self.at as usize;
+        self.fp_clean.dst_no_flt_min(at)
+            && (omod == 0 || (omod == 3 && self.fp_clean.dst_no_zero_sign(at)))
+    }
+
     /// A fused sum's flushed bits, and where it needs the FLT_MIN decision, whether it is ±FLT_MIN.
-    fn fused_unsettled(&mut self, c: u32, r: u32) -> (u32, Option<u32>) {
-        let u32_ty = self.b.ty_u32();
-        let u = self.b.bitcast(u32_ty, r);
-        let u = self.flush_f32_bits(u);
-        // With |c| >= 2^-76, a sum that rounds to FLT_MIN has |a*b| > 2^-77, whose lowest bit (48
+    fn fused_unsettled(&mut self, ops: [u32; 3], r: u32, omod: u8) -> (u32, Option<u32>) {
+        let [a, b, c] = ops;
+        // With |c| >= 2^-76, a sum below 2^-77 has |a*b| > 2^-77, whose lowest bit (48
         // significant bits at most) is 2^-124 or coarser, as c's is: the exact sum is a multiple of
-        // 2^-124, never within 2^-150 of FLT_MIN, so it never rounds there and needs no decision.
+        // 2^-124, so a zero or 2^-124 and above. It is never a denormal and never within 2^-150 of
+        // FLT_MIN: it needs neither the flush nor the decision.
         let addend_exponent = self.b.const_f32_val(c).map(|k| (k >> 23) & 0xff);
         if addend_exponent.is_some_and(|e| e >= 127 - 76) {
-            return (u, None);
+            return (self.proven_flushed_bits(r), None);
         }
+        let u32_ty = self.b.ty_u32();
+        // When every reachable consumer is indifferent to ±FLT_MIN vs ±0.0, skip fused_tiny completely.
+        if self.can_skip_settle(omod) {
+            let u = self.b.bitcast(u32_ty, r);
+            return (self.flush_f32_dst_bits(u), None);
+        }
+        // When a or b is a constant exact integer (or 0 / Inf / NaN), `a * b` lies on the exact
+        // `2^-149` grid (or is 0/Inf/NaN), so `a * b + c` can never round `< FLT_MIN` to `FLT_MIN`.
+        if self.b.const_f32_val(a).is_some_and(super::fp_clean::is_exact_grid_f32_factor)
+            || self.b.const_f32_val(b).is_some_and(super::fp_clean::is_exact_grid_f32_factor)
+        {
+            let u = self.b.bitcast(u32_ty, r);
+            return (self.flush_f32_dst_bits(u), None);
+        }
+        // When c == ±0.0, exact `a * b + c == a * b`; settle branchlessly with `settle_product_bits`
+        // (zero extra blocks, zero `OpPhi`, zero `fused_tiny` call).
+        if self.b.const_f32_val(c).is_some_and(|k| (k & 0x7fff_ffff) == 0) {
+            return (self.settle_product_bits(a, b, r), None);
+        }
+        let u = self.b.bitcast(u32_ty, r);
+        let u = self.flush_f32_dst_bits(u);
         let _tally = super::op_tally::helper("settle");
         let bool_ty = self.b.ty_bool();
         let magnitude = self.b.const_u32(0x7fff_ffff);
@@ -3156,12 +3359,14 @@ impl<'a> LoweringCtx<'a> {
         (u, Some(self.b.emit_res(OP_I_EQUAL, bool_ty, &[m, min])))
     }
 
-    fn settle_fused(&mut self, [a, b, c]: [u32; 3], r: u32) -> u32 {
+    fn settle_fused(&mut self, ops: [u32; 3], r: u32, omod: u8) -> u32 {
+        let [a, b, c] = ops;
         let u32_ty = self.b.ty_u32();
-        let (u, at_min) = self.fused_unsettled(c, r);
+        let (u, at_min) = self.fused_unsettled(ops, r, omod);
         let Some(at_min) = at_min else {
             return u;
         };
+        let _tally = super::op_tally::helper("settle");
         let f = self.fused_tiny_fn();
         let before = self.b.current_label();
         let (exact, done) = (self.b.alloc_id(), self.b.alloc_id());
@@ -3178,12 +3383,90 @@ impl<'a> LoweringCtx<'a> {
         settled
     }
 
-    /// The module's one function settling a flushed fused result `u` of `a * b + c`: a zero of u's sign where `u` is ±FLT_MIN and the sum is below 2^-126, else `u`.
-    /// Integers only (NVIDIA refuses the f64 form); the interpreter's double rounds to 53 bits first, so within 2^-180 of FLT_MIN the sum is FLT_MIN, not tiny.
+    /// Callers use the result only when the flushed fused sum `u` is ±FLT_MIN.
+    /// Return zero with u's sign if the interpreter rounds the magnitude below FLT_MIN,
+    /// otherwise return u. On NVIDIA, scaling by 2^128 moves FLT_MIN to 4.0 and the
+    /// 53-bit tie threshold from 2^-180 to 2^-52 so the decision needs only normal f32s.
     fn fused_tiny_fn(&mut self) -> u32 {
         if let Some(f) = self.fused_tiny_fn {
             return f;
         }
+        if !self.opts.target.nvidia_shapes {
+            return self.fused_tiny_fn_u64();
+        }
+        let (u32_ty, f32_ty, bool_ty) = (
+            self.b.ty_u32(),
+            self.b.ty_f32(),
+            self.b.ty_bool(),
+        );
+        let saved_cache = std::mem::take(&mut self.cache);
+        let (state, p) = self.b.begin_helper_function(
+            "fused_tiny",
+            u32_ty,
+            &[f32_ty, f32_ty, f32_ty, u32_ty],
+            FUNC_CONTROL_NONE,
+        );
+        let u = p[3];
+        let sign_mask = self.b.const_u32(0x8000_0000);
+        let flt_min = self.b.const_u32(0x0080_0000);
+        let usign = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[u, sign_mask]);
+        // Flip the sum's sign when u is negative so the threshold is always +4.0.
+        let [a_adj, c_adj] = [p[0], p[2]].map(|x| {
+            let bits = self.b.bitcast(u32_ty, x);
+            self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[bits, usign])
+        });
+
+        // At ±FLT_MIN a zero factor leaves c unchanged, even for legacy 0 * Inf or 0 * NaN.
+        let fzero = self.b.const_f32(0.0);
+        let [an, bn] = [p[0], p[1]].map(|x| self.b.emit_res(OP_F_ORD_NOT_EQUAL, bool_ty, &[x, fzero]));
+        let ok = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[an, bn]);
+
+        // Only ±FLT_MIN results use this decision, even in a group. By the grid bound in
+        // fused_unsettled, |c| < 2^-76, so |a*b| < 2^-75. With both factors nonzero,
+        // input flushing gives |a|, |b| >= 2^-126, so both are below 2^51 in magnitude.
+        // Scaling each by 2^64 and c twice by 2^64 is therefore exact.
+        let scale = self.b.const_f32(f32::from_bits(191 << 23));
+        let a = self.b.bitcast(f32_ty, a_adj);
+        let c = self.b.bitcast(f32_ty, c_adj);
+        let [a_s, b_s, c1] = [a, p[1], c].map(|x| self.b.emit_res(OP_F_MUL, f32_ty, &[x, scale]));
+        let c_s = self.b.emit_res(OP_F_MUL, f32_ty, &[c1, scale]);
+
+        // FastTwoSum(c_s, -4.0) is exact because |c_s| >= 4.0 whenever c_s != 0. The interpreter
+        // rounds the exact sum to 53-bit double first, so values in [4.0 - 2^-52, 4.0] round to
+        // +4.0 (even LSB) and are not tiny. When c_adj == +FLT_MIN (c_s == +4.0), pass +2^-52
+        // into the FMA and compare < 0 so products within 2^-99 of -2^-52 do not lose precision;
+        // for all other c_s, |a_s * b_s| >= 2^-22 so its 48-bit LSB is >= 2^-69 and d1 is exact
+        // around -2^-52, making d < -2^-52 exact.
+        let four = self.b.const_f32(4.0);
+        let half_ulp53 = self.b.const_f32(f32::from_bits(0x2580_0000));
+        let neg_half_ulp53 = self.b.const_f32(f32::from_bits(0xa580_0000));
+        let c_is_four = self.b.emit_res(OP_I_EQUAL, bool_ty, &[c_adj, flt_min]);
+        let s_sub = self.b.emit_res(OP_F_SUB, f32_ty, &[c_s, four]);
+        let t_sub = self.b.emit_res(OP_F_SUB, f32_ty, &[c_s, s_sub]);
+        let err_sub = self.b.emit_res(OP_F_SUB, f32_ty, &[t_sub, four]);
+        let s = self.b.select(f32_ty, c_is_four, half_ulp53, s_sub);
+        let err = self.b.select(f32_ty, c_is_four, fzero, err_sub);
+        let thresh = self.b.select(f32_ty, c_is_four, fzero, neg_half_ulp53);
+        let d1 = self.b.glsl(f32_ty, GLSL_FMA, &[a_s, b_s, s]);
+        let d = self.b.emit_res(OP_F_ADD, f32_ty, &[d1, err]);
+        let neg = self.b.emit_res(OP_F_ORD_LESS_THAN, bool_ty, &[d, thresh]);
+        // Select over `false` instead of `OpLogicalAnd` so any overflow/NotInf poison in the
+        // dead scaled-FMA arm when `!ok` (e.g. a zero factor paired with 2^127) is discarded.
+        let c_false = self.b.const_bool(false);
+        let tiny = self.b.select(bool_ty, ok, neg, c_false);
+        let settled = self.b.select(u32_ty, tiny, usign, u);
+        self.b.ret_val(settled);
+        let f = self.b.end_helper_function(state);
+        self.b.name(f, "fused_tiny");
+        self.invalidate_cache();
+        self.cache = saved_cache;
+        self.fused_tiny_fn = Some(f);
+        f
+    }
+
+    /// Integer fallback for non-NVIDIA software-flush targets where GLSL `Fma` is not guaranteed
+    /// to round once.
+    fn fused_tiny_fn_u64(&mut self) -> u32 {
         let (u32_ty, u64_ty, f32_ty, bool_ty) = (
             self.b.ty_u32(),
             self.b.ty_u64(),
@@ -3192,6 +3475,7 @@ impl<'a> LoweringCtx<'a> {
         );
         let saved_cache = std::mem::take(&mut self.cache);
         let (state, p) = self.b.begin_helper_function(
+            "fused_tiny",
             u32_ty,
             &[f32_ty, f32_ty, f32_ty, u32_ty],
             FUNC_CONTROL_NONE,
@@ -3281,27 +3565,30 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn write_fused_f32(&mut self, v: &Valu, ops: [u32; 3], r: u32) {
-        if self.flush_f32
-            && let Some(reg) = self.groupable_fused(v)
-        {
-            let (u, at_min) = self.fused_unsettled(ops[2], r);
-            if let Some(at_min) = at_min {
-                let bool_ty = self.b.ty_bool();
-                self.fused_any = Some(match self.fused_any {
-                    Some(any) => self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[any, at_min]),
-                    None => at_min,
-                });
-                self.fused_group.push(PendingFused { reg, abc: ops, u, at_min });
-            }
-            self.write_f32_bits(v, r, Some(u));
-            return;
-        }
         if self.flush_f32 {
-            let u = self.settle_fused(ops, r);
+            let u = self.fused_bits(v, ops, r, v.omod);
             self.write_f32_bits(v, r, Some(u));
         } else {
             self.write_valu_dst_f32_flushed(v, r);
         }
+    }
+
+    /// The bits a flushed fused result `r` of `ops` is written as: unsettled where its write joins
+    /// the open group, which owes it the decision, else settled here.
+    fn fused_bits(&mut self, v: &Valu, ops: [u32; 3], r: u32, omod: u8) -> u32 {
+        let Some(reg) = self.groupable_fused(v) else {
+            return self.settle_fused(ops, r, omod);
+        };
+        let (u, at_min) = self.fused_unsettled(ops, r, omod);
+        if let Some(at_min) = at_min {
+            let bool_ty = self.b.ty_bool();
+            self.fused_any = Some(match self.fused_any {
+                Some(any) => self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[any, at_min]),
+                None => at_min,
+            });
+            self.fused_group.push(PendingFused { reg, abc: ops, u, at_min });
+        }
+        u
     }
 
     fn legacy_fma_f32(&mut self, a: u32, b: u32, c: u32) -> u32 {
@@ -3422,7 +3709,16 @@ impl<'a> LoweringCtx<'a> {
                     &natural
                 };
                 let sources = [self.read_vop3p_pair_u16(v, 0, true), self.read_vop3p_pair_u16(v, 1, true)];
-                let acc = self.flush_f32_input(acc);
+                let acc = if self.flush_f32
+                    && !self.fp_clean.src_is_clean(
+                        self.at as usize,
+                        if name == "v_dot2c_f32_f16" { 3 } else { 2 },
+                    )
+                {
+                    self.flush_f32_input(acc)
+                } else {
+                    acc
+                };
                 let mut sum = self.b.bitcast(f32_ty, acc);
                 if v.neg & 4 != 0 {
                     sum = self.b.emit_res(OP_F_NEGATE, f32_ty, &[sum]);
@@ -3466,17 +3762,19 @@ impl<'a> LoweringCtx<'a> {
         match *op {
             Operand::Scalar { code, .. } => {
                 let c = code & 0x7F;
-                if self.w64.active()
-                    && self.in_region
-                    && let Some(&(var, 0, _)) = self.region_pending.get(&c)
+                if let Some(&b) = self.lane_bool_cache.get(&c) {
+                    return b;
+                }
+                if self.in_region
+                    && (self.w64.active() || self.opts.target.nvidia_shapes || self.ray_lane_predicates && self.exec_all && code <= 106)
+                    && let Some(&(pred, 0, _, _)) = self.region_pending.get(&c)
                     && (!self.wave64
                         || matches!(
                             self.region_pending.get(&(c.saturating_add(1) & 0x7F)),
-                            Some(&(v2, 1, _)) if v2 == var
+                            Some(&(p2, 1, _, _)) if p2 == pred
                         ))
                 {
-                    let bool_ty = self.b.ty_bool();
-                    return self.b.load(bool_ty, var);
+                    return pred;
                 }
                 let lo = self.read_sgpr(code);
                 let hi = if self.wave64 {
@@ -3806,11 +4104,24 @@ impl<'a> LoweringCtx<'a> {
 
     fn read_valu_f32(&mut self, v: &Valu, idx: usize) -> u32 {
         let u = self.read_valu_u32(v, idx);
-        let u = self.flush_f32_input(u);
+        let u = if self.flush_f32 && !self.fp_clean.src_is_clean(self.at as usize, idx) {
+            self.flush_f32_input(u)
+        } else {
+            u
+        };
         self.f32_source(v, idx, u)
     }
 
     fn f32_source(&mut self, v: &Valu, idx: usize, u: u32) -> u32 {
+        if let Some(mut k) = self.b.const_u32_val(u) {
+            if (v.abs >> idx) & 1 != 0 {
+                k &= 0x7fff_ffff;
+            }
+            if (v.neg >> idx) & 1 != 0 {
+                k ^= 0x8000_0000;
+            }
+            return self.b.const_f32_bits(k);
+        }
         let f32_ty = self.b.ty_f32();
         let mut f = self.b.bitcast(f32_ty, u);
         if (v.abs >> idx) & 1 != 0 {
@@ -4056,6 +4367,20 @@ impl<'a> LoweringCtx<'a> {
 
     /// The half of the f32 `x` rounded toward zero, on its bits: NVIDIA folds `UnpackHalf2x16(PackHalf2x16(x))` to `x`, so a host `PackHalf2x16` cannot be corrected from its own result.
     /// A denormal gives a signed zero, past the largest half the largest half, a NaN a quiet NaN keeping the sign and top ten payload bits (`v_cvt_pkrtz_f16_f32`).
+    /// The f32 `f` as a half toward zero, in the low 16 bits of a u32: `PackHalf2x16` where the
+    /// host's rounds toward zero (RADV's `v_cvt_pkrtz_f16_f32`), worked out on the bits elsewhere.
+    pub(super) fn half_bits_toward_zero(&mut self, f: u32) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        if self.opts.target.pack_half_not_rtz {
+            let bits = self.b.bitcast(u32_ty, f);
+            self.bits_toward_zero(bits)
+        } else {
+            let (vec2_ty, zero) = (self.b.ty_vec2_f32(), self.b.const_f32(0.0));
+            let pair = self.b.composite_construct(vec2_ty, &[f, zero]);
+            self.b.glsl(u32_ty, GLSL_PACK_HALF_2X16, &[pair])
+        }
+    }
+
     fn bits_toward_zero(&mut self, bits: u32) -> u32 {
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
@@ -4228,7 +4553,7 @@ impl<'a> LoweringCtx<'a> {
         if flush && self.flush_f32 {
             let u32_ty = self.b.ty_u32();
             let u = self.b.bitcast(u32_ty, f);
-            bits = Some(self.flush_f32_bits(u));
+            bits = Some(self.flush_f32_dst_bits(u));
         }
         self.write_f32_bits(v, f, bits);
     }
@@ -4276,13 +4601,16 @@ impl<'a> LoweringCtx<'a> {
                 bits = Some(kept);
             }
         }
-        if v.clamp && self.flush_f32 {
+        if v.clamp && self.flush_f32 && !self.fp_clean.dst_no_zero_sign(self.at as usize) {
             let u = match bits {
                 Some(u) => u,
                 None => self.b.bitcast(u32_ty, f),
             };
             bits = Some(self.clamp_flushed_f32(u));
         } else if v.clamp {
+            if let Some(u) = bits.take() {
+                f = self.b.bitcast(f32_ty, u);
+            }
             let z = self.b.const_f32(0.0);
             let o = self.b.const_f32(1.0);
             f = self.b.glsl(f32_ty, GLSL_N_CLAMP, &[f, z, o]);
@@ -4386,6 +4714,25 @@ impl<'a> LoweringCtx<'a> {
         let u = self.b.bitcast(u64_ty, f);
         self.write_valu_dst_u64(v, u);
     }
+}
+
+/// The bits of the least float `t` with `t * |k|` exactly 2^-126 or more, for a flushed constant
+/// `k`; `None` where no flushed factor gives a product below it (`|k| >= 1`, a zero or a NaN).
+fn least_factor_not_tiny(k: u32) -> Option<u32> {
+    let k = f64::from(f32::from_bits(k & 0x7fff_ffff));
+    let min = f64::from(f32::MIN_POSITIVE);
+    if k == 0.0 || k >= 1.0 || k.is_nan() {
+        return None;
+    }
+    // A product of two floats is exact in a double.
+    let mut t = (min / k) as f32;
+    while f64::from(t) * k >= min {
+        t = f32::from_bits(t.to_bits() - 1);
+    }
+    while f64::from(t) * k < min {
+        t = f32::from_bits(t.to_bits() + 1);
+    }
+    Some(t.to_bits())
 }
 
 /// A fused result written unsettled, owed its FLT_MIN decision at the group's close.

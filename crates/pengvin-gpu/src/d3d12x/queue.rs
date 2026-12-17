@@ -1,7 +1,6 @@
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Once, OnceLock};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -13,7 +12,7 @@ use crate::object::{
     self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid,
 };
 use crate::resource::{self, PAGEABLE_IIDS};
-use crate::vk::compose::SDR_COLOR_SPACE;
+use crate::vk::compose::Space;
 
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
@@ -52,8 +51,13 @@ impl Drop for CommandQueue {
         if let Some(line) = &line
             && !line.ops.is_empty()
         {
-            for _ in line.ops.iter().filter(|p| matches!(p.op, Op::Present(..))) {
-                super::flips::sent(super::flips::Flip { point: None, shown: None });
+            for p in &line.ops {
+                if let Op::Present(_, _, _, token, plan) = p.op {
+                    crate::pacing::presented(token, false, None);
+                    if plan.is_some() {
+                        crate::pacing::policy().settled();
+                    }
+                }
             }
             tracing::warn!(
                 held = line.ops.len(),
@@ -69,8 +73,9 @@ impl Drop for CommandQueue {
 enum Op {
     Execute(Vec<VkCommandBuffer>),
     Signal { fence: fence::FenceRef, sem: VkSemaphore, value: u64 },
-    /// The planes, and the title's frame current at PresentX (Anti-Lag's PRESENT index).
-    Present(Vec<backend::PresentPlane>, u64),
+    /// The planes, the title's frame current at PresentX (Anti-Lag's PRESENT index), and the token of the frame
+    /// presented (its flip wait waits for it).
+    Present(Vec<backend::PresentPlane>, u64, Option<crate::frame::QueuedPresent>, u64, Option<crate::pacing::Plan>),
     Mappings(Box<dyn FnOnce() + Send>),
 }
 
@@ -87,6 +92,9 @@ struct Pending {
     after: u64,
     barrier: Option<u64>,
     given: u64,
+    /// The sampled run and present boundary this batch was enqueued under, so a deferred send is
+    /// timed against them rather than against whatever run and boundary are current when it goes.
+    mark: Option<crate::frame::PresentMark>,
     structures: Option<Holds>,
     stood: Option<Instant>,
     stalled: bool,
@@ -95,9 +103,23 @@ struct Pending {
     saw_unsent: bool,
 }
 
+fn invalidate_feed() {
+    if let Some(vk) = backend::initialized()
+        && let Ok(provider) = vk.ctx.title_provider()
+        && let Some(arena) = provider.arena()
+    {
+        arena.invalidate_feed();
+    }
+}
+
 impl Pending {
+    fn feed(&self, covered: u64) -> sync::QueuedFeed {
+        let barrier = !self.waits.is_empty() || matches!(self.hold, Some(Hold::Memory(_)));
+        sync::QueuedFeed { given: (!barrier).then_some(self.given), covered }
+    }
+
     fn new(waits: Vec<FenceWait>, hold: Option<Hold>, op: Op) -> Self {
-        Pending { waits, hold, op, after: 0, barrier: None, given: 0, structures: None, stood: None, stalled: false, counted_long: false, counted_hang: false, saw_unsent: false }
+        Pending { waits, hold, op, after: 0, barrier: None, given: 0, mark: None, structures: None, stood: None, stalled: false, counted_long: false, counted_hang: false, saw_unsent: false }
     }
 }
 
@@ -118,7 +140,7 @@ pub(crate) struct Gate {
 
 impl Gate {
     pub(crate) fn new(at: u64, func: u32, reference: u64, mask: u64, wide: bool) -> Option<Gate> {
-        let aligned = at % if wide { 8 } else { 4 } == 0;
+        let aligned = at.is_multiple_of(if wide { 8 } else { 4 });
         ((2..=7).contains(&func) && at != 0 && aligned).then_some(Gate { at, func, reference, mask, wide })
     }
 
@@ -155,7 +177,7 @@ impl Mark {
     }
 }
 
-static MARKED: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
+static MARKED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 pub(crate) fn marked(cmd: VkCommandBuffer, at: u64, value: u64, wide: bool) {
     {
         let mut cells = MARKED.lock().unwrap_or_else(|e| e.into_inner());
@@ -209,7 +231,20 @@ struct Order {
     applying: u32,
     lane_busy: [bool; sync::LANES],
     in_flight_gpu_waits: usize,
+    /// Where the count of card memory waits is told, and what it was last told.
+    card_waits_at: CardWaitsAt,
+    card_waits_told: usize,
     mark_seq: u64,
+}
+
+/// The atomic an [`Order`] tells its count of card memory waits: [`CARD_WAITS`], or a test's own.
+#[derive(Clone, Copy)]
+struct CardWaitsAt(&'static AtomicUsize);
+
+impl Default for CardWaitsAt {
+    fn default() -> Self {
+        Self(&CARD_WAITS)
+    }
 }
 
 /// Page-mapping copies are applied as soon as handed: the kernel orders its page-table job against submissions, so earlier work reads the old mapping and later work the new one.
@@ -226,6 +261,17 @@ impl Barriers {
 }
 
 impl Order {
+    fn pop(&mut self, key: usize, invalidate: impl FnOnce()) -> Option<(Pending, sync::QueuedFeed)> {
+        let pending = self.lines.get_mut(&key)?.ops.pop_front()?;
+        // take_in numbers every line under ORDER before the ensuing dirty-page scan.
+        let feed = pending.feed(self.given);
+        // Even a Signal or empty Execute can consume a CPU wait without flushing.
+        if feed.given.is_none() {
+            invalidate();
+        }
+        Some((pending, feed))
+    }
+
     fn sent(&mut self, (sem, point): (VkSemaphore, u64), marks: &[sync::Marked]) {
         let Some(vk) = backend::get() else {
             return;
@@ -318,10 +364,52 @@ impl Order {
     }
 
     fn gpu_waits_running(&mut self) -> &[(VkSemaphore, u64)] {
-        if let Some(vk) = backend::get() {
-            self.gpu_waits.retain(|&(sem, point)| vk.semaphore_value(sem) < point);
-        }
+        let vk = backend::get();
+        self.gpu_waits_running_with(|sem| vk.map_or(0, |vk| vk.semaphore_value(sem)))
+    }
+
+    fn gpu_waits_running_with(
+        &mut self,
+        reached_value: impl Fn(VkSemaphore) -> u64,
+    ) -> &[(VkSemaphore, u64)] {
+        self.gpu_waits.retain(|&(sem, point)| reached_value(sem) < point);
+        self.publish_card_waits();
         &self.gpu_waits
+    }
+
+    /// A list with a memory wait the card runs is about to be sent: counted before its submission
+    /// reads `pager_vram::staged`.
+    fn card_wait_sending(&mut self) {
+        self.in_flight_gpu_waits += 1;
+        self.publish_card_waits();
+    }
+
+    /// The list [`Self::card_wait_sending`] counted was handed to the card at `point`, or its
+    /// sending failed, perhaps once the list was sent (a retile flush after it can fail): then it
+    /// is taken as sent at its lane's `last` point. It stays counted until the card reaches that
+    /// point, whatever the title does with the list meanwhile.
+    fn card_wait_sent(
+        &mut self,
+        point: Option<(VkSemaphore, u64)>,
+        last: impl FnOnce() -> Option<(VkSemaphore, u64)>,
+    ) {
+        if let Some(point) = point.or_else(last) {
+            self.gpu_waits.push(point);
+            self.unnumber_copies();
+        }
+        self.in_flight_gpu_waits -= 1;
+        self.publish_card_waits();
+    }
+
+    /// Tells `card_waits_at` ([`card_waits_running`]'s) how many lists with a memory wait the card
+    /// runs are being sent or were sent and not seen passed, after every change of either, under
+    /// the order's lock. Stored only when it changed, so most queue calls store nothing.
+    fn publish_card_waits(&mut self) {
+        let running = self.in_flight_gpu_waits + self.gpu_waits.len();
+        if running != self.card_waits_told {
+            self.card_waits_told = running;
+            self.card_waits_at.0.store(running, Ordering::SeqCst);
+        }
     }
 
     fn unnumber_copies(&mut self) {
@@ -509,6 +597,7 @@ fn take_in(order: &mut Order, key: usize, lane: usize, pending: Vec<Pending>) {
     let mappings = &mut order.mappings;
     for mut p in pending {
         if matches!(p.op, Op::Mappings(..)) {
+            invalidate_feed();
             // A copy that waits on a fence or behind other work can wait on work the title gives
             // later, so holding that work behind it could stand both still: it keeps the old order.
             let ordered = ready(&p.waits) && line.ops.iter().all(|o| o.barrier.is_some());
@@ -518,7 +607,16 @@ fn take_in(order: &mut Order, key: usize, lane: usize, pending: Vec<Pending>) {
                 mappings.unapplied.insert(mappings.asked);
             }
         }
+        // Preserve the boundary at enqueue, even if a worker delays submission.
+        match &p.op {
+            Op::Execute(cmds) => crate::vk::dlssg::enqueued(key, cmds),
+            Op::Present(_, frame, ..) => crate::vk::dlssg::present_enqueued(key, *frame),
+            _ => {}
+        }
         p.after = p.barrier.map_or(mappings.asked, |n| n - 1);
+        if let Op::Present(_, _, Some(timing), _, _) = &mut p.op {
+            timing.queued_at_ns = crate::frame::monotonic_ns();
+        }
         order.given += 1;
         p.given = order.given;
         line.ops.push_back(p);
@@ -527,6 +625,18 @@ fn take_in(order: &mut Order, key: usize, lane: usize, pending: Vec<Pending>) {
 
 pub(crate) fn cpu_signaled() {
     drain(order());
+}
+
+/// Lists with a memory wait the card runs, being sent or sent and not seen passed: such a list
+/// starts its work when the title writes that memory, with no queue point and so no prologue in
+/// between. Counted from before its submission reads `pager_vram::staged` until the card reaches
+/// its point.
+static CARD_WAITS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a list with a memory wait the card runs may run ([`CARD_WAITS`]). No lock: one atomic
+/// load, SeqCst for `pager_vram::place`'s handshake with the submission.
+pub(crate) fn card_waits_running() -> bool {
+    CARD_WAITS.load(Ordering::SeqCst) != 0
 }
 
 fn held(order: &mut Order, key: usize, by: Holds) {
@@ -603,14 +713,11 @@ fn drain(mut order: OrderGuard) {
                     break;
                 }
                 let lane = line.lane;
-                let Some(popped) = order.lines.get_mut(&key).and_then(|l| l.ops.pop_front()) else {
+                let Some((popped, mut feed)) = order.pop(key, invalidate_feed) else {
                     break;
                 };
                 released_stand(&popped);
-                let Pending { waits, op, hold, barrier, given, .. } = popped;
-                if TICKING.with(std::cell::Cell::get) && matches!(hold, Some(Hold::Memory(_))) {
-                    RELEASED_ON_TICK.fetch_add(1, Ordering::Relaxed);
-                }
+                let Pending { waits, op, hold, barrier, given, mark, .. } = popped;
                 let (mut points, wait_fences): (Vec<_>, Vec<_>) =
                     waits.into_iter().map(|wait| ((wait.sem, wait.value), wait.fence)).unzip();
                 points.extend(writer);
@@ -629,41 +736,40 @@ fn drain(mut order: OrderGuard) {
                     Op::Execute(cmds) => {
                         let marks = sync::marks_in(&cmds);
                         let has_gpu_wait = sync::waits_on_gpu(&cmds);
-                        if has_gpu_wait {
-                            order.in_flight_gpu_waits += 1;
-                        }
-                        let mut point = None;
                         // A DMA lane may send a retile flush after the lists (`flush_after_dma`),
                         // which a `Signal` of its own waits for and one in the lists' batch would not;
                         // an A8 copy's record can fail before the send.
                         let queued = order.lines.get(&key).and_then(|l| l.ops.front()).is_some_and(|p| matches!(p.op, Op::Signal { .. }));
                         let dma = backend::get().is_some_and(|vk| vk.lane_is_dma(lane));
-                        let rider = if may_ride(staged.is_some(), dma, super::readback::recorded_on(&cmds)) {
+                        let readback = super::readback::recorded_on(&cmds);
+                        if readback || has_gpu_wait || staged.is_some() {
+                            feed.given = None;
+                        }
+                        let rider = if may_ride(staged.is_some(), dma, readback) {
                             order.rider(key)
                         } else {
                             None
                         };
                         super::sends::behind(queued, rider.is_some());
-                        order = unlocked_submit(order, key, lane, Some(given), || {
-                            point = execute_now(lane, &cmds, &points, wait_fences, staged, rider.as_ref());
-                        });
-                        if has_gpu_wait {
-                            order.in_flight_gpu_waits -= 1;
-                        }
-                        if let Some(point) = point {
-                            order.sent(point, &marks);
-                            if has_gpu_wait {
-                                order.gpu_waits_running();
-                                order.gpu_waits.push(point);
-                                order.unnumber_copies();
+                        let send = |order| {
+                            let mut point = None;
+                            let mut order = unlocked_submit(order, key, lane, Some(given), || {
+                                point = execute_now(lane, &cmds, &points, wait_fences, staged, rider.as_ref(), mark, feed);
+                            });
+                            if let Some(point) = point {
+                                order.sent(point, &marks);
                             }
-                        }
+                            (order, point)
+                        };
+                        let vk = backend::get();
+                        let reached = |sem| vk.map_or(0, |vk| vk.semaphore_value(sem));
+                        order = send_counted(order, has_gpu_wait, send, || sync::last_point(lane), reached);
                     }
                     Op::Signal { fence, sem, value } => {
                         order = unlocked_submit(order, key, lane, Some(given), || {
                             let sent = signal_now(lane, &points, sem, value);
                             if let Ok(point) = sent {
-                                fence.mark_submitted(value, lane, point);
+                                fence.mark_submitted(value);
                                 let mut fences = wait_fences;
                                 // One reference covers a fence used as both a wait and a signal.
                                 fences.retain(|wait| wait.this() != fence.this());
@@ -672,18 +778,27 @@ fn drain(mut order: OrderGuard) {
                             }
                         });
                     }
-                    Op::Present(planes, title_frame) => {
+                    Op::Present(planes, title_frame, timing, token, plan) => {
+                        let timing = timing.map(|call| {
+                            let hold_ns = crate::frame::monotonic_ns() - call.queued_at_ns;
+                            crate::light::Counter::Queue.add(hold_ns);
+                            (call, hold_ns)
+                        });
                         order = unlocked(order, key, || {
                             let _submitting = crate::um::bind_stats::submitting();
                             crate::um::flush_at_queue_point();
-                            backend::present_planes(
+                            let shown = backend::present_planes(
                                 &planes,
                                 title_frame,
                                 &points,
                                 wait_fences,
                                 lane,
+                                timing,
+                                feed,
+                                token,
+                                plan,
                             );
-                            super::flips::sent(super::flips::Flip { point: sync::last_point(sync::GRAPHICS), shown: crate::vk::shown::take_presented() });
+                            crate::pacing::presented(token, shown, sync::last_point(sync::GRAPHICS));
                             crate::d3d12x::bound::presented();
                         });
                     }
@@ -698,6 +813,7 @@ fn drain(mut order: OrderGuard) {
                         }
                         let apply = Box::new(move || {
                             apply();
+                            invalidate_feed();
                             drop(wait_fences);
                         });
                         if let Some((_, _, apply)) = remap((key, barrier, apply)) {
@@ -732,7 +848,7 @@ pub(crate) fn start_drain() {
             crate::topology::pin_background_worker();
             let (pending, wake) = &POST_REMAP_DRAIN;
             loop {
-                let ticked = {
+                {
                     let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
                     let mut ticked = false;
                     while !*p && !ticked {
@@ -741,16 +857,8 @@ pub(crate) fn start_drain() {
                         ticked = timeout.timed_out() && !*p;
                     }
                     *p = false;
-                    ticked
-                };
-                if ticked {
-                    TICK_DRAINS.fetch_add(1, Ordering::Relaxed);
-                    TICKING.with(|t| t.set(true));
-                    drain(order());
-                    TICKING.with(|t| t.set(false));
-                } else {
-                    drain(order());
                 }
+                drain(order());
             }
         });
         if let Err(error) = spawned {
@@ -815,44 +923,14 @@ fn published_could_meet(gate: &Gate) -> bool {
         .any(|&(at, value)| Mark { value, wide: true, sem: 0, point: 0, seq: 0 }.shows(at, gate).is_some())
 }
 
-/// How long a memory wait stands on a published word alone (no marker sent) before it is counted
-/// in `store_waits_long`. Measured: the title's store comes every 72.5 ms at the median, and the
+/// How long a memory wait stands on a published word alone (no marker sent) before it is said
+/// to stand long. Measured: the title's store comes every 72.5 ms at the median, and the
 /// longest gap was 2.5 s.
 const STORE_LONG_AFTER: Duration = Duration::from_secs(5);
 
 const STALL_AFTER: Duration = Duration::from_millis(100);
 
 const TICK: Duration = Duration::from_millis(100);
-
-static MEMORY_STALLS: AtomicU64 = AtomicU64::new(0);
-static STALLS_LONG: AtomicU64 = AtomicU64::new(0);
-static STOOD_ON_UNSENT: AtomicU64 = AtomicU64::new(0);
-static STORE_WAITS_LONG: AtomicU64 = AtomicU64::new(0);
-static TICK_DRAINS: AtomicU64 = AtomicU64::new(0);
-static RELEASED_ON_TICK: AtomicU64 = AtomicU64::new(0);
-static SKIPPED_EMPTY: AtomicU64 = AtomicU64::new(0);
-
-thread_local! {
-    static TICKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-pub(crate) fn memory_stalls() -> u64 {
-    MEMORY_STALLS.load(Ordering::Relaxed)
-}
-
-pub(crate) fn skipped_empty_lists() -> u64 {
-    SKIPPED_EMPTY.load(Ordering::Relaxed)
-}
-
-pub(crate) fn memory_wait_counts() -> (u64, u64, u64, u64, u64) {
-    (
-        MEMORY_STALLS.load(Ordering::Relaxed),
-        STALLS_LONG.load(Ordering::Relaxed),
-        STOOD_ON_UNSENT.load(Ordering::Relaxed),
-        STORE_WAITS_LONG.load(Ordering::Relaxed),
-        RELEASED_ON_TICK.load(Ordering::Relaxed),
-    )
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stand {
@@ -881,11 +959,8 @@ fn released_stand(front: &Pending) {
         return;
     }
     match stand_cause(front) {
-        Stand::Unsent => {
-            STOOD_ON_UNSENT.fetch_add(1, Ordering::Relaxed);
-        }
+        Stand::Unsent => {}
         Stand::Nothing => {
-            MEMORY_STALLS.fetch_add(1, Ordering::Relaxed);
             static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
             let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
             if seen.len() < 64 && !seen.contains(&gate.at) {
@@ -935,7 +1010,6 @@ fn stand(order: &mut Order, key: usize) {
             if let Some(front) = order.lines.get_mut(&key).and_then(|l| l.ops.front_mut()) {
                 front.counted_long = true;
             }
-            STORE_WAITS_LONG.fetch_add(1, Ordering::Relaxed);
             static SEEN_LONG: Mutex<Vec<u64>> = Mutex::new(Vec::new());
             let mut seen = SEEN_LONG.lock().unwrap_or_else(|e| e.into_inner());
             if seen.len() < 64 && !seen.contains(&gate.at) {
@@ -973,7 +1047,6 @@ fn count_hang(order: &mut Order, key: usize, gate: &Gate, cause: &str) {
         return;
     }
     front.counted_hang = true;
-    STALLS_LONG.fetch_add(1, Ordering::Relaxed);
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     if LOGGED.fetch_add(1, Ordering::Relaxed) < 64 {
         tracing::warn!(at = format_args!("{:#x}", gate.at), func = gate.func, reference = gate.reference, cause, "a wait on memory stands 5 s with no writer sent");
@@ -991,6 +1064,11 @@ fn released_inner(start: u64, len: u64) {
         return;
     }
     let end = start.saturating_add(len);
+    MARKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extract_if(start.saturating_sub(3)..end, |_| true)
+        .for_each(drop);
     PUBLISHED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1093,6 +1171,29 @@ fn unlocked(mut order: OrderGuard, key: usize, work: impl FnOnce()) -> OrderGuar
     order
 }
 
+/// Sends lists through `send`, which hands the order back with the point they were sent at, if
+/// any. A list with a memory wait the card runs (`card_wait`) is counted from before `send`, so
+/// before its submission reads `pager_vram::staged`, until the card reaches that point
+/// (`reached`), or the lane's `last` point if `send` gave none: the send may have failed once the
+/// lists went out (a retile flush after them).
+fn send_counted<G: std::ops::DerefMut<Target = Order>>(
+    mut order: G,
+    card_wait: bool,
+    send: impl FnOnce(G) -> (G, Option<(VkSemaphore, u64)>),
+    last: impl FnOnce() -> Option<(VkSemaphore, u64)>,
+    reached: impl Fn(VkSemaphore) -> u64,
+) -> G {
+    if card_wait {
+        order.card_wait_sending();
+    }
+    let (mut order, point) = send(order);
+    if card_wait {
+        order.gpu_waits_running_with(reached);
+        order.card_wait_sent(point, last);
+    }
+    order
+}
+
 fn unlocked_submit(
     mut order: OrderGuard,
     key: usize,
@@ -1133,6 +1234,7 @@ fn may_ride(a8_copy: bool, dma_lane: bool, readback: bool) -> bool {
     !a8_copy && !dma_lane && !readback
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_now(
     lane: usize,
     cmds: &[VkCommandBuffer],
@@ -1140,18 +1242,20 @@ fn execute_now(
     fences: Vec<fence::FenceRef>,
     staged: Option<Arc<list::a8_copy::Copy>>,
     signal: Option<&(fence::FenceRef, VkSemaphore, u64)>,
+    mark: Option<crate::frame::PresentMark>,
+    feed: sync::QueuedFeed,
 ) -> Option<(VkSemaphore, u64)> {
     let _submitting = crate::um::bind_stats::submitting();
     crate::um::flush_at_queue_point();
     let a8_copy = staged.is_some();
     let mut fences = fences;
     fences.extend(signal.map(|(fence, _, _)| fence::FenceRef::new(fence.this())));
-    let sent = sync::submit_retaining_fences(lane, cmds, waits, fences, staged, signal.map(|&(_, sem, value)| (sem, value)));
+    let sent = sync::submit_retaining_fences(lane, cmds, waits, fences, staged, signal.map(|&(_, sem, value)| (sem, value)), mark, feed);
     match (&sent, signal) {
-        (Ok(point), Some((fence, _, value))) => fence.mark_submitted(*value, lane, *point),
+        (Ok(_), Some((fence, _, value))) => fence.mark_submitted(*value),
         (Err(_), Some((fence, sem, value))) => {
             if let Ok(point) = signal_now(lane, &[], *sem, *value) {
-                fence.mark_submitted(*value, lane, point);
+                fence.mark_submitted(*value);
                 fence::track_submitted_fences(vec![fence::FenceRef::new(fence.this())], point);
             }
         }
@@ -1303,6 +1407,16 @@ extern "win64" fn execute(this: This, count: u32, lists_ptr: *const This) {
         }
     }
     pending.push(Pending::new(Vec::new(), hold, Op::Execute(batch)));
+    // Kept from here, not from the send: a batch can wait behind a fence past the present it
+    // belongs to, and both the run and the boundary must be the ones current at this call.
+    let reported = pending
+        .iter()
+        .filter(|item| matches!(&item.op, Op::Execute(batch) if !batch.is_empty()))
+        .count() as u64;
+    let mark = crate::frame::present_boundary(reported);
+    for item in &mut pending {
+        item.mark = mark;
+    }
     let waits = q.drain_waits();
     if cmds.is_empty() && waits.is_empty() {
         return;
@@ -1330,7 +1444,6 @@ extern "win64" fn signal(this: This, fence_ptr: This, value: u64) -> HRESULT {
     let waits = q.drain_waits();
     match fence::semaphore(fence_ptr) {
         Some(sem) => {
-            fence::asked(fence_ptr, value, q.lane);
             enqueue(
                 q,
                 waits,
@@ -1468,14 +1581,12 @@ fn note_setup(planes: &[Plane], parameters: Option<&PresentParameters>) {
     if last.as_ref() == Some(&setup) {
         return;
     }
-    let pq = crate::vk::compose::HDR10_PQ_COLOR_SPACE;
     let unshown = setup.planes.len() > 2
-        || setup.planes.iter().filter(|p| p.color_space == pq).count() > 1
         || setup.views.is_some_and(|v| v > 1)
         || setup
             .planes
             .iter()
-            .any(|p| p.resources > 1 || (p.color_space != SDR_COLOR_SPACE && p.color_space != pq));
+            .any(|p| p.resources > 1 || Space::from_dxgi(p.color_space).is_none());
     if unshown {
         tracing::warn!(
             ?setup,
@@ -1493,6 +1604,11 @@ extern "win64" fn present(
     parameters: *const Plane,
     present_parameters: *const PresentParameters,
 ) -> HRESULT {
+    let mut timing = if planes != 0 && !parameters.is_null() {
+        crate::frame::PresentCall::enter()
+    } else {
+        None
+    };
     let mut resolved = Vec::new();
     let given = if parameters.is_null() {
         &[]
@@ -1501,13 +1617,17 @@ extern "win64" fn present(
     };
     note_setup(given, unsafe { present_parameters.as_ref() });
     for plane in given {
+        // A plane of a color space that is not shown is left out here, once.
+        let Some(space) = Space::from_dxgi(plane.color_space) else {
+            continue;
+        };
         if plane.count > 0 && !plane.resources.is_null() {
             let res = unsafe { *plane.resources };
             if let Some(made) = resource::made(res) {
                 let _ = textures::ensure_registered(made.address, &made.desc, textures::Claim { call: "a present", mip: 0 });
                 resolved.push(backend::PresentPlane {
                     image: textures::lookup_native(made.address, &made.desc),
-                    color_space: plane.color_space,
+                    space,
                     source: unsafe { plane.source.as_ref() }.copied(),
                     placement: unsafe { plane.placement.as_ref() }.copied(),
                 });
@@ -1517,11 +1637,25 @@ extern "win64" fn present(
     crate::frame::scripted_present();
     let title_frame = crate::frame::current();
     pengvin_probe::emit!(Present { id: 0, frame: title_frame, step: pengvin_probe::facts::PresentStep::Asked, at: 0 });
+    let token = given.first().map_or(0, |p| p.token);
     if !resolved.is_empty() {
         let q = queue(this);
         let waits = q.drain_waits();
-        super::flips::asked();
-        enqueue(q, waits, Op::Present(resolved, title_frame));
+        // Authorised on the title's thread: held here, it runs no frame ahead.
+        let plan = crate::pacing::policy().authorize(token);
+        enqueue(q, waits, Op::Present(resolved, title_frame, timing.as_mut().and_then(crate::frame::PresentCall::queued).or_else(crate::frame::QueuedPresent::light), token, Some(plan)));
+        return S_OK;
+    }
+    // Nothing made to hand over: its present is done all the same, so that its flip wait ends.
+    crate::pacing::policy().present_done(token, false, None);
+    if !given.is_empty()
+        && let Some(call) = timing.as_mut().and_then(crate::frame::PresentCall::queued)
+    {
+        if let Some(vk) = backend::get() {
+            let _ = vk.present_native(&[], crate::vk::compose::Output::Sdr, title_frame, Some((call, 0)));
+        } else {
+            drop(call.begin(0));
+        }
     }
     S_OK
 }
@@ -1678,6 +1812,44 @@ mod tests {
     fn signal_op(object: &crate::object::Object, value: u64) -> Op {
         let this = std::ptr::from_ref(object);
         Op::Signal { fence: fence::FenceRef::new(this), sem: 9, value }
+    }
+
+    #[test]
+    fn queued_submissions_flush_again_after_fence_and_memory_waits() {
+        let object = crate::object::Object::new(&RIDER_TABLE);
+        let wait = FenceWait { fence: fence::FenceRef::new(&raw const object), sem: 3, value: 1 };
+        let gate = Gate::new(8, 3, 1, u64::MAX, true).unwrap();
+        let queued = [
+            Pending::new(vec![wait], None, Op::Present(vec![], 0, None, 0, None)),
+            Pending::new(vec![], Some(Hold::Memory(gate)), Op::Execute(vec![1])),
+            Pending::new(vec![], None, Op::Present(vec![], 0, None, 0, None)),
+        ];
+        let mut coverage = crate::vk::arena::FeedState::default();
+        coverage.ready(coverage.begin(Some(1)).unwrap(), 3);
+
+        for (mut pending, flush) in queued.into_iter().zip([true, true, false]) {
+            pending.given = 2;
+            let batch = pending.feed(3);
+            assert_eq!(coverage.begin(batch.given).is_some(), flush);
+        }
+    }
+
+    #[test]
+    fn popping_a_wait_without_a_scan_invalidates_the_following_submission() {
+        let object = crate::object::Object::new(&RIDER_TABLE);
+        for op in [signal_op(&object, 2), Op::Execute(vec![])] {
+            let wait = FenceWait { fence: fence::FenceRef::new(&raw const object), sem: 3, value: 1 };
+            let mut order = Order::default();
+            take_in(&mut order, 1, 0, vec![
+                Pending::new(vec![wait], None, op),
+                Pending::new(vec![], None, Op::Execute(vec![1])),
+            ]);
+            let mut coverage = crate::vk::arena::FeedState::default();
+            coverage.ready(coverage.begin(None).unwrap(), order.given);
+            order.pop(1, || coverage.invalidate()).unwrap();
+            let (_, next) = order.pop(1, || coverage.invalidate()).unwrap();
+            assert!(coverage.begin(next.given).is_some());
+        }
     }
 
     #[test]
@@ -1901,6 +2073,44 @@ mod tests {
 
         assert!(matches!(order.holding(&order.lines[&2]), Some(Holds::LINE)));
         assert!(order.holding(&order.lines[&3]).is_none());
+    }
+
+    #[test]
+    fn a_list_with_a_card_memory_wait_counts_from_before_its_send_until_the_card_reaches_its_point() {
+        enum Step {
+            /// A send of lists with a card memory wait or not, which gave a point or none, on a
+            /// lane whose last point is `last`.
+            Send { card_wait: bool, sent: Option<u64>, last: Option<u64> },
+            /// The card reached a point.
+            Card(u64),
+        }
+        let sem = 7;
+        let reached = |value: u64| move |s: VkSemaphore| if s == sem { value } else { 0 };
+        let count: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+        let running = || count.load(Ordering::SeqCst) != 0;
+        let mut order = Order { card_waits_at: CardWaitsAt(count), ..Order::default() };
+        let steps = [
+            ("lists with no card memory wait sent at 2", Step::Send { card_wait: false, sent: Some(2), last: None }, false),
+            ("lists with one sent at 3", Step::Send { card_wait: true, sent: Some(3), last: None }, true),
+            ("the card at 2", Step::Card(2), true),
+            ("the card at 3", Step::Card(3), false),
+            ("their send failed after the lane last sent 5", Step::Send { card_wait: true, sent: None, last: Some(5) }, true),
+            ("the card at 5", Step::Card(5), false),
+            ("their send failed on a lane that never sent", Step::Send { card_wait: true, sent: None, last: None }, false),
+        ];
+        for (step, act, after) in steps {
+            match act {
+                Step::Send { card_wait, sent, last } => {
+                    let send = |o| {
+                        assert_eq!(running(), card_wait, "{step}: counted while its submission reads `staged`");
+                        (o, sent.map(|v| (sem, v)))
+                    };
+                    send_counted(&mut order, card_wait, send, || last.map(|v| (sem, v)), reached(0));
+                }
+                Step::Card(value) => _ = order.gpu_waits_running_with(reached(value)),
+            }
+            assert_eq!(running(), after, "{step}");
+        }
     }
 
     #[test]
@@ -2129,5 +2339,33 @@ mod tests {
         drop(replay);
         assert!(src_dropped.load(AtomicOrdering::SeqCst));
         assert!(dst_dropped.load(AtomicOrdering::SeqCst));
+    }
+
+    #[test]
+    fn a_present_with_no_plane_made_is_done_at_once_so_that_its_flip_wait_ends() {
+        // PresentX times its present for a sampling run while one is on: none starts meanwhile.
+        let _sampling = crate::frame::SAMPLE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let policy = crate::pacing::policy();
+        let unmade: This = std::ptr::null();
+        // (case, the plane's resources)
+        let cases = [("its resource not one made", 1), ("no resources", 0)];
+        for (n, (case, count)) in (1..).zip(cases) {
+            // Timeouts of 0: an origin wait that hands out a token at once, and a flip wait that does not wait.
+            let token = policy.origin(0, 0, || u64::MAX - n);
+            let plane = Plane {
+                token,
+                count,
+                resources: &unmade,
+                source: std::ptr::null(),
+                placement: std::ptr::null(),
+                color_space: 0,
+                scale_filter: 0,
+                extended_count: 0,
+                extended: std::ptr::null(),
+                flags: 0,
+            };
+            assert_eq!(present(std::ptr::null(), 1, &plane, std::ptr::null()), S_OK, "{case}");
+            assert_eq!(policy.flip(token, 0, 0, |_, _| true), S_OK, "{case}: its flip wait ends");
+        }
     }
 }

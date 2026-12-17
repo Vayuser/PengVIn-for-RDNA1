@@ -1,3 +1,4 @@
+pub mod bench_stats;
 pub mod config;
 pub mod exit_sign;
 pub mod hud;

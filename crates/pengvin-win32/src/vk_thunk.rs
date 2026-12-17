@@ -144,6 +144,11 @@ macro_rules! def_vk_thunks {
                 // RADV leaves `deviceLUIDValid` zero; Windows FidelityFX DLLs check it before `D3DKMT*`.
                 "vkGetPhysicalDeviceProperties2" => Some(props2_with_luid as *const ()),
                 "vkGetPhysicalDeviceProperties2KHR" => Some(props2_khr_with_luid as *const ()),
+                // The DLLs' own search for host-visible memory finds device-local memory where it can
+                // (`prefer_device_local_host_memory`).
+                "vkGetPhysicalDeviceMemoryProperties" => Some(memory_props as *const ()),
+                "vkGetPhysicalDeviceMemoryProperties2" => Some(memory_props2 as *const ()),
+                "vkGetPhysicalDeviceMemoryProperties2KHR" => Some(memory_props2_khr as *const ()),
                 _ => None,
             };
             if let Some(f) = override_fn {
@@ -154,9 +159,36 @@ macro_rules! def_vk_thunks {
         }
 
         unsafe extern "win64" fn counted_present(queue: usize, info: *const c_void) -> i32 {
-            DLL_PRESENTS.fetch_add(1, Ordering::Relaxed);
             // SAFETY: the DLL's own present, forwarded as the plain thunk would.
-            unsafe { wrappers::vkQueuePresentKHR(queue, info) }
+            let result = unsafe { wrappers::vkQueuePresentKHR(queue, info) };
+            if matches!(result, 0 | 1_000_001_003) { // VK_SUCCESS or VK_SUBOPTIMAL_KHR
+                DLL_PRESENTS.fetch_add(1, Ordering::Relaxed);
+            }
+            result
+        }
+
+        unsafe extern "win64" fn memory_props(phys: usize, pProps: *mut c_void) {
+            // SAFETY: forwarded to `vkGetPhysicalDeviceMemoryProperties`; the DLL's `pProps` is the struct it fills.
+            unsafe {
+                wrappers::vkGetPhysicalDeviceMemoryProperties(phys, pProps);
+                prefer_device_local_host_memory(&mut *pProps.cast::<VkPhysicalDeviceMemoryProperties>());
+            }
+        }
+
+        unsafe extern "win64" fn memory_props2(phys: usize, pProps: *mut c_void) {
+            // SAFETY: forwarded to `vkGetPhysicalDeviceMemoryProperties2`; the DLL's `pProps` is the struct it fills.
+            unsafe {
+                wrappers::vkGetPhysicalDeviceMemoryProperties2(phys, pProps);
+                prefer_device_local_host_memory(&mut (*pProps.cast::<VkPhysicalDeviceMemoryProperties2>()).memory_properties);
+            }
+        }
+
+        unsafe extern "win64" fn memory_props2_khr(phys: usize, pProps: *mut c_void) {
+            // SAFETY: forwarded to `vkGetPhysicalDeviceMemoryProperties2KHR`; the DLL's `pProps` is the struct it fills.
+            unsafe {
+                wrappers::vkGetPhysicalDeviceMemoryProperties2KHR(phys, pProps);
+                prefer_device_local_host_memory(&mut (*pProps.cast::<VkPhysicalDeviceMemoryProperties2>()).memory_properties);
+            }
         }
 
         unsafe extern "win64" fn props2_with_luid(phys: usize, pProps: *mut c_void) {
@@ -196,6 +228,7 @@ def_vk_thunks! {
     vkGetPhysicalDeviceImageFormatProperties2(phys: usize, pInfo: *const c_void, pProps: *mut c_void) -> i32;
     vkGetPhysicalDeviceMemoryProperties(phys: usize, pProps: *mut c_void) -> ();
     vkGetPhysicalDeviceMemoryProperties2(phys: usize, pProps: *mut c_void) -> ();
+    vkGetPhysicalDeviceMemoryProperties2KHR(phys: usize, pProps: *mut c_void) -> ();
     vkGetPhysicalDeviceQueueFamilyProperties(phys: usize, pCount: *mut u32, pProps: *mut c_void) -> ();
     vkGetPhysicalDeviceQueueFamilyProperties2(phys: usize, pCount: *mut u32, pProps: *mut c_void) -> ();
     vkEnumerateDeviceExtensionProperties(phys: usize, pLayerName: *const c_char, pCount: *mut u32, pProps: *mut c_void) -> i32;
@@ -414,7 +447,61 @@ unsafe fn fill_missing_luid(p_props: *mut c_void) {
     }
 }
 
-/// How many times a PE DLL (AMD's frame generation) has called `vkQueuePresentKHR` through its thunk: with
+const DEVICE_LOCAL: u32 = 0x1;
+const HOST_VISIBLE: u32 = 0x2;
+const HOST_COHERENT: u32 = 0x4;
+const HOST_CACHED: u32 = 0x8;
+
+#[repr(C)]
+struct VkMemoryType {
+    property_flags: u32,
+    heap_index: u32,
+}
+
+#[repr(C)]
+struct VkMemoryHeap {
+    size: u64,
+    flags: u32,
+}
+
+#[repr(C)]
+struct VkPhysicalDeviceMemoryProperties {
+    memory_type_count: u32,
+    memory_types: [VkMemoryType; 32],
+    memory_heap_count: u32,
+    memory_heaps: [VkMemoryHeap; 16],
+}
+
+const _: () = assert!(std::mem::size_of::<VkPhysicalDeviceMemoryProperties>() == 520);
+
+#[repr(C)]
+struct VkPhysicalDeviceMemoryProperties2 {
+    s_type: u32,
+    p_next: *mut c_void,
+    memory_properties: VkPhysicalDeviceMemoryProperties,
+}
+
+const _: () = assert!(std::mem::offset_of!(VkPhysicalDeviceMemoryProperties2, memory_properties) == 16);
+
+/// AMD's FidelityFX DLLs take the first host-visible, coherent memory type for what the CPU writes each frame,
+/// their constant rings included. RADV lists uncached system memory before the device-local (resizable BAR) type
+/// with the same host properties, so frame generation's network read its constants over PCIe from snooped system
+/// memory, where a load once in a while never returned and hung the card. The DLLs are shown each such system
+/// type as neither host-visible nor coherent when a device-local twin exists, so their own search, with its
+/// `memoryTypeBits` check and heap budget, lands on the twin. The types keep their order and indices.
+fn prefer_device_local_host_memory(props: &mut VkPhysicalDeviceMemoryProperties) {
+    let host = HOST_VISIBLE | HOST_COHERENT;
+    let kind = |t: &VkMemoryType| t.property_flags & (DEVICE_LOCAL | host | HOST_CACHED);
+    let types = &mut props.memory_types[..(props.memory_type_count as usize).min(32)];
+    if !types.iter().any(|t| kind(t) == DEVICE_LOCAL | host) {
+        return;
+    }
+    for t in types.iter_mut().filter(|t| kind(t) == host) {
+        t.property_flags &= !host;
+    }
+}
+
+/// Successful and suboptimal PE DLL calls to `vkQueuePresentKHR` through its thunk: with
 /// frame generation, the frames shown, generated ones included. PengVIn's own presents do not pass here.
 pub fn dll_presents() -> u64 {
     DLL_PRESENTS.load(Ordering::Relaxed)
@@ -492,9 +579,9 @@ unsafe extern "win64" fn create_compute_pipelines_named(
         for k in 0..count as usize {
             // SAFETY: the driver wrote `count` handles, a failed one as null.
             let pipeline = unsafe { *pipelines.add(k) };
-            let n = MADE.fetch_add(1, Ordering::Relaxed);
             if pipeline != 0 && pengvin_probe::attached() {
                 use pengvin_probe::facts::{PipelineKind, Shader, Stage};
+                let n = MADE.fetch_add(1, Ordering::Relaxed);
                 let id = (1 << 40) + n as u64;
                 pengvin_probe::emit!(Shader { id, hash: 0, stage: Stage::Compute, bytes: 0 });
                 pengvin_probe::name(u32::from(Shader::CODE), id, &format!("ours: FidelityFX upscaler, pipeline {n}"));
@@ -561,5 +648,34 @@ pub fn resolve_dll(dll: &str, name: &str) -> Option<usize> {
         resolve(name)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::{VkMemoryHeap, VkMemoryType, VkPhysicalDeviceMemoryProperties, prefer_device_local_host_memory};
+
+    #[test]
+    fn only_uncached_host_coherent_system_memory_with_a_device_local_twin_is_hidden() {
+        let cases: [(&str, &[u32], &[u32]); 2] = [
+            // RADV's types on an RX 9070 XT with resizable BAR: the first host-visible, coherent type becomes 3.
+            ("bar", &[0x1, 0x1, 0x6, 0x7, 0x7, 0xe, 0xe, 0x0], &[0x1, 0x1, 0x0, 0x7, 0x7, 0xe, 0xe, 0x0]),
+            ("no bar", &[0x1, 0x6, 0xe], &[0x1, 0x6, 0xe]),
+        ];
+        for (name, flags, want) in cases {
+            let mut props = VkPhysicalDeviceMemoryProperties {
+                memory_type_count: flags.len() as u32,
+                memory_types: std::array::from_fn(|i| VkMemoryType {
+                    property_flags: flags.get(i).copied().unwrap_or(0xff),
+                    heap_index: 0,
+                }),
+                memory_heap_count: 0,
+                memory_heaps: std::array::from_fn(|_| VkMemoryHeap { size: 0, flags: 0 }),
+            };
+            prefer_device_local_host_memory(&mut props);
+            let got: Vec<u32> = props.memory_types.iter().map(|t| t.property_flags).collect();
+            assert_eq!(&got[..flags.len()], want, "{name}");
+            assert!(got[flags.len()..].iter().all(|&f| f == 0xff), "{name}: types past the count are untouched");
+        }
     }
 }

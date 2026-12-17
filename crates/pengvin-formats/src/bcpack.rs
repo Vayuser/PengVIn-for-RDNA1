@@ -2079,12 +2079,12 @@ mod tests {
             let used = m / 16 + 2;
             let mut occupied = 0u32;
             let mut fs = [0u16; BUCKETS];
-            for b in 1..used {
+            for (b, f) in (1..).zip(&mut fs[1..used]) {
                 rng ^= rng << 13;
                 rng ^= rng >> 7;
                 rng ^= rng << 17;
-                fs[b] = 1 + (rng as u16 % 31);
-                occupied += u32::from(fs[b]) << (b - 1);
+                *f = 1 + (rng as u16 % 31);
+                occupied += u32::from(*f) << (b - 1);
             }
             fs[0] = ((1 << 16) - occupied) as u16;
             for (b, f) in fs.into_iter().enumerate() {

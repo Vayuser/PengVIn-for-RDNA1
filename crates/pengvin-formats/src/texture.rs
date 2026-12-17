@@ -184,7 +184,7 @@ fn flip(flips: &[u32; COORD_BITS], c: u32) -> u32 {
         .fold(0, |acc, (_, &f)| acc ^ f)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Dimension {
     Tex1d,
     Tex2d,

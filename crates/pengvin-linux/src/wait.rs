@@ -446,14 +446,26 @@ pub fn wait_named(
         !objects.is_empty() && words <= MAX_OBJECTS,
         "a wait on {words} words"
     );
-    if words > 1 {
-        static WAITV: OnceLock<bool> = OnceLock::new();
-        assert!(
-            *WAITV.get_or_init(futex::has_waitv),
-            "{}",
-            supported().err().unwrap_or_default()
-        );
+    if words == 1 {
+        return wait_on::<1>(objects, names, all, None, timeout);
     }
+    static WAITV: OnceLock<bool> = OnceLock::new();
+    assert!(
+        *WAITV.get_or_init(futex::has_waitv),
+        "{}",
+        supported().err().unwrap_or_default()
+    );
+    wait_on::<MAX_OBJECTS>(objects, names, all, alert, timeout)
+}
+
+fn wait_on<const N: usize>(
+    objects: &[&dyn Waitable],
+    names: &[u64],
+    all: bool,
+    alert: Option<&dyn Waitable>,
+    timeout: Option<Duration>,
+) -> Ended {
+    let words = objects.len() + usize::from(alert.is_some());
     let word = |i: usize| {
         if i < objects.len() {
             objects[i].word()
@@ -462,8 +474,8 @@ pub fn wait_named(
         }
     };
     let deadline = timeout.map(|t| clock::monotonic().saturating_add(t));
-    let mut seen = [0u32; MAX_OBJECTS];
-    let mut on = [0usize; MAX_OBJECTS];
+    let mut seen = [0u32; N];
+    let mut on = [0usize; N];
     let mut slept = false;
     let mut asleep = None;
     let mut probed: Option<pengvin_probe::Waiting> = None;
@@ -527,19 +539,27 @@ pub fn wait_named(
             on[sleeping] = objects.len();
             sleeping += 1;
         }
-        let asleep =
-            asleep.get_or_insert_with(|| standing::enter(objects, names, all, alert.is_some()));
-        probed.get_or_insert_with(|| waiting(objects, names));
+        let mut entered = None;
+        let asleep = asleep.get_or_insert_with(|| {
+            let now = clock::monotonic();
+            entered = Some(now);
+            standing::enter(objects, names, all, alert.is_some(), now)
+        });
+        if pengvin_probe::ON {
+            probed.get_or_insert_with(|| waiting(objects, names));
+        }
         loop {
-            let look = clock::monotonic().saturating_add(standing::LOOK);
+            let look = entered
+                .take()
+                .unwrap_or_else(clock::monotonic)
+                .saturating_add(standing::LOOK);
             let until = deadline.map_or(look, |d| d.min(look));
-            let at = clock::timespec(until);
             let woke = if sleeping == 1 {
-                futex::wait(word(on[0]), seen[on[0]], Some(&at))
+                futex::wait(word(on[0]), seen[on[0]], clock::Deadline::Monotonic(until))
             } else {
-                futex::wait_any(sleeping, |k| (word(on[k]), seen[on[k]]), Some(&at))
+                futex::wait_any(sleeping, |k| (word(on[k]), seen[on[k]]), Some(&clock::timespec(until)))
             };
-            if woke == futex::Woke::Again || deadline.is_some_and(|d| until >= d) {
+            if woke != futex::Woke::TimedOut || deadline.is_some_and(|d| until >= d) {
                 break;
             }
             // A sleep of LOOK with no wake: is what it waits for ready all the same? Another
@@ -553,18 +573,18 @@ pub fn wait_named(
                 }) || alert.is_some_and(|a| a.ready())
             };
             if ready() {
-                let mut now = [0u32; MAX_OBJECTS];
+                let mut now = [0u32; N];
                 for (k, value) in now[..sleeping].iter_mut().enumerate() {
                     *value = word(on[k]).load(Ordering::Acquire);
                 }
                 #[cfg(test)]
                 standing::in_grace();
                 let grace = clock::monotonic().saturating_add(standing::GRACE);
-                let grace = clock::timespec(deadline.map_or(grace, |d| d.min(grace)));
+                let grace = deadline.map_or(grace, |d| d.min(grace));
                 if sleeping == 1 {
-                    futex::wait(word(on[0]), now[0], Some(&grace));
+                    futex::wait(word(on[0]), now[0], clock::Deadline::Monotonic(grace));
                 } else {
-                    futex::wait_any(sleeping, |k| (word(on[k]), now[k]), Some(&grace));
+                    futex::wait_any(sleeping, |k| (word(on[k]), now[k]), Some(&clock::timespec(grace)));
                 }
                 let unchanged =
                     (0..sleeping).all(|k| word(on[k]).load(Ordering::Acquire) == now[k]);

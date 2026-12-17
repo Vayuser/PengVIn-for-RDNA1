@@ -1,5 +1,4 @@
 //! 32-byte `CBV_SRV_UAV` slots, 16-byte `SAMPLER`, 64-byte `RTV`/`DSV` (`RtvDsvRecord`); `GPU VA == CPU VA`.
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use crate::d3d12x::backend::UnifiedArena;
 use crate::d3d12x::descriptors::slot;

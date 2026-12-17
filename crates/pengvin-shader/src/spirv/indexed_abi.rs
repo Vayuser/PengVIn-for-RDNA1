@@ -180,13 +180,13 @@ pub fn code_table_key(words: &[u32]) -> u64 {
     };
 
     absorb(words.len() as u64, &mut v0, &mut v1, &mut v2, &mut v3);
-    let mut chunks = words.chunks_exact(2);
-    for pair in &mut chunks {
+    let (pairs, rest) = words.as_chunks::<2>();
+    for pair in pairs {
         let m = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
         absorb(m, &mut v0, &mut v1, &mut v2, &mut v3);
     }
     let mut last = ((words.len() as u64).wrapping_mul(4)) << 56;
-    if let Some(&w0) = chunks.remainder().first() {
+    if let Some(&w0) = rest.first() {
         last |= u64::from(w0);
     }
     absorb(last, &mut v0, &mut v1, &mut v2, &mut v3);

@@ -1,4 +1,3 @@
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use crate::d3d12x::backend::{self, NativeImageHandle, SamplerDesc, VkFormat, VkImageView};
 use crate::d3d12x::descriptors::{self, ImageSlotWords, slot};
@@ -349,35 +348,34 @@ fn write_resource_view(
     handle: u64,
     address: u64,
     res: &ResourceDesc,
-    view: Option<[u32; 10]>,
+    view: Option<&[u32; 10]>,
     uav: bool,
 ) {
-    let structure = (!uav)
-        .then(|| descriptors::encode_structure_view(view.as_ref()))
-        .flatten();
-    if structure.is_some() || res.dimension == BUFFER {
-        let info = structure.or_else(|| {
-            view.map(|v| {
-                let (f, count, stride, mapping) = if uav {
-                    (2, 4, 5, DEFAULT_MAPPING)
-                } else {
-                    (4, 6, 7, v[2])
-                };
-                let first = u64::from(v[f]) | u64::from(v[f + 1]) << 32;
-                descriptors::encode_buffer_view(
-                    address, v[0], first, v[count], v[stride], v[8], mapping, uav,
-                )
-            })
+    if !uav && let Some(info) = descriptors::encode_structure_view(view) {
+        slot::publish_buffer_slot(handle, Some(&info));
+        return;
+    }
+    if res.dimension == BUFFER {
+        let info = view.map(|v| {
+            let (f, count, stride, mapping) = if uav {
+                (2, 4, 5, DEFAULT_MAPPING)
+            } else {
+                (4, 6, 7, v[2])
+            };
+            let first = u64::from(v[f]) | u64::from(v[f + 1]) << 32;
+            descriptors::encode_buffer_view(
+                address, v[0], first, v[count], v[stride], v[8], mapping, uav,
+            )
         });
         slot::publish_buffer_slot(handle, info.as_ref());
-    } else {
-        let words = publish_image(handle, address, res, view.as_ref(), uav);
-        if uav
-            && super::readback::has_targets()
-            && let Some(img) = super::readback::image_at_va(address)
-        {
-            super::readback::register_uav_descriptor(words, img);
-        }
+        return;
+    }
+    let words = publish_image(handle, address, res, view, uav);
+    if uav
+        && super::readback::has_targets()
+        && let Some(img) = super::readback::image_at_va(address)
+    {
+        super::readback::register_uav_descriptor(words, img);
     }
 }
 
@@ -448,11 +446,21 @@ pub(super) fn parse_sampler_x(w: &[u32; 27], indexed: bool) -> SamplerDesc {
     }
 }
 
+/// `dev.mip_bias` on a sampler of the title's: added to its LOD bias when its coordinates are normalized (an
+/// unnormalized sampler reads level 0 whatever the bias).
+fn with_mip_bias(mut desc: SamplerDesc, levels: f32) -> SamplerDesc {
+    if levels != 0.0 && !desc.unnormalized {
+        desc.bias += levels;
+    }
+    desc
+}
+
 fn write_sampler_from_desc(parse: impl FnOnce(bool) -> SamplerDesc, handle: u64) {
     let backend = backend::get();
     let indexed =
         backend.is_some_and(|vk| matches!(vk.descriptors, descriptors::DescriptorBackend::Indexed(_)));
     let desc = parse(indexed);
+    let desc = with_mip_bias(desc, crate::settings::settings().mip_bias.get());
     let fallback = descriptors::encode_gfx10_ssharp(&desc);
     let ssharp = match backend {
         Some(vk) => vk.descriptors.sampler_slot(&desc, fallback).1,
@@ -637,7 +645,7 @@ pub(crate) extern "win64" fn create_srv(
         handle,
         resource.address,
         &resource.desc,
-        view,
+        view.as_ref(),
         false,
     );
 }
@@ -657,7 +665,7 @@ pub(crate) extern "win64" fn create_uav(
         handle,
         resource.address,
         &resource.desc,
-        read_words(desc),
+        read_words(desc).as_ref(),
         true,
     );
 }
@@ -729,7 +737,7 @@ fn write_placed_view(
     };
     match placed(&resource, &desc, uav) {
         Placed::Address(va, res, view) => {
-            write_resource_view(at, va, &res, Some(view), uav);
+            write_resource_view(at, va, &res, Some(&view), uav);
         }
         Placed::Handle(view) => {
             let words = backend::get().and_then(|_| streamed::publish_view(&view, at));
@@ -983,5 +991,48 @@ mod placed_tests {
             write_placed_view(&tex, &desc, at, uav);
             assert_eq!(slot, [0; 8], "uav {uav}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sampler(unnormalized: bool) -> SamplerDesc {
+        SamplerDesc {
+            mag: 3,
+            min: 3,
+            mip: 2,
+            z: 0,
+            mode: 0,
+            address: [1, 1, 1],
+            min_lod: 0.0,
+            max_lod: 15.0,
+            bias: -0.5,
+            bias_secondary: 0.0,
+            anisotropy: 8,
+            compare: 0,
+            border: [0.0; 4],
+            unnormalized,
+            truncate: false,
+            cube_wrap: true,
+            aniso_override: true,
+            perf_mip: None,
+            perf_z: 0,
+        }
+    }
+
+    fn encoded_bias(desc: &SamplerDesc) -> i32 {
+        // LOD_BIAS: word 2 bits 0..13, signed, 1/256 of a level.
+        (encode_gfx10_ssharp(desc)[2] << 18) as i32 >> 18
+    }
+
+    #[test]
+    fn a_mip_bias_moves_the_encoded_lod_bias_of_normalized_samplers_only() {
+        let normalized = sampler(false);
+        assert_eq!(encoded_bias(&with_mip_bias(normalized, -1.0)), encoded_bias(&normalized) - 256);
+        assert_eq!(encoded_bias(&with_mip_bias(normalized, 0.0)), encoded_bias(&normalized));
+        let texels = sampler(true);
+        assert_eq!(encoded_bias(&with_mip_bias(texels, -1.0)), encoded_bias(&texels));
     }
 }

@@ -4,8 +4,10 @@ use super::config;
 use super::gpu_caps::UpscalerBackend;
 use super::hook::{hook_inline_n, hook_vtable_slot, read32, read64};
 use super::sys;
+use pengvin_hle::modules::fidelityfx;
+use pengvin_loader::resolution::{self, Fsr4Preset};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 const FOV_HOOK_RVA: usize = 0x416324C;
 const FOV_BACK_RVA: usize = 0x4163254;
@@ -222,14 +224,9 @@ fn install_fov_hook(base: usize, cave_cursor: &mut usize) {
     patch[0] = 0xe9;
     patch[1..5].copy_from_slice(&(rel_to_cave as i32).to_le_bytes());
 
-    let mut old = 0u32;
-    if unsafe { sys::VirtualProtect(target as *mut c_void, 8, 0x40, &mut old) } == 0 {
+    // The site is only 4-byte aligned, so it takes a byte copy, not a `u64` store.
+    if !write_code_bytes(target, &patch) {
         return;
-    }
-    unsafe {
-        std::ptr::write_volatile(target as *mut u64, u64::from_le_bytes(patch));
-        sys::VirtualProtect(target as *mut c_void, 8, old, &mut old);
-        sys::FlushInstructionCache(sys::GetCurrentProcess(), target as *const c_void, 8);
     }
 
     FOV_FLOAT_ADDR.store(float_addr, Ordering::Release);
@@ -257,7 +254,7 @@ fn desired_internal_scale() -> f32 {
     internal_scale(config::upscaler_backend(), config::upscaler_quality())
 }
 
-fn internal_scale(backend: i32, quality: i32) -> f32 {
+pub(super) fn internal_scale(backend: i32, quality: i32) -> f32 {
     let raw = if backend == UpscalerBackend::BuiltIn as i32 {
         config::upscaler_quality_scale(quality)
     } else {
@@ -269,11 +266,59 @@ fn internal_scale(backend: i32, quality: i32) -> f32 {
 /// The scale the title's upscaler was set to at boot (`f32` bits; 0 before the boot patch).
 static BOOT_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
 
-/// The title's own size routine (`+0x7e92f0`) re-runs the upscaler's set-up (`+0x28f1e70`) and takes both its
-/// render size (`+0x90`) and its largest render size (`+0x94`) from it; the post path and its targets follow
-/// the latter. Writing `+0x90` in play leaves `+0x94` and every target as they were (#1990), so a changed
-/// scale waits for the next launch.
+/// Boot render scale written to (or left at) `OWN_SCALE` (`+0x28f1e78`) during `install`.
+pub fn boot_render_scale() -> Option<f32> {
+    let bits = BOOT_SCALE_BITS.load(Ordering::Acquire);
+    (bits != 0).then(|| f32::from_bits(bits))
+}
+
+static LIVE_SCALE: AtomicU32 = AtomicU32::new(0);
+static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn request_resize(quality: Fsr4Preset) -> bool {
+    let scale = quality.scale();
+    let current = LIVE_SCALE.load(Ordering::Acquire);
+    if current == scale.to_bits() || (current == 0 && Some(quality) == Fsr4Preset::asked()) {
+        return true;
+    }
+    let base = GAME_BASE.load(Ordering::Acquire);
+    let renderer = base + 0x75de450;
+    let vtable = base + 0x61ecc90;
+    let refresh = base + 0x2473670;
+    if base == 0 || ORIG_FSR_GET_RENDER_SIZE.load(Ordering::Acquire) == 0
+        || read64(renderer) != Some(vtable) || read64(vtable + 0x98) != Some(refresh)
+        || sys::peek(refresh, 8).as_deref() != Some(&[0xc6, 5, 0xa9, 0xad, 0x16, 5, 1, 0xc3])
+    {
+        tracing::warn!("The title's graphics refresh is unavailable");
+        return false;
+    }
+    let request: extern "win64" fn(usize) = unsafe { std::mem::transmute(refresh) };
+    LIVE_SCALE.store(scale.to_bits(), Ordering::Release);
+    request(renderer);
+    true
+}
+
+fn apply_selection() {
+    if !REFRESH_PENDING.load(Ordering::Acquire) || super::page::is_active()
+        || !REFRESH_PENDING.swap(false, Ordering::AcqRel)
+    {
+        return;
+    }
+    let backend = UpscalerBackend::from_i32(config::upscaler_backend());
+    let quality = super::shared::quality_of(config::upscaler_quality());
+    if let Some(backend) = super::shared::upscaler_of(backend)
+        && backend.fidelityfx(quality).preset().is_some()
+        && request_resize(quality)
+    {
+        fidelityfx::switch(backend, quality);
+    }
+}
+
 pub fn sync_upscaler_scale() {
+    if fidelityfx::switching() {
+        REFRESH_PENDING.store(true, Ordering::Release);
+        return;
+    }
     let scale = desired_internal_scale();
     let boot = f32::from_bits(BOOT_SCALE_BITS.load(Ordering::Acquire));
     super::log(&format!(
@@ -281,6 +326,21 @@ pub fn sync_upscaler_scale() {
         UpscalerBackend::from_i32(config::upscaler_backend()).name(),
         config::upscaler_quality_name(config::upscaler_quality())
     ));
+    if builtin_output(super::boot_state()).is_some() {
+        // The title's next size query publishes what it renders then.
+        pengvin_gpu::d3d12x::discard_zero::upscaling([0, 0], [0, 0]);
+    }
+}
+
+/// The output the built-in upscaler was booted for; None under another backend, whatever the menu picks for the next launch.
+fn builtin_output(boot: Option<super::BootAppliedState>) -> Option<(u32, u32)> {
+    let boot = boot.filter(|boot| boot.upscaler == UpscalerBackend::BuiltIn as i32)?;
+    Some(if boot.sized { (boot.rx, boot.ry) } else { pengvin_loader::resolution::default_output() })
+}
+
+/// The title also asks for the sizes of its 3840x2160 UI, which are not those it upscales at.
+fn upscales_to(boot: Option<super::BootAppliedState>, output: (u32, u32)) -> bool {
+    builtin_output(boot) == Some(output)
 }
 
 /// The bytes of the title's `mov dword [rcx+0x90], imm32` at `OWN_SCALE_RVA` with `scale` as its immediate.
@@ -290,6 +350,42 @@ fn own_scale_code(scale: f32) -> [u8; 10] {
     code[..6].copy_from_slice(&PREFIX);
     code[6..].copy_from_slice(&scale.to_le_bytes());
     code
+}
+
+/// What the boot patch does at `OWN_SCALE_RVA`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ScaleStep {
+    /// The bytes there are not the title's set-up.
+    Mismatch,
+    /// The loader already wrote the scale `display.render_scale` asks for (or `display.upscaler = "off"`'s 1.0).
+    LoaderSet,
+    /// The menu's own scale is there already.
+    Already(f32),
+    /// The scale to write: the asked one when the loader did not write it (an ultrawide output skips the loader's
+    /// size patches), the menu's own otherwise.
+    Write(f32),
+}
+
+fn own_scale_step(cur: &[u8], asked: Option<f32>, desired: f32) -> ScaleStep {
+    let want = asked.unwrap_or(desired);
+    let full = own_scale_code(want);
+    if cur.len() != full.len() || cur[..6] != full[..6] {
+        ScaleStep::Mismatch
+    } else if cur == full {
+        if asked.is_some() { ScaleStep::LoaderSet } else { ScaleStep::Already(want) }
+    } else {
+        ScaleStep::Write(want)
+    }
+}
+
+fn write_own_scale(base: usize, own_addr: usize, old_s: f32, want: f32) {
+    if write_code_bytes(own_addr, &own_scale_code(want)) {
+        BOOT_SCALE_BITS.store(want.to_bits(), Ordering::Release);
+        super::log(&format!("ultrawide: OWN_SCALE (+0x28f1e78) {old_s:.4} -> {want:.4}"));
+        keep_largest_scale_at_render_scale(base, want);
+    } else {
+        BOOT_SCALE_BITS.store(old_s.to_bits(), Ordering::Release);
+    }
 }
 
 /// Whether the set-up must take its largest render scale from `scale` instead of `max(2/3, scale)`.
@@ -329,6 +425,22 @@ unsafe extern "win64" fn hk_get_render_size(
     output_w: u32,
     output_h: u32,
 ) {
+    let render = unsafe { render_size_within(this, out_w, out_h, output_w, output_h) };
+    if let Some((rw, rh)) = render
+        && upscales_to(super::boot_state(), (output_w, output_h))
+    {
+        pengvin_gpu::d3d12x::discard_zero::upscaling([rw, rh], [output_w, output_h]);
+    }
+}
+
+/// The title's answer held within the output; it publishes nothing, so the largest-size query can ask too.
+unsafe fn render_size_within(
+    this: usize,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    output_w: u32,
+    output_h: u32,
+) -> Option<(u32, u32)> {
     let orig: extern "win64" fn(usize, *mut u32, *mut u32, u32, u32) =
         unsafe { std::mem::transmute(ORIG_GET_RENDER_SIZE.load(Ordering::Acquire)) };
     orig(this, out_w, out_h, output_w, output_h);
@@ -356,7 +468,9 @@ unsafe extern "win64" fn hk_get_render_size(
                 }
             ));
         }
+        return Some((rw, rh));
     }
+    None
 }
 
 /// The built-in upscaler's largest render size is its render size, to the pixel. The title's size routine
@@ -380,7 +494,7 @@ unsafe extern "win64" fn hk_get_max_render_size(
     }
     let (mut rw, mut rh) = (mw, mh);
     if ORIG_GET_RENDER_SIZE.load(Ordering::Acquire) != 0 {
-        unsafe { hk_get_render_size(this, &mut rw, &mut rh, output_w, output_h) };
+        unsafe { render_size_within(this, &mut rw, &mut rh, output_w, output_h) };
     }
     unsafe {
         *out_w = rw;
@@ -405,6 +519,12 @@ unsafe extern "win64" fn hk_fsr_get_render_size(
         unsafe { std::mem::transmute(ORIG_FSR_GET_RENDER_SIZE.load(Ordering::Acquire)) };
     orig(this, out_w, out_h, output_w, output_h);
     if !out_w.is_null() && !out_h.is_null() {
+        apply_selection();
+        let scale = LIVE_SCALE.load(Ordering::Acquire);
+        if scale != 0 && output_w > 0 && output_h > 0 {
+            let size = resolution::render_size((output_w, output_h), f32::from_bits(scale));
+            unsafe { (*out_w, *out_h) = size };
+        }
         let (mut rw, mut rh) = unsafe { (*out_w, *out_h) };
         if rw > output_w && output_w > 0 {
             rw = output_w;
@@ -435,33 +555,28 @@ fn install_upscaler_disable_patches(base: usize) {
     //    agree as on the console (#1990).
     let own_addr = base + OWN_SCALE_RVA;
     if let Some(cur) = sys::peek(own_addr, 10) {
-        let want = desired_internal_scale();
-        let full = own_scale_code(want);
-        if cur[..6] != full[..6] {
-            super::log(&format!("ultrawide: OWN_SCALE (+0x28f1e78) mismatch: {cur:02x?}"));
-        } else {
-            let old_s = f32::from_le_bytes([cur[6], cur[7], cur[8], cur[9]]);
-            if pengvin_loader::settings::settings().render_scale.is_some() {
+        let asked = pengvin_loader::settings::settings().render_scale.map(|scale| scale.get());
+        let step = own_scale_step(&cur, asked, desired_internal_scale());
+        let old_s = f32::from_le_bytes([cur[6], cur[7], cur[8], cur[9]]);
+        match step {
+            ScaleStep::Mismatch => super::log(&format!("ultrawide: OWN_SCALE (+0x28f1e78) mismatch: {cur:02x?}")),
+            ScaleStep::LoaderSet => {
                 BOOT_SCALE_BITS.store(old_s.to_bits(), Ordering::Release);
                 super::log(&format!(
                     "ultrawide: OWN_SCALE (+0x28f1e78) left at {old_s:.4}: display.render_scale set it"
                 ));
-            } else if cur == full {
+            }
+            ScaleStep::Already(want) => {
                 BOOT_SCALE_BITS.store(want.to_bits(), Ordering::Release);
                 super::log(&format!("ultrawide: OWN_SCALE (+0x28f1e78) already {want:.4}"));
                 keep_largest_scale_at_render_scale(base, want);
-            } else if write_code_bytes(own_addr, &full) {
-                BOOT_SCALE_BITS.store(want.to_bits(), Ordering::Release);
-                super::log(&format!("ultrawide: OWN_SCALE (+0x28f1e78) {old_s:.4} -> {want:.4}"));
-                keep_largest_scale_at_render_scale(base, want);
-            } else {
-                BOOT_SCALE_BITS.store(old_s.to_bits(), Ordering::Release);
             }
+            ScaleStep::Write(want) => write_own_scale(base, own_addr, old_s, want),
         }
     }
 
-    // Disable forced FSR 4K renderer 7 unless `display.fsr4` asks for it.
-    let explicit_fsr4 = crate::settings::get().display.fsr4.preset().is_some();
+    // Disable forced FSR 4K renderer 7 unless `display.upscaler` asks for FidelityFX.
+    let explicit_fsr4 = crate::settings::get().display.fidelityfx().preset().is_some();
     if !explicit_fsr4 && config::upscaler_backend() != UpscalerBackend::BuiltIn as i32 {
         let pick_addr = base + RENDERER_PICK_RVA;
         if sys::peek(pick_addr, 8).as_deref() == Some(&[0xb8, 0x07, 0, 0, 0, 0x90, 0x90, 0x90]) {
@@ -547,6 +662,23 @@ mod tests {
     }
 
     #[test]
+    fn the_boot_patch_writes_an_asked_scale_the_loader_left_alone() {
+        let stock = own_scale_code(2.0 / 3.0);
+        let native = own_scale_code(1.0);
+        let cases: [(&str, [u8; 10], Option<f32>, f32, ScaleStep); 6] = [
+            ("off on an ultrawide output: the loader skipped it", stock, Some(1.0), 0.5, ScaleStep::Write(1.0)),
+            ("render_scale the loader wrote", own_scale_code(0.75), Some(0.75), 1.0, ScaleStep::LoaderSet),
+            ("off the loader wrote", native, Some(1.0), 0.5, ScaleStep::LoaderSet),
+            ("nothing asked: the menu's own scale", stock, None, 1.0, ScaleStep::Write(1.0)),
+            ("nothing asked, already there", native, None, 1.0, ScaleStep::Already(1.0)),
+            ("another build", [0u8; 10], Some(1.0), 1.0, ScaleStep::Mismatch),
+        ];
+        for (case, cur, asked, desired, want) in cases {
+            assert_eq!(own_scale_step(&cur, asked, desired), want, "{case}");
+        }
+    }
+
+    #[test]
     fn the_builtin_upscaler_takes_its_quality_and_every_other_backend_renders_native() {
         let builtin = UpscalerBackend::BuiltIn as i32;
         assert_eq!(internal_scale(builtin, 2), 2.0 / 3.0);
@@ -554,6 +686,43 @@ mod tests {
         assert_eq!(internal_scale(builtin, 5), 0.5);
         assert_eq!(internal_scale(UpscalerBackend::Native as i32, 2), 1.0);
         assert_eq!(internal_scale(UpscalerBackend::Fsr4 as i32, 4), 1.0);
+    }
+
+    #[test]
+    fn only_the_built_in_upscalers_booted_output_reaches_the_discard_table() {
+        let boot = |upscaler: UpscalerBackend, sized: bool, (rx, ry): (u32, u32)| {
+            Some(super::super::BootAppliedState {
+                upscaler: upscaler as i32,
+                fsr_missing: false,
+                quality: 2,
+                aspect: 0,
+                res_preset: 0,
+                rx,
+                ry,
+                sized,
+                aspect_override: None,
+                use_vi_ultrawide: false,
+                hud_scale: 1.0,
+                native_pool: true,
+            })
+        };
+        let (uhd, qhd, wide) = ((3840, 2160), (2560, 1440), (5120, 1440));
+        let title = UpscalerBackend::BuiltIn;
+        let cases = [
+            ("no boot state", None, uhd, false),
+            ("4K", boot(title, true, uhd), uhd, true),
+            ("1440p", boot(title, true, qhd), qhd, true),
+            ("1440p, the title's 4K UI", boot(title, true, qhd), uhd, false),
+            ("ultrawide, the title's 4K UI", boot(title, true, wide), uhd, false),
+            ("the title's modes run at 4K", boot(title, false, qhd), uhd, true),
+            ("the title's modes, another size", boot(title, false, qhd), qhd, false),
+            ("FSR 4 booted", boot(UpscalerBackend::Fsr4, true, uhd), uhd, false),
+            ("FSR 3 booted", boot(UpscalerBackend::Fsr3, true, uhd), uhd, false),
+            ("off booted", boot(UpscalerBackend::Native, true, uhd), uhd, false),
+        ];
+        for (case, state, output, want) in cases {
+            assert_eq!(upscales_to(state, output), want, "{case}");
+        }
     }
 
     #[test]

@@ -177,9 +177,12 @@ pub(crate) fn place(address: usize) -> String {
 
 /// # Safety
 /// Nothing else is mapped where the image goes.
-unsafe fn map_one(path: &Path) -> Result<NativeLoadedImage> {
+unsafe fn map_one(path: &Path, late: Option<&dyn ImportResolver>) -> Result<NativeLoadedImage> {
     let data = std::fs::read(path)
         .with_context(|| format!("failed to read PE file: {}", path.display()))?;
+    if late.is_some_and(|resolver| !resolver.accepts_late_image(&data)) {
+        bail!("{}: unsupported library version", path.display());
+    }
     let pe = PeFile64::parse(&*data).map_err(PeError::from)?;
     let info = pengvin_pe::ImageInfo::parse(&data)?;
 
@@ -237,7 +240,7 @@ fn find_in(dir: &Path, dll: &str) -> Option<PathBuf> {
 /// Nothing else is mapped where the images go; the images stay mapped for the process.
 pub unsafe fn map_native_title(exe: &Path, wanted: &dyn Fn(&str) -> bool) -> Result<NativeTitle> {
     // SAFETY: the caller's contract.
-    let main = unsafe { map_one(exe)? };
+    let main = unsafe { map_one(exe, None)? };
     let dir = exe.parent().unwrap_or(Path::new("."));
     let mut dlls = Vec::new();
     let mut seen = HashSet::new();
@@ -264,7 +267,7 @@ unsafe fn map_imports(
             continue;
         };
         // SAFETY: as above.
-        let dll = unsafe { map_one(&path)? };
+        let dll = unsafe { map_one(&path, None)? };
         let imports = dll.info.clone();
         // SAFETY: as above.
         unsafe { map_imports(&imports, dir, wanted, seen, dlls)? };
@@ -461,7 +464,7 @@ pub unsafe fn load_late(
             .collect();
         seen.insert(file.to_ascii_lowercase());
         // SAFETY: the loader maps where nothing is; the images stay mapped for the process.
-        let image = unsafe { map_one(&path)? };
+        let image = unsafe { map_one(&path, Some(first))? };
         let mut new = Vec::new();
         // SAFETY: as above.
         unsafe { map_imports(&image.info, dir, wanted, &mut seen, &mut new)? };
@@ -475,6 +478,9 @@ pub unsafe fn load_late(
             unsafe { crate::teb_peb::add_image(dll.image_base as usize, &dll.info)? };
             // SAFETY: bound and still writable; none of its code has run.
             unsafe { crate::console_insn::patch_image(dll.image_base as usize, &dll.info) };
+            unsafe {
+                crate::counter_polls::pace_if_asked(&dll.name, dll.image_base as usize, &dll.info)
+            };
             apply_section_protections(dll.image_base, &dll.info, dll.header_size)?;
             loaded.push(LateDll { name: dll.name.clone(), base: dll.image_base as usize, bound });
         }

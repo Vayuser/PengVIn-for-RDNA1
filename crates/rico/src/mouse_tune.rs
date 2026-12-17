@@ -45,16 +45,31 @@ const UNSET: Tune = Tune {
 };
 
 fn parse(text: &str) -> Tune {
+    checked(text).0
+}
+
+pub fn valid(text: &str) -> bool {
+    checked(text).1
+}
+
+fn checked(text: &str) -> (Tune, bool) {
     let mut t = UNSET;
+    let mut valid = true;
+    let mut any = false;
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() { continue; }
+        any = true;
         let Some((key, value)) = line.split_once('=') else {
+            valid = false;
             continue;
         };
         let Ok(v) = value.trim().parse::<f32>() else {
+            valid = false;
             continue;
         };
         if !v.is_finite() {
+            valid = false;
             continue;
         }
         match key.trim() {
@@ -75,10 +90,10 @@ fn parse(text: &str) -> Tune {
             "full_speed" if v >= 0.0 => t.full_speed = v.max(50.0),
             "deadzone" if v >= 0.0 => t.deadzone = v.min(0.9),
             "curve" if v >= 0.0 => t.curve = v.clamp(0.2, 5.0),
-            _ => {}
+            _ => valid = false
         }
     }
-    t
+    (t, valid && any)
 }
 
 struct Live {
@@ -87,13 +102,28 @@ struct Live {
     modified: Option<SystemTime>,
 }
 
-static LIVE: LazyLock<Mutex<Live>> = LazyLock::new(|| {
-    Mutex::new(Live {
-        tune: parse(BUILT_IN),
-        checked: None,
-        modified: None,
-    })
-});
+impl Live {
+    fn new() -> Self {
+        Self {
+            tune: parse(BUILT_IN),
+            checked: None,
+            modified: None,
+        }
+    }
+
+    fn reload(&mut self, modified: SystemTime, read: impl FnOnce() -> std::io::Result<String>) {
+        if self.modified == Some(modified) {
+            return;
+        }
+        if let Ok(text) = read() {
+            self.tune = parse(&text);
+            self.modified = Some(modified);
+            tracing::info!(target: "turn", tune = ?self.tune, "mouse tuning (re)read");
+        }
+    }
+}
+
+static LIVE: LazyLock<Mutex<Live>> = LazyLock::new(|| Mutex::new(Live::new()));
 
 pub fn current() -> Tune {
     let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -105,13 +135,27 @@ pub fn current() -> Tune {
         return live.tune;
     }
     live.checked = Some(now);
-    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    if modified.is_some() && modified != live.modified {
-        live.modified = modified;
-        if let Ok(text) = std::fs::read_to_string(path) {
-            live.tune = parse(&text);
-            tracing::info!(target: "turn", tune = ?live.tune, "mouse tuning (re)read");
-        }
+    if let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) {
+        live.reload(modified, || std::fs::read_to_string(path));
     }
     live.tune
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_read_retries_the_same_timestamp_until_loaded() {
+        let mut live = Live::new();
+        let initial = live.tune;
+        let modified = SystemTime::UNIX_EPOCH;
+
+        live.reload(modified, || Err(std::io::ErrorKind::Interrupted.into()));
+        assert_eq!(live.tune, initial);
+
+        live.reload(modified, || Ok("sens = 3.75".into()));
+        assert_eq!(live.tune.sens, Some(3.75));
+        live.reload(modified, || panic!("unchanged file was read again"));
+    }
 }

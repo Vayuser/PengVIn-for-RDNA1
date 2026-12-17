@@ -1,5 +1,4 @@
 #![allow(non_snake_case)]
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CStr, c_char, c_void};
 
@@ -283,7 +282,8 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
     if let Some(base) = runtime::image_named(&file) {
         return Some(base as *mut c_void);
     }
-    let host_dll = HostPolicy::default().allows(&file);
+    let host_dll = HostPolicy::default().allows(&file)
+        || (file.eq_ignore_ascii_case("vulkan-1.dll") && super::fidelityfx::xess::requested());
     if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(&file)) {
         if load {
             tracing::info!(dll = file, "loaded as a pseudo module");
@@ -359,54 +359,129 @@ pub(crate) extern "win64" fn SetThreadPriority(thread: *mut c_void, priority: i3
     host::set_thread_priority(thread, priority)
 }
 
-/// The title pins its threads with `SetThreadGroupAffinity` masks `0x3f00` / `0x1f00` (`sysIpcCreateThread` at +0x1ad0fd0 in 1.0.2.1);
-/// on a PC those are logical processors 8..13.
+const FIRST_COMPLEX: usize = 0x00ff;
+const SECOND_COMPLEX: usize = 0xff00;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Sim,
+    Render,
+}
+
+fn side_of(mask: usize) -> Side {
+    if mask & FIRST_COMPLEX == 0 && mask & SECOND_COMPLEX != 0 {
+        Side::Render
+    } else {
+        Side::Sim
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AffinityMode {
     Masked,
-    Unlocked,
-    Ccd(GroupAffinity),
+    Sides {
+        sim: Option<&'static pengvin_linux::cpu::CpuSet>,
+        render: Option<&'static pengvin_linux::cpu::CpuSet>,
+    },
 }
 
-fn affinity_mode_from(affinity: pengvin_gpu::topology::Affinity, ccd_mask: Option<usize>) -> AffinityMode {
-    use pengvin_gpu::topology::Affinity;
-    match affinity {
-        Affinity::Title => return AffinityMode::Masked,
-        Affinity::All => return AffinityMode::Unlocked,
-        Affinity::Ccd => {}
+impl AffinityMode {
+    fn cpus(&self, side: Side) -> Option<&'static pengvin_linux::cpu::CpuSet> {
+        match (*self, side) {
+            (AffinityMode::Masked, _) => None,
+            (AffinityMode::Sides { sim, .. }, Side::Sim) => sim,
+            (AffinityMode::Sides { render, .. }, Side::Render) => render,
+        }
     }
-    ccd_mask.map_or(AffinityMode::Unlocked, |mask| {
-        AffinityMode::Ccd(GroupAffinity {
-            mask,
-            ..Default::default()
-        })
-    })
+}
+
+fn affinity_mode_from(plan: &'static pengvin_gpu::topology::Plan) -> AffinityMode {
+    match plan.affinity {
+        pengvin_gpu::topology::Affinity::Title => AffinityMode::Masked,
+        _ => AffinityMode::Sides {
+            sim: plan.sim.as_ref(),
+            render: plan.render.as_ref(),
+        },
+    }
 }
 
 fn affinity_mode() -> AffinityMode {
     static MODE: std::sync::OnceLock<AffinityMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
-        let topo = pengvin_gpu::topology::host_topology();
-        let ccd_mask = topo.primary_ccd_mask;
-        let mode = affinity_mode_from(pengvin_gpu::settings::settings().affinity, ccd_mask);
-        let desc = match mode {
-            AffinityMode::Masked => "applied".to_string(),
-            AffinityMode::Unlocked => "left out".to_string(),
-            AffinityMode::Ccd(ga) => format!("pinned to L3 CCD mask {:#x}", ga.mask),
-        };
-        let ccd_text = ccd_mask.map_or_else(|| "none".to_string(), |m| format!("{m:#x}"));
-        let host_worker_text = pengvin_gpu::topology::host_worker_mask()
-            .map_or_else(|| "none".to_string(), |m| format!("{m:#x}"));
-        tracing::info!(
-            ?mode,
-            process_mask = format_args!("{:#x}", topo.process_mask),
-            l3_domains = topo.l3_domains,
-            ccd_mask = %ccd_text,
-            host_worker_mask = %host_worker_text,
-            "title.affinity: the title's thread core masks are {desc}"
-        );
-        mode
+        let plan = pengvin_gpu::topology::plan();
+        tracing::info!("title.affinity: {plan}");
+        affinity_mode_from(plan)
     })
+}
+
+fn pin_worker_core(
+    tid: i32,
+    sim: &pengvin_linux::cpu::CpuSet,
+) -> Option<&'static pengvin_linux::cpu::CpuSet> {
+    use pengvin_linux::{cpu, thread};
+    use std::sync::OnceLock;
+
+    const WORKERS: usize = FIRST_COMPLEX.count_ones() as usize;
+    static CORES: OnceLock<Option<[cpu::CpuSet; WORKERS]>> = OnceLock::new();
+    static OWNERS: pengvin_probe::Mutex<[u32; WORKERS]> = pengvin_probe::Mutex::new([0; WORKERS]);
+
+    let cores = CORES
+        .get_or_init(|| {
+            let mut cores = Vec::new();
+            let mut covered = cpu::CpuSet::new();
+            for cpu in cpu::host().0.cpus.iter().filter(|c| sim.contains(c.id)) {
+                let pair = cpu.siblings.and(sim);
+                if pair.len() != 2 || !pair.contains(cpu.id) {
+                    return None;
+                }
+                if !covered.contains(cpu.id) {
+                    if !covered.and(&pair).is_empty() {
+                        return None;
+                    }
+                    covered = covered.or(&pair);
+                    cores.push((cpu.highest_perf, pair));
+                }
+            }
+            if covered != *sim || cores.len() != WORKERS {
+                return None;
+            }
+            cores.sort_by_key(|(perf, _)| std::cmp::Reverse(*perf));
+            let cores = std::array::from_fn(|i| cores[i].1);
+            tracing::info!(
+                ?cores,
+                "title.affinity: one physical core per simulation worker"
+            );
+            Some(cores)
+        })
+        .as_ref()?;
+    let tid = if tid == 0 {
+        pengvin_win32::thread::GetCurrentThreadId()
+    } else {
+        tid as u32
+    };
+    let info = thread::info(tid)?;
+    if !matches!(info.class, thread::Class::Title { .. }) {
+        return None;
+    }
+    let mut owners = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+    let index = owners
+        .iter()
+        .position(|&owner| owner == tid)
+        .or_else(|| owners.iter().position(|&owner| owner == 0))
+        .or_else(|| {
+            owners.iter().zip(cores).position(|(&owner, core)| {
+                match pengvin_linux::sys::affinity(owner as i32) {
+                    Ok(mask) => !cpu::CpuSet::from(mask).without(core).is_empty(),
+                    Err(err) => err.raw_os_error() == Some(libc::ESRCH),
+                }
+            })
+        })?;
+    let core = &cores[index];
+    cpu::pin(tid as i32, core).ok()?;
+    owners[index] = tid;
+    drop(owners);
+    tracing::debug!(tid, %core, "title.affinity: simulation worker");
+    Some(core)
 }
 
 mod affinity_asks {
@@ -417,7 +492,7 @@ mod affinity_asks {
     static TOTAL: AtomicU64 = AtomicU64::new(0);
     static SEEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
-    pub(super) fn note(call: &str, mask: u64) {
+    pub(super) fn note(call: &str, mask: u64, side: super::Side, cpus: Option<&pengvin_linux::cpu::CpuSet>) {
         let total = TOTAL.fetch_add(1, Relaxed) + 1;
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
         let new = match seen.iter().position(|&(m, _)| m == mask) {
@@ -435,14 +510,16 @@ mod affinity_asks {
             tracing::info!(
                 call,
                 mask = format_args!("{mask:#x}"),
+                ?side,
+                cpus = %cpus.map_or_else(|| "unpinned".to_string(), |cpus| cpus.to_string()),
                 total,
-                "title.affinity: left out a thread core mask the title asked for"
+                "title.affinity: a thread core mask the title asked for"
             );
         }
-        if total.is_power_of_two() && total >= 8 {
+        if cfg!(feature = "diagnostics") && total.is_power_of_two() && total >= 8 {
             tracing::info!(
                 total,
-                "title.affinity: thread core masks left out so far: {}",
+                "title.affinity: thread core masks asked for so far: {}",
                 summary(&seen)
             );
         }
@@ -453,11 +530,6 @@ mod affinity_asks {
             .map(|(m, n)| format!("{m:#x} x{n}"))
             .collect::<Vec<_>>()
             .join(", ")
-    }
-
-    #[cfg(test)]
-    pub(super) fn total() -> u64 {
-        TOTAL.load(Relaxed)
     }
 }
 
@@ -492,20 +564,30 @@ fn set_thread_group_affinity(
     }
     // SAFETY: the title passes a GROUP_AFFINITY.
     let asked = unsafe { affinity.read_unaligned() };
-    affinity_asks::note("SetThreadGroupAffinity", asked.mask as u64);
-    if let AffinityMode::Ccd(ccd) = mode {
-        return host::set_thread_group_affinity(thread, &ccd, previous);
+    let Some(had) = move_to_side(mode, "SetThreadGroupAffinity", thread, asked.mask) else {
+        return 0;
+    };
+    if !previous.is_null() {
+        // SAFETY: the title passes room for a GROUP_AFFINITY.
+        unsafe { previous.write_unaligned(had) };
     }
-    if previous.is_null() {
-        return 1;
-    }
+    1
+}
+
+fn move_to_side(mode: AffinityMode, call: &str, thread: *mut c_void, mask: usize) -> Option<GroupAffinity> {
     let mut had = GroupAffinity::default();
     if host::get_thread_group_affinity(thread, &mut had) == 0 {
-        return 0;
+        return None;
     }
-    // SAFETY: the title passes room for a GROUP_AFFINITY.
-    unsafe { previous.write_unaligned(had) };
-    1
+    let side = side_of(mask);
+    let cpus = mode.cpus(side);
+    let workers = mask == FIRST_COMPLEX && cpus != mode.cpus(Side::Render);
+    let applied = match cpus {
+        Some(cpus) => Some(host::set_thread_cpus(thread, cpus, workers)?),
+        None => None,
+    };
+    affinity_asks::note(call, mask as u64, side, applied);
+    Some(had)
 }
 
 pub extern "win64" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
@@ -516,15 +598,7 @@ fn set_thread_affinity_mask(mode: AffinityMode, thread: *mut c_void, mask: usize
     if mode == AffinityMode::Masked {
         return host::set_thread_affinity_mask(thread, mask);
     }
-    affinity_asks::note("SetThreadAffinityMask", mask as u64);
-    if let AffinityMode::Ccd(ccd) = mode {
-        return host::set_thread_affinity_mask(thread, ccd.mask);
-    }
-    let mut had = GroupAffinity::default();
-    if host::get_thread_group_affinity(thread, &mut had) == 0 || had.mask == 0 {
-        return 0;
-    }
-    had.mask
+    move_to_side(mode, "SetThreadAffinityMask", thread, mask).map_or(0, |had| had.mask)
 }
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -715,6 +789,25 @@ mod host {
         pengvin_win32::thread::SetThreadAffinityMask(thread, mask)
     }
 
+    pub(super) fn set_thread_cpus(
+        thread: *mut c_void,
+        cpus: &'static pengvin_linux::cpu::CpuSet,
+        workers: bool,
+    ) -> Option<&'static pengvin_linux::cpu::CpuSet> {
+        let Some(tid) = pengvin_win32::thread::linux_tid(thread) else {
+            set_last_error(super::ERROR_INVALID_HANDLE);
+            return None;
+        };
+        if workers && let Some(core) = super::pin_worker_core(tid, cpus) {
+            return Some(core);
+        }
+        if pengvin_linux::cpu::pin(tid, cpus).is_err() {
+            set_last_error(super::ERROR_INVALID_PARAMETER);
+            return None;
+        }
+        Some(cpus)
+    }
+
     pub(super) fn set_thread_priority(thread: *mut c_void, priority: i32) -> i32 {
         pengvin_win32::thread::SetThreadPriority(thread, priority)
     }
@@ -814,23 +907,51 @@ mod tests {
         assert_eq!(pengvin_win32::thread::last_error(), super::ERROR_PROC_NOT_FOUND);
     }
 
+    const LEFT: AffinityMode = AffinityMode::Sides {
+        sim: None,
+        render: None,
+    };
+
+    fn cpus(mask: usize) -> pengvin_linux::cpu::CpuSet {
+        (0..usize::BITS as usize).filter(|bit| mask >> bit & 1 == 1).collect()
+    }
+
+    fn pinned(mask: usize) -> AffinityMode {
+        let cpus: &'static _ = Box::leak(Box::new(cpus(mask)));
+        AffinityMode::Sides {
+            sim: Some(cpus),
+            render: Some(cpus),
+        }
+    }
+
     #[test]
     fn unlocked_affinity_keeps_the_thread_and_says_what_it_had() {
-        use pengvin_gpu::topology::Affinity;
-        let ccd = AffinityMode::Ccd(GroupAffinity {
-            mask: 0x00ff_00ff,
-            ..Default::default()
-        });
+        use pengvin_gpu::topology::{Affinity, Plan};
+        use pengvin_linux::cpu::{Placement, Why};
+        let placed = |why, title: usize, workers: usize| Placement {
+            sim: cpus(title),
+            render: cpus(title),
+            workers: cpus(workers),
+            io_workers: 8,
+            why,
+        };
+        let ccd = placed(Why::Domain(0), 0x00ff_00ff, 0xff00_ff00);
+        let one = placed(Why::OneDomain, 0xffff_ffff, 0xffff_ffff);
         let cases = [
-            (Affinity::Ccd, None, AffinityMode::Unlocked),
-            (Affinity::Ccd, Some(0x00ff_00ff), ccd),
-            (Affinity::Title, Some(0x00ff_00ff), AffinityMode::Masked),
-            (Affinity::Title, None, AffinityMode::Masked),
-            (Affinity::All, Some(0x00ff_00ff), AffinityMode::Unlocked),
-            (Affinity::All, None, AffinityMode::Unlocked),
+            (Affinity::Ccd, one, LEFT),
+            (Affinity::Ccd, ccd, pinned(0x00ff_00ff)),
+            (Affinity::Title, ccd, AffinityMode::Masked),
+            (Affinity::Title, one, AffinityMode::Masked),
+            (Affinity::All, ccd, LEFT),
+            (Affinity::All, one, LEFT),
         ];
-        for (affinity, mask, expected) in cases {
-            assert_eq!(affinity_mode_from(affinity, mask), expected, "{affinity:?} with {mask:?}");
+        for (affinity, placement, expected) in cases {
+            assert_eq!(
+                affinity_mode_from(Box::leak(Box::new(Plan::from(affinity, &placement)))),
+                expected,
+                "{affinity:?} with {:?}",
+                placement.why
+            );
         }
         std::thread::spawn(|| {
             const CURRENT: isize = -2;
@@ -838,7 +959,6 @@ mod tests {
             let mut before = GroupAffinity::default();
             assert_ne!(host::get_thread_group_affinity(thread, &mut before), 0);
             assert_ne!(before.mask, 0);
-            let total = affinity_asks::total();
             let asked = GroupAffinity {
                 mask: 0x3f00,
                 ..Default::default()
@@ -849,7 +969,7 @@ mod tests {
                 reserved: [1; 3],
             };
             assert_eq!(
-                set_thread_group_affinity(AffinityMode::Unlocked, thread, &asked, &mut previous),
+                set_thread_group_affinity(LEFT, thread, &asked, &mut previous),
                 1
             );
             assert_eq!(previous, before);
@@ -857,46 +977,23 @@ mod tests {
             assert_ne!(host::get_thread_group_affinity(thread, &mut after), 0);
             assert_eq!(after, before);
             assert_eq!(
-                set_thread_group_affinity(
-                    AffinityMode::Unlocked,
-                    thread,
-                    &asked,
-                    std::ptr::null_mut()
-                ),
+                set_thread_group_affinity(LEFT, thread, &asked, std::ptr::null_mut()),
                 1
             );
+            assert_eq!(set_thread_affinity_mask(LEFT, thread, 0x1f00), before.mask);
             assert_eq!(
-                set_thread_affinity_mask(AffinityMode::Unlocked, thread, 0x1f00),
-                before.mask
-            );
-            assert!(affinity_asks::total() >= total + 3);
-            assert_eq!(
-                set_thread_group_affinity(
-                    AffinityMode::Unlocked,
-                    thread,
-                    std::ptr::null(),
-                    &mut previous
-                ),
+                set_thread_group_affinity(LEFT, thread, std::ptr::null(), &mut previous),
                 0
             );
-            let ccd = GroupAffinity {
-                mask: before.mask,
-                group: before.group,
-                reserved: [0; 3],
-            };
+            let ccd = pinned(before.mask);
             let mut ccd_prev = GroupAffinity::default();
             assert_eq!(
-                set_thread_group_affinity(AffinityMode::Ccd(ccd), thread, &asked, &mut ccd_prev),
+                set_thread_group_affinity(ccd, thread, &asked, &mut ccd_prev),
                 1
             );
             assert_eq!(ccd_prev, before);
             assert_eq!(
-                set_thread_group_affinity(
-                    AffinityMode::Ccd(ccd),
-                    thread,
-                    std::ptr::null(),
-                    &mut ccd_prev
-                ),
+                set_thread_group_affinity(ccd, thread, std::ptr::null(), &mut ccd_prev),
                 0
             );
         })
@@ -925,9 +1022,9 @@ mod tests {
                 ..Default::default()
             };
             let mut previous = GroupAffinity::default();
-            assert_eq!(set_thread_group_affinity(AffinityMode::Ccd(one), thread, &before, &mut previous), 1);
+            assert_eq!(set_thread_group_affinity(pinned(one.mask), thread, &before, &mut previous), 1);
             assert_eq!((previous, read()), (before, one));
-            assert_eq!(set_thread_affinity_mask(AffinityMode::Ccd(before), thread, one.mask), one.mask);
+            assert_eq!(set_thread_affinity_mask(pinned(before.mask), thread, one.mask), one.mask);
             assert_eq!(read(), before);
             assert_eq!(set_thread_group_affinity(AffinityMode::Masked, thread, &one, &mut previous), 1);
             assert_eq!((previous, read()), (before, one));
@@ -935,7 +1032,7 @@ mod tests {
             assert_eq!(read(), before);
             pengvin_win32::thread::set_last_error(0);
             let none = 0x1234 as *mut c_void;
-            assert_eq!(set_thread_group_affinity(AffinityMode::Ccd(one), none, &one, std::ptr::null_mut()), 0);
+            assert_eq!(set_thread_group_affinity(pinned(one.mask), none, &one, std::ptr::null_mut()), 0);
             assert_eq!(pengvin_win32::thread::last_error(), ERROR_INVALID_HANDLE);
         })
         .join()

@@ -11,7 +11,7 @@ pub mod exec;
 mod fields;
 mod opcodes;
 pub mod samplers;
-mod sp3;
+pub(crate) mod sp3;
 
 pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, Valu};
 pub(crate) use fields::BVH_A16_HALVES;

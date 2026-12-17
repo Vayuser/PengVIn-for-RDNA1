@@ -311,6 +311,10 @@ impl Writer {
         self.at
     }
 
+    pub fn has_rows(&self, kind: u16) -> bool {
+        self.entries.iter().any(|entry| entry.kind == kind && entry.count > 0)
+    }
+
     pub fn finish(mut self) -> io::Result<u64> {
         let mut index = Rows::new(&schema::INDEX);
         for entry in &self.entries {

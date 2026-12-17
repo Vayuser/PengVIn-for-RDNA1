@@ -997,6 +997,177 @@ pub fn check_mix_inline(runs: &mut dyn Runs, which: &dyn Fn(&str) -> bool) -> Ve
     out
 }
 
+const PACKED: [(&str, usize, Values); 20] = [
+    ("v_pk_add_u16", 2, Values::Ints),
+    ("v_pk_add_i16", 2, Values::Ints),
+    ("v_pk_sub_u16", 2, Values::Ints),
+    ("v_pk_sub_i16", 2, Values::Ints),
+    ("v_pk_mul_lo_u16", 2, Values::Ints),
+    ("v_pk_lshlrev_b16", 2, Values::Ints),
+    ("v_pk_lshrrev_b16", 2, Values::Ints),
+    ("v_pk_ashrrev_i16", 2, Values::Ints),
+    ("v_pk_max_u16", 2, Values::Ints),
+    ("v_pk_max_i16", 2, Values::Ints),
+    ("v_pk_min_u16", 2, Values::Ints),
+    ("v_pk_min_i16", 2, Values::Ints),
+    ("v_pk_mad_u16", 3, Values::Ints),
+    ("v_pk_mad_i16", 3, Values::Ints),
+    ("v_pk_add_f16", 2, Values::Halves),
+    ("v_pk_mul_f16", 2, Values::Halves),
+    ("v_pk_min_f16", 2, Values::Halves),
+    ("v_pk_max_f16", 2, Values::Halves),
+    ("v_pk_fma_f16", 3, Values::Halves),
+    // VOP2, with no op_sel.
+    ("v_pk_fmac_f16", 2, Values::Halves),
+];
+
+/// A half's bits, any NaN as any other.
+fn same_half(a: u32, b: u32) -> bool {
+    a & 0xffff == b & 0xffff || half(a & 0xffff).is_nan() && half(b & 0xffff).is_nan()
+}
+
+pub fn check_packed_inline(runs: &mut dyn Runs, which: &dyn Fn(&str) -> bool, exhaustive: bool) -> Vec<Outcome> {
+    use Arg::{Code, V};
+    let mut out = Vec::new();
+    for (name, operands, values) in PACKED.into_iter().filter(|p| which(p.0)) {
+        let mut outcome = Outcome { name, ..Outcome::default() };
+        let vop2 = name == "v_pk_fmac_f16";
+        let natural = if vop2 { 0 } else { (1 << operands) - 1 };
+        for at in 0..if vop2 { 1 } else { operands } {
+            for code in INLINE_CODES {
+                for sel in 0..if vop2 { 1 } else { 4u8 } {
+                    if !exhaustive && code != [240, 193, 242, 129][(at + sel as usize) % 4] {
+                        continue;
+                    }
+                    let mut src = [V(1), V(2), V(3)];
+                    src[at] = Code(code);
+                    let mods = Mods { opsel: (sel & 1) << at, opsel_hi: natural & !(1 << at) | (sel >> 1) << at, ..Mods::default() };
+                    let what = format!("source {at} inline {code}, op_sel {} op_sel_hi {}", sel & 1, sel >> 1);
+                    let Some(words) = assemble(name, Some(V(0)), &src[..operands], mods) else {
+                        outcome.skipped = Some(format!("{what} does not assemble"));
+                        continue;
+                    };
+                    let v = (0..4).map(|k| {
+                        let seed = usize::from(k) * 7;
+                        let pair = std::array::from_fn(|lane| {
+                            let lo = pick(values, lane + seed) & 0xffff;
+                            let hi = pick(values, lane * 5 + seed + 3) << 16;
+                            lo | hi
+                        });
+                        (k, pair)
+                    }).collect();
+                    let start = Start { v, ..Start::default() };
+                    let code = program(&[words]);
+                    match (runs.run(&code, &start), Reference.run(&code, &start)) {
+                        (Ok(card), Ok(reference)) => {
+                            for lane in 0..64 {
+                                let (got, want) = (card.v[0][lane], reference.v[0][lane]);
+                                let same = if values == Values::Halves { same_half(got, want) && same_half(got >> 16, want >> 16) } else { got == want };
+                                outcome.cases += 1;
+                                if !same {
+                                    wrong(&mut outcome, format!("{what}, lane {lane} gives {got:#010x}, the interpreter {want:#010x}"));
+                                }
+                            }
+                        }
+                        (Err(why), _) | (_, Err(why)) => outcome.skipped = Some(format!("{what}: {why}")),
+                    }
+                }
+            }
+        }
+        out.push(outcome);
+    }
+    out
+}
+
+pub fn check_half_to_int(runs: &mut dyn Runs, which: &dyn Fn(&str) -> bool, exhaustive: bool) -> Vec<Outcome> {
+    use Arg::V;
+    let mut out = Vec::new();
+    for name in ["v_cvt_i16_f16", "v_cvt_u16_f16", "v_cvt_norm_i16_f16", "v_cvt_norm_u16_f16"].into_iter().filter(|n| which(n)) {
+        let mut outcome = Outcome { name, ..Outcome::default() };
+        for mods in [Mods::default(), Mods { neg: 1, ..Mods::default() }, Mods { abs: 1, ..Mods::default() }] {
+            let Some(words) = assemble(name, Some(V(0)), &[V(1)], mods) else {
+                outcome.skipped = Some(format!("{mods:?} does not assemble"));
+                continue;
+            };
+            let code = program(&[words]);
+            let edges = [0, 0x0400, 0x3800, 0x3c00, 0x4000, 0x7800, 0x7c00, 0x7e00];
+            for round in 0..if exhaustive { 1024 } else { 1 } {
+                let x = std::array::from_fn(|lane| {
+                    if exhaustive {
+                        (round * 64 + lane) as u32
+                    } else {
+                        let magnitude = (edges[lane / 8] + 0x7fff + (lane % 4) as u32) & 0x7fff;
+                        magnitude | ((lane as u32 & 4) << 13)
+                    }
+                });
+                let start = Start { v: vec![(0, [0xabcd_ef00; 64]), (1, x)], ..Start::default() };
+                match (runs.run(&code, &start), Reference.run(&code, &start)) {
+                    (Ok(card), Ok(reference)) => {
+                        for lane in 0..64 {
+                            let (got, want) = (card.v[0][lane], reference.v[0][lane]);
+                            outcome.cases += 1;
+                            if got != want {
+                                wrong(&mut outcome, format!("{:#06x} neg {} abs {} gives {got:#010x}, the interpreter {want:#010x}", x[lane], mods.neg, mods.abs));
+                            }
+                        }
+                    }
+                    (Err(why), _) | (_, Err(why)) => {
+                        outcome.skipped = Some(why);
+                        break;
+                    }
+                }
+            }
+        }
+        out.push(outcome);
+    }
+    out
+}
+
+/// `v_dot2_f32_f16` and `v_dot2c_f32_f16` with their modifiers and an inline constant, on values
+/// whose sums are exact, worked by hand: the interpreter does not run them (#536).
+pub fn check_dot2_f32(runs: &mut dyn Runs, which: &dyn Fn(&str) -> bool) -> Vec<Outcome> {
+    use Arg::{Code, V};
+    let natural = Mods { opsel_hi: 0b11, ..Mods::default() };
+    let registers = [V(1), V(2), V(3)];
+    let inline = [Code(242), V(2), V(3)];
+    let cases: [(&str, &[Arg], Mods, f32); 9] = [
+        ("v_dot2_f32_f16", &registers, natural, 131.0),
+        ("v_dot2_f32_f16", &registers, Mods { opsel: 0b01, ..natural }, 136.0),
+        ("v_dot2_f32_f16", &registers, Mods { opsel_hi: 0b01, ..natural }, 125.0),
+        ("v_dot2_f32_f16", &registers, Mods { neg: 0b001, ..natural }, 111.0),
+        // VOP3P's neg_hi sits where VOP3 has abs.
+        ("v_dot2_f32_f16", &registers, Mods { abs: 0b010, ..natural }, 89.0),
+        ("v_dot2_f32_f16", &registers, Mods { neg: 0b100, ..natural }, -69.0),
+        ("v_dot2_f32_f16", &registers, Mods { clamp: true, ..natural }, 1.0),
+        // 1.0 is the half 3c00 with a zero high half.
+        ("v_dot2_f32_f16", &inline, natural, 105.0),
+        ("v_dot2c_f32_f16", &registers[..2], Mods::default(), 131.0),
+    ];
+    let mut start = Start {
+        v: vec![(0, [0; 64]), (1, [0x4200_4000; 64]), (2, [0x4700_4500; 64]), (3, [100f32.to_bits(); 64])],
+        ..Start::default()
+    };
+    let mut out = Vec::new();
+    for (name, src, mods, want) in cases.into_iter().filter(|row| which(row.0)) {
+        start.v[0].1 = [if name == "v_dot2c_f32_f16" { 100f32.to_bits() } else { 0 }; 64];
+        let mut outcome = Outcome { name, ..Outcome::default() };
+        match assemble(name, Some(V(0)), src, mods).ok_or_else(|| format!("{mods:?} does not assemble")).and_then(|w| runs.run(&program(&[w]), &start)) {
+            Ok(card) => {
+                for &bits in &card.v[0] {
+                    let got = f32::from_bits(bits);
+                    outcome.cases += 1;
+                    if got != want {
+                        wrong(&mut outcome, format!("{mods:?} {src:?} gives {got}, not {want}"));
+                    }
+                }
+            }
+            Err(why) => outcome.skipped = Some(why),
+        }
+        out.push(outcome);
+    }
+    out
+}
+
 const WHOLE: Sdwa = Sdwa { dst_sel: DWORD, dst_unused: 0, clamp: false, omod: 0, sel: [DWORD; 2], sext: [false; 2], neg: [false; 2], abs: [false; 2] };
 
 const SDWA: [(&str, Sdwa); 14] = [

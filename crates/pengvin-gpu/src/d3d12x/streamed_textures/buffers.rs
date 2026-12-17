@@ -17,13 +17,14 @@ pub(super) struct Memory {
 
 // SAFETY: plain heap memory, written by the storage workers through their
 // requests' destinations (each request its own bytes) and read once out of
-// its `Arc`, when no request holds it.
+// its `Arc`, when no request holds it and requests that did not fail have
+// covered every byte ([`Buffers::ended`]): what no request wrote is never read.
 unsafe impl Send for Memory {}
 // SAFETY: as above.
 unsafe impl Sync for Memory {}
 
 impl Memory {
-    pub(super) fn zeroed(len: usize, shelf: Weak<Shelf>) -> Arc<Memory> {
+    pub(super) fn taken(len: usize, shelf: Weak<Shelf>) -> Arc<Memory> {
         let at = super::spare::take(len);
         let cap = super::spare::capacity(len);
         if let Some(shelf) = shelf.upgrade() {
@@ -42,10 +43,11 @@ impl Memory {
 
     /// # Safety
     /// No request writes them: `self` is out of its `Arc`, so no [`Hold`]
-    /// names it.
+    /// names it. Requests have written every byte: the memory is not zeroed
+    /// when taken.
     pub(super) unsafe fn bytes(&self) -> &[u8] {
-        // SAFETY: `zeroed`'s allocation, live while `self` is; the caller's
-        // word that nothing writes it.
+        // SAFETY: `taken`'s allocation, live while `self` is; the caller's
+        // word that nothing writes it and every byte was written.
         unsafe { std::slice::from_raw_parts(self.at, self.len) }
     }
 }

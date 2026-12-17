@@ -92,6 +92,11 @@ pub fn wrap(_: crate::Boundary, _: &str, target: usize) -> usize {
     target
 }
 
+/// # Safety
+///
+/// `table` is valid to read and write for `len` slots for the whole process, each slot the
+/// address of a function of the title-facing ABI, and nothing else reads or writes the slots or
+/// changes their pages' protection during the call.
 #[inline(always)]
 pub unsafe fn wrap_table(
     _: crate::Boundary,

@@ -292,6 +292,9 @@ fn record_built(
 }
 
 pub(crate) fn built(ahead: bool, hit: bool) {
+    if !ahead && !hit {
+        crate::frame::benchmark_urgent_work(crate::frame::UrgentWork::Compile);
+    }
     let start = STARTED_AT.get_or_init(std::time::Instant::now);
     let _ = record_built(
         &TALLY,
@@ -333,10 +336,7 @@ pub(crate) fn host_threads() -> usize {
 }
 
 fn worker_processors() -> usize {
-    if let Some(mask) = crate::topology::host_worker_mask() {
-        return mask;
-    }
-    0
+    crate::topology::worker_cpus().map_or(0, |cpus| cpus.len())
 }
 
 pub(crate) fn full_width() {
@@ -390,6 +390,9 @@ pub(crate) fn classify_spirv(words: &[u32]) -> JobWeight {
 pub(crate) struct StageSize {
     pub words: usize,
     pub barrier: bool,
+    /// `objects::spirv_object_key` when the stage has no literal samplers (so unpatched SPIR-V
+    /// equals the final compiled SPIR-V byte-for-byte).
+    pub spirv_key: Option<[u8; 32]>,
 }
 
 impl StageSize {
@@ -397,6 +400,14 @@ impl StageSize {
         Self {
             words: spirv.len(),
             barrier: spirv_has_control_barrier(spirv),
+            spirv_key: None,
+        }
+    }
+
+    pub(crate) fn with_spirv_key(spirv: &[u32], spirv_key: Option<[u8; 32]>) -> Self {
+        Self {
+            spirv_key,
+            ..Self::of(spirv)
         }
     }
 
@@ -407,8 +418,10 @@ impl StageSize {
 
 /// Scans aligned 32-bit GFX10 machine code words for `s_barrier` (`0xBF8A0000`).
 pub(crate) fn gfx10_has_barrier(code: &[u8]) -> bool {
-    code.chunks_exact(4)
-        .any(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]) == GFX10_S_BARRIER)
+    code.as_chunks::<4>()
+        .0
+        .iter()
+        .any(|w| u32::from_le_bytes(*w) == GFX10_S_BARRIER)
 }
 
 pub(crate) fn classify_estimated(spirv_words: usize, has_barrier: bool) -> JobWeight {
@@ -895,35 +908,116 @@ impl Drop for InLine<'_> {
     }
 }
 
+struct TrimGate {
+    trimming: std::sync::atomic::AtomicBool,
+    /// Stores `elapsed_ms + 1` after the last completed trim (`0` = never trimmed).
+    last_ms: std::sync::atomic::AtomicU64,
+}
+
+impl TrimGate {
+    const COOLDOWN_MS: u64 = 500;
+
+    const fn new() -> Self {
+        Self {
+            trimming: std::sync::atomic::AtomicBool::new(false),
+            last_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn try_run(&self, now_ms: impl Fn() -> u64, force: bool, trim: impl FnOnce()) -> bool {
+        if self
+            .trimming
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        let last_ms = self.last_ms.load(Ordering::Relaxed);
+        if !force && last_ms != 0 && now_ms().saturating_sub(last_ms - 1) < Self::COOLDOWN_MS {
+            self.trimming.store(false, Ordering::Release);
+            return false;
+        }
+        trim();
+        self.last_ms
+            .store(now_ms().saturating_add(1), Ordering::Relaxed);
+        self.trimming.store(false, Ordering::Release);
+        true
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_glibc_heaps(force: bool) {
+    use std::time::Instant;
+
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    static GATE: TrimGate = TrimGate::new();
+
+    let origin = *ORIGIN.get_or_init(Instant::now);
+    let _ = GATE.try_run(
+        || origin.elapsed().as_millis() as u64,
+        force,
+        || {
+            // SAFETY: `libc::malloc_trim(0)` is thread-safe in glibc and returns freed arena pages
+            // to the OS via `madvise(MADV_DONTNEED)` without affecting live allocations.
+            unsafe {
+                let _ = libc::malloc_trim(0);
+            }
+        },
+    );
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_glibc_heaps(_force: bool) {}
+
 impl Drop for HeavyPermit<'_> {
     fn drop(&mut self) {
-        let mut held = self.sem.in_use.lock().unwrap_or_else(|e| e.into_inner());
-        debug_assert!(held.count > 0);
-        held.count = held.count.saturating_sub(1);
-        held.bytes = held.bytes.saturating_sub(self.charge);
-        if self.outside {
-            held.outside = held.outside.saturating_sub(1);
-            held.outside_bytes = held.outside_bytes.saturating_sub(self.charge);
-        }
-        #[cfg(test)]
-        self.sem.changed();
-        let mut by_rss = self.sem.by_rss.lock().unwrap_or_else(|e| e.into_inner());
-        match by_rss.as_mut() {
-            Some(r) => {
-                if held.count == 0 {
+        let (has_by_rss, drained_all) = {
+            let mut held = self.sem.in_use.lock().unwrap_or_else(|e| e.into_inner());
+            debug_assert!(held.count > 0);
+            held.count = held.count.saturating_sub(1);
+            held.bytes = held.bytes.saturating_sub(self.charge);
+            if self.outside {
+                held.outside = held.outside.saturating_sub(1);
+                held.outside_bytes = held.outside_bytes.saturating_sub(self.charge);
+            }
+            #[cfg(test)]
+            self.sem.changed();
+            let mut by_rss = self.sem.by_rss.lock().unwrap_or_else(|e| e.into_inner());
+            let has_by_rss = by_rss.is_some();
+            if held.count == 0
+                && let Some(r) = by_rss.as_mut()
+            {
+                // Refresh `base` before releasing the locks so a concurrent arrival while
+                // `trim_glibc_heaps` runs still sees a fresh baseline.
+                r.base = (r.rss)();
+            }
+            drop(by_rss);
+            if !has_by_rss {
+                self.sem.released.notify_one();
+            }
+            (has_by_rss, held.count == 0)
+        };
+        if has_by_rss {
+            // Return freed glibc per-thread arena pages from finished driver compiles outside the
+            // semaphore locks, then refresh `base` again if still idle so it reflects post-trim RSS.
+            trim_glibc_heaps(drained_all);
+            let held = self.sem.in_use.lock().unwrap_or_else(|e| e.into_inner());
+            if drained_all && held.count == 0 {
+                let mut by_rss = self.sem.by_rss.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(r) = by_rss.as_mut() {
                     r.base = (r.rss)();
                 }
-                // Smaller compiles may fit where this one was, more than one of them.
-                self.sem.released.notify_all();
             }
-            None => self.sem.released.notify_one(),
+            drop(held);
+            // Smaller compiles may fit where this one was, more than one of them.
+            self.sem.released.notify_all();
         }
     }
 }
 
 pub(crate) fn workers() -> usize {
     let n = match WORKERS.load(Ordering::Relaxed) {
-        0 => match worker_processors().count_ones() as usize {
+        0 => match worker_processors() {
             0 => host_threads()
                 .saturating_sub(TITLE_PROCESSORS.count_ones() as usize)
                 .max(1),
@@ -1052,7 +1146,7 @@ fn push(job: Job, lane: Lane) {
         let n = workers();
         tracing::info!(
             workers = n,
-            processors = format_args!("{:#x}", worker_processors()),
+            processors = %crate::topology::worker_cpus().map_or_else(|| "any".to_string(), |cpus| cpus.to_string()),
             inline = inline_limit(),
             "pipeline compile pool"
         );
@@ -1069,4 +1163,106 @@ fn push(job: Job, lane: Lane) {
         }
     }
     p.ready.notify_one();
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    #[test]
+    fn trim_gate_enforces_cooldown_force_and_exclusion() {
+        let gate = TrimGate::new();
+        let now = AtomicU64::new(0);
+        let calls = AtomicUsize::new(0);
+        let run = |force: bool| {
+            gate.try_run(
+                || now.load(Ordering::Relaxed),
+                force,
+                || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+        };
+
+        assert!(run(false), "first non-forced trim runs");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        now.store(499, Ordering::Relaxed);
+        assert!(!run(false), "non-forced trim within 500 ms cooldown is skipped");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        now.store(100, Ordering::Relaxed);
+        assert!(run(true), "forced trim runs regardless of cooldown");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        now.store(599, Ordering::Relaxed);
+        assert!(!run(false), "cooldown resets from the forced trim completion");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        now.store(600, Ordering::Relaxed);
+        assert!(run(false), "non-forced trim runs once cooldown elapses");
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+
+        // A concurrent caller arriving while a trim is in flight must bail out immediately.
+        now.store(2000, Ordering::Relaxed);
+        let mut inner_ran = true;
+        assert!(gate.try_run(
+            || now.load(Ordering::Relaxed),
+            false,
+            || {
+                inner_ran = gate.try_run(
+                    || now.load(Ordering::Relaxed),
+                    true,
+                    || {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                    },
+                );
+                calls.fetch_add(1, Ordering::Relaxed);
+            },
+        ));
+        assert!(!inner_ran, "concurrent caller must not bypass trimming exclusion");
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn heavy_permit_drop_refreshes_base_before_and_after_trim() {
+        static STEP: AtomicUsize = AtomicUsize::new(0);
+        fn fake_rss() -> Option<u64> {
+            const SAMPLES: [u64; 4] = [500, 400, 300, 200];
+            let i = STEP.fetch_add(1, Ordering::SeqCst);
+            Some(SAMPLES[i.min(SAMPLES.len() - 1)])
+        }
+
+        STEP.store(0, Ordering::SeqCst);
+        let sem = HeavySemaphore::new(4);
+        sem.set_admission(
+            HeavyAdmission::ByRss {
+                charge: HeavyCharge {
+                    per_word: 1,
+                    min: 1,
+                    max: 100,
+                },
+                budget: 10_000,
+                limit: 10_000,
+                cap: 4,
+            },
+            fake_rss,
+        );
+        assert_eq!(sem.by_rss.lock().unwrap().unwrap().base, Some(500));
+
+        // While a second permit remains held, dropping the first must not overwrite `base`.
+        let p1 = sem.acquire_as(10, false);
+        let p2 = sem.acquire_as(10, false);
+        drop(p1);
+        assert_eq!(sem.by_rss.lock().unwrap().unwrap().base, Some(500));
+
+        // Dropping the last permit refreshes `base` pre-trim under the locks and again post-trim
+        // while still idle, consuming two RSS readings (300 -> 200).
+        let calls_before = STEP.load(Ordering::SeqCst);
+        drop(p2);
+        let calls_after = STEP.load(Ordering::SeqCst);
+        assert_eq!(calls_after - calls_before, 2, "expected pre-trim and post-trim base refresh");
+        assert_eq!(sem.by_rss.lock().unwrap().unwrap().base, Some(200));
+    }
 }

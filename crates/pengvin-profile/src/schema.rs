@@ -74,6 +74,10 @@ pub const SAMPLES: Table = Table {
         ("cycles", Unsigned),
         ("misses", Unsigned),
         ("tlb", Unsigned),
+        ("branch misses", Unsigned),
+        ("pmu", Byte),
+        ("stop", Byte),
+        ("needed stack bytes", Unsigned),
     ],
 };
 pub const STACKS: Table = Table { kind: 8, name: "stacks", columns: &[("parent", Unsigned), ("frame", Unsigned)] };
@@ -165,7 +169,19 @@ pub const ENTITY_HEAD: u8 = 1;
 pub const NAMED_HEAD: u8 = 2;
 pub const LIST_FIELD: u8 = 0x80;
 
-pub const TABLES: [&Table; 24] = [
+pub const INSTRUCTIONS: Table = Table {
+    kind: 25, name: "instructions",
+    columns: &[("frame", Unsigned), ("length", Byte), ("vector", Unsigned), ("reads", Unsigned), ("writes", Unsigned), ("access", Unsigned), ("linear", Byte), ("asm", Text)],
+};
+
+pub const STOPS: [&str; 9] = ["complete", "stack bytes exhausted", "missing unwind info", "title unwind failed", "unmapped address", "depth limit", "no stack", "no registers", "below stack pointer"];
+
+pub const PERF_LOSS: Table = Table {
+    kind: 26, name: "perf loss",
+    columns: &[("t", Delta), ("cpu", Unsigned), ("records", Unsigned), ("scheduling", Byte)],
+};
+
+pub const TABLES: [&Table; 26] = [
     &META,
     &SITES,
     &BOUNDARIES,
@@ -190,6 +206,8 @@ pub const TABLES: [&Table; 24] = [
     &WAITS,
     &MARKS,
     &FACT_SCHEMA,
+    &INSTRUCTIONS,
+    &PERF_LOSS,
 ];
 
 pub const EVENT_CARRIED: u8 = 9;

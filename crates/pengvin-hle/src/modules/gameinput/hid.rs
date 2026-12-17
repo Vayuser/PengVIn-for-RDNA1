@@ -45,6 +45,8 @@ pub(super) struct Generic {
     pub hat: Option<u8>,
     pub pedals: [Option<f32>; 2],
     pub buttons: Vec<u16>,
+    /// True when RX and RY rest at their minimum (-1.0) rather than mid-range (0.0).
+    pub rx_ry_triggers: bool,
 }
 
 /// HID button numbers for A, B, X, Y, the shoulders, the triggers, View, Menu and the stick clicks, in that order:
@@ -78,7 +80,10 @@ pub(super) fn generic(g: &Generic) -> PadState {
         }
     }
     let ((right_x, right_y), triggers) = match (z, rz) {
-        (Some(z), Some(rz)) => ((Some(z), Some(rz)), rx.zip(ry)),
+        (Some(z), Some(rz)) => (
+            (Some(z), Some(rz)),
+            g.rx_ry_triggers.then(|| rx.zip(ry)).flatten(),
+        ),
         _ => ((rx, ry), None),
     };
     let pressed = |n: u16| if held(n) { 1.0 } else { 0.0 };
@@ -111,4 +116,38 @@ pub(super) fn pedal(value: i64, min: i64, max: i64) -> f32 {
         return 0.0;
     }
     ((value.clamp(min, max) - min) as f64 / (max - min) as f64) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn six_axis_joystick_mid_range_rx_ry_reads_zero_triggers_while_min_resting_triggers_read_zero_to_one() {
+        type AxisCase<'a> = (&'a str, [Option<f32>; AXES], bool, (f32, f32));
+        let cases: [AxisCase<'_>; 3] = [
+            ("mid-range rx/ry joystick", [Some(0.0); AXES], false, (0.0, 0.0)),
+            (
+                "min-resting rx/ry triggers at rest",
+                [Some(0.0), Some(0.0), Some(0.0), Some(-1.0), Some(-1.0), Some(0.0)],
+                true,
+                (0.0, 0.0),
+            ),
+            (
+                "min-resting rx/ry triggers pulled",
+                [Some(0.0), Some(0.0), Some(0.0), Some(1.0), Some(1.0), Some(0.0)],
+                true,
+                (1.0, 1.0),
+            ),
+        ];
+        for (name, axes, rx_ry_triggers, (want_left, want_right)) in cases {
+            let state = generic(&Generic {
+                axes,
+                rx_ry_triggers,
+                ..Default::default()
+            });
+            assert_eq!(state.left_trigger, want_left, "{name}: left_trigger");
+            assert_eq!(state.right_trigger, want_right, "{name}: right_trigger");
+        }
+    }
 }

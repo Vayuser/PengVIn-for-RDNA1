@@ -27,7 +27,7 @@ fn shown_as(number: i32) -> i32 {
     {
         return cap;
     }
-    if LEFT_STICK.contains(&number) && crate::keyboard_events::minigame_now() {
+    if LEFT_STICK.contains(&number) && minigame_lately() {
         let w = super::icon_number_for(0x57 << 16 | 0x30ff, 0, 0);
         if w >= 0 {
             return w;
@@ -45,17 +45,32 @@ fn shown_as(number: i32) -> i32 {
     number
 }
 
+/// A minigame's prompts fade out after it ends: its left-stick pictures keep its key this long.
+const MINIGAME_FADE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Whether a minigame is on, or ended less than [`MINIGAME_FADE`] ago.
+fn minigame_lately() -> bool {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if crate::keyboard_events::minigame_now() {
+        *last = Some(std::time::Instant::now());
+        return true;
+    }
+    last.is_some_and(|t| t.elapsed() < MINIGAME_FADE)
+}
+
 /// Cached for 100 ms per picture and device, as every icon asks every frame.
 fn live_shown(number: i32) -> i32 {
     type Kept = Vec<(i32, u8, std::time::Instant, i32)>;
     static KEPT: Mutex<Kept> = Mutex::new(Vec::new());
-    let pad = match (
-        crate::keyboard_events::pad_first(),
-        crate::keyboard_events::playstation(),
-    ) {
-        (false, _) => 0u8,
-        (true, false) => 1,
-        (true, true) => 2,
+    let pad = if !crate::keyboard_events::pad_first() {
+        0u8
+    } else if crate::keyboard_events::playstation() {
+        2
+    } else if crate::keyboard_events::nintendo() {
+        3
+    } else {
+        1
     };
     let now = std::time::Instant::now();
     {
@@ -85,7 +100,9 @@ fn live_answer(name: &[u8]) -> Option<&'static [u8]> {
     let (at, number) = icon_number(&dotted)?;
     let picture = u32::try_from(number).ok()?.checked_sub(super::LIVE_BASE)?;
     crate::keyboard_events::note_prompt_picture(picture);
-    let shown = super::built_as(live_shown(i32::try_from(picture).ok()?));
+    let shown = live_shown(i32::try_from(picture).ok()?);
+    crate::keyboard_events::note_shown_picture(picture, shown);
+    let shown = super::built_as(shown);
     Some(name_for(&dotted[..at], shown))
 }
 
@@ -131,19 +148,21 @@ unsafe extern "win64" fn lookup(
         // SAFETY: the name's characters, as the title's lookup is about to read them.
         let name = unsafe { std::slice::from_raw_parts(text, len) };
         if let Some(answer) = live_answer(name) {
-            static SEEN: Mutex<Vec<(Vec<u8>, &'static [u8])>> = Mutex::new(Vec::new());
-            static SAID: AtomicUsize = AtomicUsize::new(0);
-            let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
-            let known = seen.iter().position(|(n, _)| n.as_slice() == name);
-            let changed = known.is_none_or(|i| !std::ptr::eq(seen[i].1, answer));
-            match known {
-                Some(i) => seen[i].1 = answer,
-                None if seen.len() < 4000 => seen.push((name.to_vec(), answer)),
-                None => {}
-            }
-            drop(seen);
-            if changed && (listening() || SAID.fetch_add(1, Ordering::Relaxed) < 40) {
-                tracing::info!(asked = %String::from_utf8_lossy(name), shown = %String::from_utf8_lossy(&answer[..answer.len() - 1]), pad = crate::keyboard_events::pad_first(), "prompts: live icon");
+            if cfg!(feature = "diagnostics") || listening() {
+                static SEEN: Mutex<Vec<(Vec<u8>, &'static [u8])>> = Mutex::new(Vec::new());
+                static SAID: AtomicUsize = AtomicUsize::new(0);
+                let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+                let known = seen.iter().position(|(n, _)| n.as_slice() == name);
+                let changed = known.is_none_or(|i| !std::ptr::eq(seen[i].1, answer));
+                match known {
+                    Some(i) => seen[i].1 = answer,
+                    None if seen.len() < 4000 => seen.push((name.to_vec(), answer)),
+                    None => {}
+                }
+                drop(seen);
+                if changed && (listening() || SAID.fetch_add(1, Ordering::Relaxed) < 40) {
+                    tracing::info!(asked = %String::from_utf8_lossy(name), shown = %String::from_utf8_lossy(&answer[..answer.len() - 1]), pad = crate::keyboard_events::pad_first(), "prompts: live icon");
+                }
             }
             (text, len) = (answer.as_ptr(), answer.len() - 1);
         } else if let Some((at, number)) = icon_number(name)

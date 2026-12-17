@@ -3,11 +3,15 @@ use std::time::{Duration, Instant};
 
 use crate::d3d12x::backend::{self, VkAccessFlags2, VkPipelineStageFlags2, VkSemaphore};
 use crate::vk::ffi::*;
-use crate::vk::{Composer, NativeImage, Plane, VkBufferAlloc, VkContext, VkError};
+use crate::vk::compose::Output;
+use crate::vk::{Composer, Plane, VkBufferAlloc, VkContext, VkError};
 
 const PATIENCE: Duration = Duration::from_secs(20);
 
-pub(crate) fn read_region(image: &NativeImage, rect: [i32; 4], waits: &[(VkSemaphore, u64)], done: Box<dyn FnOnce(u32, u32, &[u8]) + Send>) -> bool {
+/// Takes the width, the height and the pixels read back.
+pub(crate) type Done = Box<dyn FnOnce(u32, u32, &[u8]) + Send>;
+
+pub(crate) fn read_region(plane: Plane<'_>, rect: [i32; 4], waits: &[(VkSemaphore, u64)], done: Done) -> bool {
     let Some(vk) = backend::get() else {
         return false;
     };
@@ -15,8 +19,8 @@ pub(crate) fn read_region(image: &NativeImage, rect: [i32; 4], waits: &[(VkSemap
         return false;
     }
     let extent = VkExtent2D { width: rect[2] as u32, height: rect[3] as u32 };
-    let plane = Plane { image, color_space: crate::vk::compose::SDR_COLOR_SPACE, source: Some([rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]]), placement: None, key: None };
-    match Readback::record(vk.ctx, plane, extent, waits) {
+    let plane = Plane { source: Some([rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]]), placement: None, key: None, ..plane };
+    match Readback::record(vk.ctx, &[plane], extent, waits) {
         Ok(job) => {
             job.finish(done);
             true
@@ -28,10 +32,20 @@ pub(crate) fn read_region(image: &NativeImage, rect: [i32; 4], waits: &[(VkSemap
     }
 }
 
+/// The planes composed as presented, `extent` in size, read back as RGBA8 to `done` on a thread of its own.
+pub(crate) fn read_planes(planes: &[Plane<'_>], extent: VkExtent2D, waits: &[(VkSemaphore, u64)], done: Done) -> Result<(), VkError> {
+    let vk = backend::get().ok_or_else(|| VkError::Unsupported("no backend".into()))?;
+    if planes.is_empty() || extent.width == 0 || extent.height == 0 {
+        return Err(VkError::InvalidArgument("nothing to read".into()));
+    }
+    Readback::record(vk.ctx, planes, extent, waits)?.finish(done);
+    Ok(())
+}
+
 fn composer(ctx: &'static VkContext) -> Option<&'static Composer> {
     static COMPOSER: OnceLock<Option<Composer>> = OnceLock::new();
     COMPOSER
-        .get_or_init(|| match Composer::new(ctx, VK_FORMAT_R8G8B8A8_UNORM) {
+        .get_or_init(|| match Composer::new(ctx, VK_FORMAT_R8G8B8A8_UNORM, Output::Sdr) {
             Ok(c) => Some(c),
             Err(why) => {
                 tracing::warn!(%why, "capture: no composer, nothing is captured");
@@ -137,6 +151,7 @@ impl Canvas {
             .find_memory_type(reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)
             .ok_or_else(|| VkError::Unsupported("no card memory for the capture".into()))?;
         let alloc = VkMemoryAllocateInfo { sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, pNext: std::ptr::null(), allocationSize: reqs.size, memoryTypeIndex: kind };
+        crate::footprint::site(crate::footprint::Site::Capture);
         VkError::check("vkAllocateMemory(capture)", unsafe { (ctx.dev.allocate_memory)(ctx.device, &alloc, std::ptr::null(), &mut canvas.memory) })?;
         VkError::check("vkBindImageMemory(capture)", unsafe { (ctx.dev.bind_image_memory)(ctx.device, canvas.image, canvas.memory, 0) })?;
         let view = VkImageViewCreateInfo {
@@ -181,7 +196,7 @@ struct Readback {
 }
 
 impl Readback {
-    fn record(ctx: &'static VkContext, plane: Plane<'_>, extent: VkExtent2D, waits: &[(VkSemaphore, u64)]) -> Result<Readback, VkError> {
+    fn record(ctx: &'static VkContext, planes: &[Plane<'_>], extent: VkExtent2D, waits: &[(VkSemaphore, u64)]) -> Result<Readback, VkError> {
         let composer = composer(ctx).ok_or_else(|| VkError::InvalidArgument("no composer".into()))?;
         let canvas = Canvas::new(ctx, extent, VK_FORMAT_R8G8B8A8_UNORM)?;
         let mut job = Readback { ctx, canvas, buffer: None, pool: VK_NULL_HANDLE, fence: VK_NULL_HANDLE, extent };
@@ -218,7 +233,7 @@ impl Readback {
         };
         VkError::check("vkBeginCommandBuffer(capture)", unsafe { (ctx.dev.begin_command_buffer)(cmd, &begin) })?;
         let buffer = job.buffer.as_ref().map_or(VK_NULL_HANDLE, |b| b.buffer);
-        composer.record(cmd, &[plane], job.canvas.image, job.canvas.view, extent, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, true);
+        composer.record_alone(cmd, planes, (job.canvas.image, job.canvas.view), extent, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         copy_image(ctx, cmd, ImageArea::whole(job.canvas.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, extent), buffer, 0);
         copy_barrier(ctx, cmd, (VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT),
             (VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT));
@@ -250,7 +265,7 @@ impl Readback {
         Ok(job)
     }
 
-    fn finish(self, done: Box<dyn FnOnce(u32, u32, &[u8]) + Send>) {
+    fn finish(self, done: Done) {
         let job = std::mem::ManuallyDrop::new(self);
         let spawned = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "pengvin capture", 0, move || {
             let job = std::mem::ManuallyDrop::into_inner(job);

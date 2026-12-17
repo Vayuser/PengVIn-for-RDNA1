@@ -206,6 +206,9 @@ pub unsafe fn install_asked(base: usize, size: usize) {
     }
     // SAFETY: this is the same mapped and idle image.
     let speaker = unsafe { crate::pad_speaker::install(base, size) };
+    // With the Pad output never active, the title's speaker voices take the main mix, as they
+    // do with no DualSense plugged in.
+    let speaker = speaker && !crate::settings::settings().pad_speaker_off;
     SPEAKER.store(speaker, Ordering::Relaxed);
     *lock() = Some(Ring::new(RING));
     *lock_speaker() = speaker.then(|| Ring::new(RING));

@@ -17,6 +17,8 @@ type EffectKind = extern "win64" fn(*const u8) -> i32;
 
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static SHOW: AtomicBool = AtomicBool::new(false);
+/// The title's trigger effects reach the pad; off, both triggers are sent free of any effect.
+static ADAPTIVE: AtomicBool = AtomicBool::new(true);
 static STATE: Mutex<State> = Mutex::new(State {
     records: [None, None],
     dirty: false,
@@ -33,8 +35,12 @@ struct State {
 }
 
 impl State {
-    fn send(&mut self) -> bool {
+    fn send(&mut self, adaptive: bool) -> bool {
         if !std::mem::take(&mut self.dirty) {
+            return true;
+        }
+        if !adaptive {
+            self.out.triggers = [Some(Trigger::Off); 2];
             return true;
         }
         if !self.records.iter().flatten().all(Trigger::in_range) {
@@ -96,6 +102,26 @@ fn apply(state: &mut State, kind: i32, fields: &[u8; 24]) {
     }
 }
 
+/// Whether the title's trigger effects reach the pad.
+pub fn adaptive_triggers() -> bool {
+    ADAPTIVE.load(Ordering::Relaxed)
+}
+
+/// Lets the title's trigger effects reach the pad, or frees both triggers, at once. The title's latest
+/// effects are kept either way, so switching back on restores the one in use.
+pub fn set_adaptive_triggers(on: bool) {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if ADAPTIVE.swap(on, Ordering::Relaxed) == on {
+        return;
+    }
+    state.dirty = true;
+    state.send(on);
+    if SHOW.load(Ordering::Relaxed) {
+        crate::sony_pad::show(state.out);
+    }
+    tracing::info!(on, "pad effects: adaptive triggers switched");
+}
+
 extern "win64" fn hook(pad: usize, list: *const EffectList) {
     // SAFETY: the title passes its effect list; each item is an object whose
     // table's second entry returns its kind (as the title's handler calls it),
@@ -120,7 +146,7 @@ extern "win64" fn hook(pad: usize, list: *const EffectList) {
                 std::ptr::copy_nonoverlapping(effect.add(8), fields.as_mut_ptr(), 24);
                 apply(&mut state, kind, &fields);
             }
-            state.send();
+            state.send(ADAPTIVE.load(Ordering::Relaxed));
             if show {
                 crate::sony_pad::show(state.out);
             }
@@ -160,4 +186,37 @@ pub unsafe fn install_asked(base: usize, size: usize) {
         unsafe { crate::vehicle_notch::install(base, size) };
     }
     tracing::info!(show, "pad effects: title handler hooked");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switched_off_triggers_go_free_and_switching_on_restores_the_titles_latest_effect() {
+        let mut state = State {
+            records: [None, None],
+            dirty: false,
+            out: Output::default(),
+        };
+        // The title's weapon effect (kind 4) on the right trigger (target 3): start 2, end 7, strength 8.
+        let mut fields = [0u8; 24];
+        fields[0] = 3;
+        fields[8..11].copy_from_slice(&[2, 7, 8]);
+        apply(&mut state, 4, &fields);
+
+        state.send(false);
+        let free = [Some(Trigger::Off); 2];
+        assert_eq!(state.out.triggers, free, "off: both triggers free");
+
+        state.dirty = true;
+        state.send(true);
+        let weapon = Trigger::Weapon {
+            start: 2,
+            end: 7,
+            strength: 8,
+        };
+        let restored = [Some(Trigger::Off), Some(weapon)];
+        assert_eq!(state.out.triggers, restored, "on again: the title's effect");
+    }
 }

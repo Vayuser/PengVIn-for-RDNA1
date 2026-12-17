@@ -1,0 +1,13 @@
+# A scene: one step a line, run in order once the world is up. The title closes after the last step.
+#   go NAME X Y Z [HEADING|-]   the engine's teleport there (Z at the feet, or air / air:H), then a wait until the place has loaded
+#   clock H:MM                  the world clock
+#   weather NAME                a weather by the title's name, like am_sunny
+#   wait SECONDS                nothing for that long
+#   shot NAME                   the next frame shown, written to NAME.png in the run's shots folder
+# Run with: pengvin run --scene built-in:downtown (or --scene FILE for a scene of your own).
+# The tour's first stop (config/routes/tour.txt), at noon in the sun.
+go busydowntown -652.87 -182.82 2.39 -
+clock 12:00
+weather am_sunny
+wait 5
+shot busydowntown-noon

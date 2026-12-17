@@ -11,24 +11,30 @@ publish.workspace = true
 pengvin-probe.workspace = true
 libdeflater.workspace = true
 blake3.workspace = true
+sha2.workspace = true
 libc.workspace = true
 tracing.workspace = true
 pengvin-core.workspace = true
 serde.workspace = true
+smallvec.workspace = true
 pengvin-formats.workspace = true
 pengvin-linux.workspace = true
 pengvin-loader.workspace = true
 pengvin-shader.workspace = true
 pengvin-win32.workspace = true
 zlib-rs.workspace = true
+resvg.workspace = true
 
 [dev-dependencies]
 libc.workspace = true
 pengvin-pe.workspace = true
+tempfile.workspace = true
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = ["pengvin-linux/diagnostics"]
+# `translation_dump --tally`: the translation counts its SPIR-V by GFX op and helper (`pengvin_shader::spirv::op_tally`).
+op-tally = ["pengvin-shader/op-tally"]
 
 [lints]
 workspace = true

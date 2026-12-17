@@ -300,8 +300,14 @@ fn parse_delay_imports(
     let mut modules = Vec::new();
     let mut descriptors = table.descriptors()?;
     while let Some(desc) = descriptors.next()? {
+        let rva = desc.dll_name_rva.get(LE);
+        let name = file
+            .section_table()
+            .pe_data_at(file.data(), rva)
+            .and_then(|bytes| std::ffi::CStr::from_bytes_until_nul(bytes).ok())
+            .ok_or_else(|| PeError::Malformed(format!("invalid delay import name at {rva:#x}")))?;
         modules.push(ImportModule {
-            dll: utf8(table.name(desc.dll_name_rva.get(LE))?),
+            dll: utf8(name.to_bytes()),
             entries: entries(
                 table.thunks(desc.import_name_table_rva.get(LE))?,
                 desc.import_address_table_rva.get(LE),
@@ -461,69 +467,24 @@ mod tests {
     }
 
     #[test]
-    fn unused_export_slots_are_not_exports() {
-        // Ordinal base 1; three address slots: "alpha", an unused hole (0),
-        // and "gamma". The Windows loader treats address 0 as "not exported".
-        let mut body = vec![0u8; 0x100];
-        let put32 =
-            |b: &mut Vec<u8>, at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
-        put32(&mut body, 12, 0x1040);
-        put32(&mut body, 16, 1);
-        put32(&mut body, 20, 3);
-        put32(&mut body, 24, 2);
-        put32(&mut body, 28, 0x1028);
-        put32(&mut body, 32, 0x1034);
-        put32(&mut body, 36, 0x103C);
-        put32(&mut body, 0x28, 0x1200);
-        put32(&mut body, 0x2C, 0);
-        put32(&mut body, 0x30, 0x1204);
-        put32(&mut body, 0x34, 0x1044);
-        put32(&mut body, 0x38, 0x104A);
-        body[0x3C..0x3E].copy_from_slice(&0u16.to_le_bytes());
-        body[0x3E..0x40].copy_from_slice(&2u16.to_le_bytes());
-        body[0x40..0x44].copy_from_slice(b"t.dl");
-        body[0x44..0x4A].copy_from_slice(b"alpha\0");
-        body[0x4A..0x50].copy_from_slice(b"gamma\0");
-
-        let info = ImageInfo::parse(&synthetic_image(&body)).unwrap();
-        let exports: Vec<_> = info
-            .exports
-            .iter()
-            .map(|e| (e.name.as_deref(), e.ordinal, e.rva))
-            .collect();
-        assert_eq!(
-            exports,
-            [
-                (Some("alpha"), 1, Some(0x1200)),
-                (Some("gamma"), 3, Some(0x1204))
-            ]
-        );
-    }
-
-    #[test]
-    fn every_name_of_a_shared_ordinal_survives() {
-        // Two names for address slot 0, one for slot 1. The PE-specific
-        // export table keeps only one name per slot, so "alpha" would be
-        // lost; the generic iterator keeps both.
-        let mut body = vec![0u8; 0x100];
-        let put32 =
-            |b: &mut Vec<u8>, at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
-        put32(&mut body, 12, 0x1040);
-        put32(&mut body, 16, 1);
-        put32(&mut body, 20, 2);
-        put32(&mut body, 24, 3);
-        put32(&mut body, 28, 0x1028);
-        put32(&mut body, 32, 0x1034);
-        put32(&mut body, 36, 0x1044);
-        put32(&mut body, 0x28, 0x1200);
-        put32(&mut body, 0x2C, 0x1204);
-        put32(&mut body, 0x34, 0x1050);
-        put32(&mut body, 0x38, 0x1056);
-        put32(&mut body, 0x3C, 0x105C);
+    fn export_names_preserve_shared_ordinals_and_skip_empty_slots() {
+        let mut body = [0u8; 0x100];
+        let mut put32 = |at: usize, v: u32| body[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put32(12, 0x1040);
+        put32(16, 1);
+        put32(20, 3);
+        put32(24, 3);
+        put32(28, 0x1028);
+        put32(32, 0x1034);
+        put32(36, 0x1048);
+        put32(0x28, 0x1200);
+        put32(0x2C, 0);
+        put32(0x30, 0x1204);
+        put32(0x34, 0x1050);
+        put32(0x38, 0x1056);
+        put32(0x3C, 0x105C);
         body[0x40..0x46].copy_from_slice(b"t.dll\0");
-        body[0x44..0x46].copy_from_slice(&0u16.to_le_bytes());
-        body[0x46..0x48].copy_from_slice(&0u16.to_le_bytes());
-        body[0x48..0x4A].copy_from_slice(&1u16.to_le_bytes());
+        body[0x48..0x4E].copy_from_slice(&[0, 0, 0, 0, 2, 0]);
         body[0x50..0x56].copy_from_slice(b"alpha\0");
         body[0x56..0x5B].copy_from_slice(b"beta\0");
         body[0x5C..0x62].copy_from_slice(b"gamma\0");
@@ -539,7 +500,7 @@ mod tests {
             [
                 (Some("alpha"), 1, Some(0x1200)),
                 (Some("beta"), 1, Some(0x1200)),
-                (Some("gamma"), 2, Some(0x1204)),
+                (Some("gamma"), 3, Some(0x1204)),
             ]
         );
     }

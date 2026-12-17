@@ -35,14 +35,14 @@ impl Fft {
 
         let mut perm = vec![0u32; n];
         let mut inv_perm = vec![0u32; n];
-        for dst in 0..n {
+        for (dst, entry) in perm.iter_mut().enumerate() {
             let mut idx = dst;
             let mut src = 0usize;
             for &r in &radices {
                 src = src * r + (idx % r);
                 idx /= r;
             }
-            perm[dst] = src as u32;
+            *entry = src as u32;
             inv_perm[src] = dst as u32;
         }
 
@@ -89,6 +89,7 @@ impl Fft {
     }
 
     /// In place; `inverse` turns the twiddles around and does not scale.
+    #[cfg(test)]
     pub(super) fn run(&self, re: &mut [f32], im: &mut [f32], inverse: bool) {
         let n = self.n;
         debug_assert!(re.len() == n && im.len() == n);
@@ -521,17 +522,20 @@ pub(super) fn response(ir: &[f32], block: usize, fft: &Fft) -> Option<Vec<f32>> 
     let (mut re, mut im) = (vec![0f32; stored], vec![0f32; stored]);
     let mut samples: Vec<f32> = Vec::with_capacity(end / 2);
     for (p, part) in ir[..end].chunks_exact(stored).enumerate() {
-        re.fill(0.0);
-        im.fill(0.0);
-        for k in 0..block {
-            re[k] = part[2 * k];
-            im[k] = part[2 * k + 1];
+        for (dst, &src) in fft.perm.iter().enumerate() {
+            let src = src as usize;
+            let (r, i) = if src == block {
+                (0.0, 0.0)
+            } else if src < block {
+                (part[2 * src], part[2 * src + 1])
+            } else {
+                let k = stored - src;
+                (part[2 * k], -part[2 * k + 1])
+            };
+            re[dst] = r;
+            im[dst] = i;
         }
-        for k in 1..block {
-            re[stored - k] = re[k];
-            im[stored - k] = -im[k];
-        }
-        fft.run(&mut re, &mut im, true);
+        fft.run_permuted(&mut re, &mut im, true);
         let scale = 1.0 / stored as f32;
         // The left-out Nyquist bin adds `a * (-1)^t` to the window: the `a`
         // that best makes its first half the previous window's second half.
@@ -684,19 +688,7 @@ impl Convolver {
     /// Writes to `output` when present, else only updates the delay line so later blocks keep the tail.
     pub(super) fn process_scratch(&mut self, output: Option<&mut [f32]>) {
         let block = self.block;
-        let ptr = self.input_scratch.as_ptr();
-        // SAFETY: `input_scratch` has length `block` and `process_inner` never mutates it.
-        let input = unsafe { std::slice::from_raw_parts(ptr, block) };
-        self.process_inner(input, output);
-    }
-
-    #[cfg(test)]
-    pub(super) fn process(&mut self, input: &[f32], output: &mut [f32]) {
-        self.process_inner(input, Some(output));
-    }
-
-    fn process_inner(&mut self, input: &[f32], output: Option<&mut [f32]>) {
-        let block = self.block;
+        let input = &self.input_scratch;
         debug_assert!(input.len() == block);
         if let Some(out) = output.as_ref() {
             debug_assert!(out.len() == block);
@@ -731,7 +723,7 @@ impl Convolver {
                 self.previous.fill(0.0);
                 self.prev_is_zero = true;
             } else {
-                self.previous.copy_from_slice(input);
+                std::mem::swap(&mut self.previous, &mut self.input_scratch);
                 self.prev_is_zero = false;
             }
         }
@@ -746,15 +738,11 @@ impl Convolver {
         }
 
         self.active_pairs.clear();
-        for late in 0..self.part_count {
-            if !self.parts_nonzero[late] {
-                continue;
+        let slots = (0..=self.newest).rev().chain((self.newest + 1..count).rev());
+        for (late, slot) in slots.enumerate() {
+            if self.parts_nonzero[late] && self.inputs_nonzero[slot] {
+                self.active_pairs.push((late * block, slot * block));
             }
-            let slot = (self.newest + count - late) % count;
-            if !self.inputs_nonzero[slot] {
-                continue;
-            }
-            self.active_pairs.push((late * block, slot * block));
         }
 
         if self.active_pairs.is_empty() {
@@ -817,6 +805,12 @@ impl Convolver {
             &mut self.work_im,
             output,
         );
+    }
+
+    #[cfg(test)]
+    pub(super) fn process(&mut self, input: &[f32], output: &mut [f32]) {
+        self.input_scratch.copy_from_slice(input);
+        self.process_scratch(Some(output));
     }
 }
 

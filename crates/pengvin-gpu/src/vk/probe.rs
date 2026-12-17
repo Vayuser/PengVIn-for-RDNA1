@@ -14,8 +14,9 @@ use super::ffi::{
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VkCommandBuffer, VkDevice, VkQueue,
 };
 
-const CHUNK: u32 = 1024;
-const CHUNKS: u32 = 8192;
+const CHUNK: u32 = DEEP_WORDS;
+const PER_BUFFER: u32 = 8192;
+const MAX_BUFFERS: usize = 6;
 const POLL: Duration = Duration::from_millis(2);
 const NEVER_RAN: Duration = Duration::from_secs(20);
 const CALIBRATE: Duration = Duration::from_millis(250);
@@ -53,7 +54,8 @@ type GetCalibratedTimestamps =
     unsafe extern "system" fn(VkDevice, u32, *const CalibratedTimestampInfo, *mut u64, *mut u64) -> i32;
 
 struct Open {
-    deep: bool,
+    bank: u32,
+    builds: u32,
     chunks: Vec<u32>,
 }
 
@@ -66,8 +68,63 @@ struct Closed {
 }
 
 const SHARDS: usize = 64;
-const LOW: usize = CHUNKS as usize / 4;
-const HIGH: usize = CHUNKS as usize / 2;
+
+struct Stamps {
+    buffers: [OnceLock<VkBufferAlloc>; MAX_BUFFERS],
+    free: Mutex<Chunks>,
+}
+
+struct Chunks {
+    available: Vec<u32>,
+    total: u32,
+    full: bool,
+}
+
+impl Stamps {
+    fn allocate(ctx: &VkContext) -> Option<VkBufferAlloc> {
+        let bytes = u64::from(CHUNK) * u64::from(PER_BUFFER) * 8;
+        let visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let make = |props| ctx.create_shared_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, props, true);
+        let buffer = make(visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+            .or_else(|_| make(visible))
+            .inspect_err(|why| tracing::warn!(%why, "profiling: no memory for the card's stamps"))
+            .ok()?;
+        if buffer.mapped.is_null() || buffer.device_address == 0 {
+            ctx.destroy_buffer_alloc(buffer);
+            tracing::warn!("profiling: the card's stamps have no address");
+            return None;
+        }
+        Some(buffer)
+    }
+
+    fn new(first: VkBufferAlloc) -> Self {
+        let buffers = std::array::from_fn(|_| OnceLock::new());
+        let _ = buffers[0].set(first);
+        let available = (0..PER_BUFFER).rev().collect();
+        Self { buffers, free: Mutex::new(Chunks { available, total: PER_BUFFER, full: false }) }
+    }
+
+    fn reserve_deep(&self) {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        let next = (free.total / PER_BUFFER) as usize;
+        if free.full || next >= MAX_BUFFERS || free.available.len() >= PER_BUFFER as usize / 2 {
+            return;
+        }
+        let Some(buffer) = VkContext::global().ok().and_then(Self::allocate) else {
+            free.full = true;
+            return;
+        };
+        let _ = self.buffers[next].set(buffer);
+        let start = free.total;
+        free.total += PER_BUFFER;
+        free.available.extend((start..start + PER_BUFFER).rev());
+    }
+
+    fn chunk(&self, id: u32) -> (&VkBufferAlloc, usize) {
+        let buffer = self.buffers[(id / PER_BUFFER) as usize].get().unwrap();
+        (buffer, ((id % PER_BUFFER) * CHUNK) as usize)
+    }
+}
 
 fn shards<T>() -> [Mutex<HashMap<u64, T>>; SHARDS] {
     std::array::from_fn(|_| Mutex::new(HashMap::new()))
@@ -84,21 +141,22 @@ pub struct Probe {
     end: EndStamps,
     calibrated: Option<GetCalibratedTimestamps>,
     period_fs: u64,
-    stamps: VkBufferAlloc,
+    stamps: Stamps,
     cmds: [Mutex<HashMap<u64, u64>>; SHARDS],
     open: [Mutex<HashMap<u64, Open>>; SHARDS],
-    free: Mutex<Vec<u32>>,
     closed: Sender<Closed>,
     queues: Mutex<HashMap<VkQueue, u64>>,
     states: RwLock<HashMap<Box<[u64]>, u64>>,
     families: Vec<QueueKind>,
     deep: Mutex<Deep>,
+    lock: OnceLock<Option<Release>>,
 }
 
 #[derive(Default)]
 struct Deep {
     frame: u64,
     chosen: bool,
+    bank: u32,
     began: Option<Instant>,
     slow: bool,
     last: u64,
@@ -106,11 +164,49 @@ struct Deep {
 
 const DEEP_APART: u64 = 60;
 
-fn deep_now(probe: &Probe) -> bool {
-    let frame = crate::frame::current();
+#[repr(C)]
+struct AcquireInfo {
+    kind: u32,
+    next: *const c_void,
+    flags: u32,
+    timeout: u64,
+}
+
+type Acquire = unsafe extern "system" fn(VkDevice, *const AcquireInfo) -> i32;
+type Release = unsafe extern "system" fn(VkDevice);
+
+fn acquire() -> Option<Release> {
+    let ctx = VkContext::global().ok()?;
+    let (Some(acquire), Some(release)) = (
+        found::<Acquire>(ctx, c"vkAcquireProfilingLockKHR"),
+        found::<Release>(ctx, c"vkReleaseProfilingLockKHR"),
+    ) else {
+        pengvin_probe::emit!(ProfilingLock { supported: false, acquired: false });
+        return None;
+    };
+    let info = AcquireInfo { kind: 1_000_116_004, next: std::ptr::null(), flags: 0, timeout: 100_000_000 };
+    let result = unsafe { acquire(ctx.device, &info) };
+    pengvin_probe::emit!(ProfilingLock { supported: true, acquired: result == 0 });
+    if result != 0 {
+        tracing::warn!(result, "profiling: no GPU profiling lock; hardware counter data unavailable");
+        return None;
+    }
+    Some(release)
+}
+
+pub(super) fn release(device: VkDevice) {
+    if let Some(Some(probe)) = PROBE.get()
+        && probe.device == device
+        && let Some(Some(release)) = probe.lock.get()
+    {
+        unsafe { release(device) };
+    }
+}
+
+fn deep_now(probe: &Probe, frame: u64) -> u32 {
     let mut deep = probe.deep.lock().unwrap_or_else(|e| e.into_inner());
     if deep.frame == frame && deep.began.is_some() {
-        return deep.chosen;
+        return if deep.chosen { deep.bank } else { 0 };
     }
     let asked = crate::settings::settings().deep;
     let now = Instant::now();
@@ -124,25 +220,31 @@ fn deep_now(probe: &Probe) -> bool {
     deep.frame = frame;
     deep.began = Some(now);
     let apart = deep.last == 0 || frame >= deep.last + DEEP_APART;
+    let period = u64::from(asked.every);
+    let phase = u64::from(asked.bare_every).min(period) / 2;
+    let periodic = period != 0 && frame > 0 && frame % period == phase;
     let why = if pengvin_probe::DEEP_ASKED.swap(false, Ordering::Relaxed) {
         Some(DeepWhy::Key)
     } else if deep.slow && apart {
         Some(DeepWhy::Slow)
-    } else if asked.every > 0 && frame > 0 && frame.is_multiple_of(u64::from(asked.every)) {
+    } else if periodic {
         Some(DeepWhy::Every)
     } else {
         None
     };
     deep.chosen = why.is_some();
     if let Some(why) = why {
+        probe.lock.get_or_init(acquire);
         deep.slow = false;
         deep.last = frame;
+        deep.bank = 1 + deep.bank % 3;
         pengvin_probe::emit!(Deep { frame, why });
     }
     let chosen = deep.chosen;
+    let bank = if chosen { deep.bank } else { 0 };
     drop(deep);
     crate::d3d12x::bound::deep_frame(frame, chosen);
-    chosen
+    bank
 }
 
 unsafe impl Send for Probe {}
@@ -150,13 +252,19 @@ unsafe impl Sync for Probe {}
 
 static PROBE: OnceLock<Option<Probe>> = OnceLock::new();
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
-static CLOSED: Mutex<Option<Receiver<Closed>>> = Mutex::new(None);
 
 fn probe() -> Option<&'static Probe> {
     if !pengvin_probe::attached() {
         return None;
     }
     PROBE.get_or_init(start).as_ref()
+}
+
+fn made() -> Option<&'static Probe> {
+    if !pengvin_probe::ON {
+        return None;
+    }
+    PROBE.get().and_then(Option::as_ref)
 }
 
 pub fn on() -> bool {
@@ -179,18 +287,7 @@ fn start() -> Option<Probe> {
         tracing::warn!("profiling: this driver does not stamp commands, so what the card ran is not recorded; the RADV of deps/mesa does");
         return None;
     };
-    let bytes = u64::from(CHUNK) * u64::from(CHUNKS) * 8;
-    let visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    let stamps = ctx
-        .create_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true)
-        .or_else(|_| ctx.create_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, visible, true))
-        .inspect_err(|why| tracing::warn!(%why, "profiling: no memory for the card's stamps"))
-        .ok()?;
-    if stamps.mapped.is_null() || stamps.device_address == 0 {
-        tracing::warn!("profiling: the card's stamps have no address");
-        return None;
-    }
-    unsafe { std::ptr::write_bytes(stamps.mapped, 0, bytes as usize) };
+    let stamps = Stamps::allocate(ctx)?;
     let calibrated = [c"vkGetCalibratedTimestampsKHR", c"vkGetCalibratedTimestampsEXT"]
         .into_iter()
         .find_map(|name| found::<GetCalibratedTimestamps>(ctx, name));
@@ -209,17 +306,24 @@ fn start() -> Option<Probe> {
         })
         .collect();
     let hooks = HOOKS.get_or_init(|| Hooks { schema: pengvin_probe::facts::digest(), user: std::ptr::null_mut(), fact, state, room, deep, origin });
-    let set = unsafe { set(ctx.device, hooks) };
-    if set != 0 {
-        tracing::warn!(set, "profiling: the driver's stamps speak another schema: rebuild deps/mesa");
+    let result = unsafe { set(ctx.device, hooks) };
+    if result != 0 {
+        ctx.destroy_buffer_alloc(stamps);
+        tracing::warn!(result, schema = hooks.schema, "profiling: RADV rejected the GPU timestamp schema; rebuild with matching probe hooks");
         return None;
     }
     let (closed, receiver) = channel();
-    *CLOSED.lock().unwrap_or_else(|e| e.into_inner()) = Some(receiver);
-    let spawned = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "pengvin-card-stamps", 0, read);
+    let spawned = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "pengvin-card-stamps", 0, move || read(receiver));
     if let Err(why) = spawned {
+        unsafe { set(ctx.device, std::ptr::null()) };
+        ctx.destroy_buffer_alloc(stamps);
         tracing::warn!(%why, "profiling: the thread that reads the card's stamps could not start");
         return None;
+    }
+    let lock = OnceLock::new();
+    let requested = crate::settings::settings().deep;
+    if requested.every != 0 || requested.slow_ms != 0 {
+        lock.get_or_init(acquire);
     }
     Some(Probe {
         device: ctx.device,
@@ -228,15 +332,15 @@ fn start() -> Option<Probe> {
         end,
         calibrated,
         period_fs,
-        stamps,
+        stamps: Stamps::new(stamps),
         cmds: shards(),
         open: shards(),
-        free: Mutex::new((0..CHUNKS).rev().collect()),
         closed,
         queues: Mutex::new(HashMap::new()),
         states: RwLock::new(HashMap::new()),
         families,
         deep: Mutex::new(Deep::default()),
+        lock,
     })
 }
 
@@ -256,7 +360,7 @@ thread_local! {
 }
 
 extern "C" fn state(_: *mut c_void, pipeline: u64, programs: *const u64, count: u32) -> u64 {
-    let Some(probe) = PROBE.get().and_then(Option::as_ref) else {
+    let Some(probe) = made() else {
         return 0;
     };
     let programs = if programs.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(programs, count as usize) } };
@@ -270,56 +374,59 @@ extern "C" fn state(_: *mut c_void, pipeline: u64, programs: *const u64, count: 
     key.push(pipeline);
     key.extend_from_slice(programs);
     let known = probe.states.read().unwrap_or_else(|e| e.into_inner()).get(&key[..]).copied();
+    let mut fresh = false;
     let id = known.unwrap_or_else(|| {
         let mut states = probe.states.write().unwrap_or_else(|e| e.into_inner());
         if let Some(&id) = states.get(&key[..]) {
             return id;
         }
+        fresh = true;
         let id = states.len() as u64 + 1;
         states.insert(key.clone().into_boxed_slice(), id);
         pengvin_probe::emit!(State { id, pipeline }, &key[1..]);
         id
     });
     SEEN.with_borrow_mut(|seen| seen.insert(folded, (key.into_boxed_slice(), id)));
-    id
+    id | (u64::from(fresh) << 63)
 }
 
 extern "C" fn room(_: *mut c_void, list: u64, capacity: *mut u32) -> u64 {
-    let Some(probe) = PROBE.get().and_then(Option::as_ref) else {
+    let Some(probe) = made() else {
         return 0;
     };
-    let Some(chunk) = probe.free.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
+    let Some(chunk) = probe.stamps.free.lock().unwrap_or_else(|e| e.into_inner()).available.pop() else {
         return 0;
     };
     let words = match probe.open[shard(list)].lock().unwrap_or_else(|e| e.into_inner()).get_mut(&list) {
         Some(open) => {
             open.chunks.push(chunk);
-            if open.deep { DEEP_WORDS } else { 1 }
+            if open.bank != 0 { DEEP_WORDS } else { 1 }
         }
         None => {
-            probe.free.lock().unwrap_or_else(|e| e.into_inner()).push(chunk);
+            probe.stamps.free.lock().unwrap_or_else(|e| e.into_inner()).available.push(chunk);
             return 0;
         }
     };
-    let first = u64::from(chunk) * u64::from(CHUNK);
-    unsafe { std::ptr::write_bytes(probe.stamps.mapped.cast::<u64>().add(first as usize), 0, CHUNK as usize) };
+    let (buffer, first) = probe.stamps.chunk(chunk);
+    unsafe { std::ptr::write_bytes(buffer.mapped.cast::<u64>().add(first), 0, CHUNK as usize) };
     if !capacity.is_null() {
         unsafe { *capacity = CHUNK / words };
     }
-    probe.stamps.device_address + first * 8
+    buffer.device_address + first as u64 * 8
 }
 
 extern "C" fn deep(_: *mut c_void, list: u64) -> u32 {
-    let Some(probe) = PROBE.get().and_then(Option::as_ref) else {
+    let Some(probe) = made() else {
         return 0;
     };
-    u32::from(probe.open[shard(list)].lock().unwrap_or_else(|e| e.into_inner()).get(&list).is_some_and(|open| open.deep))
+    let bank = probe.open[shard(list)].lock().unwrap_or_else(|e| e.into_inner()).get(&list).map_or(0, |open| open.bank);
+    if bank != 0 && !matches!(probe.lock.get(), Some(Some(_))) { u32::MAX } else { bank }
 }
 
 fn forget(probe: &Probe, list: u64) {
     let gone = probe.open[shard(list)].lock().unwrap_or_else(|e| e.into_inner()).remove(&list);
     if let Some(gone) = gone.filter(|gone| !gone.chunks.is_empty()) {
-        probe.free.lock().unwrap_or_else(|e| e.into_inner()).extend(gone.chunks);
+        probe.stamps.free.lock().unwrap_or_else(|e| e.into_inner()).available.extend(gone.chunks);
     }
 }
 
@@ -339,13 +446,17 @@ pub fn began(cmd: VkCommandBuffer, owner: u64) {
         return;
     }
     let id = pengvin_probe::id();
-    let deep = deep_now(probe);
+    let frame = crate::frame::current();
+    let bank = deep_now(probe, frame);
+    if bank != 0 {
+        probe.stamps.reserve_deep();
+    }
     let old = cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd as u64, id);
     if let Some(old) = old {
         forget(probe, old);
     }
-    probe.open[shard(id)].lock().unwrap_or_else(|e| e.into_inner()).insert(id, Open { deep, chunks: Vec::new() });
-    pengvin_probe::emit!(List { id, frame: crate::frame::current(), driver: cmd as u64, owner });
+    probe.open[shard(id)].lock().unwrap_or_else(|e| e.into_inner()).insert(id, Open { bank, builds: 0, chunks: Vec::new() });
+    pengvin_probe::emit!(List { id, frame, driver: cmd as u64, owner });
     unsafe { (probe.begin)(cmd, id) };
 }
 
@@ -367,15 +478,31 @@ pub fn ours(what: &str, graphics: bool, driver: u64, pipeline: bool) {
 }
 
 pub fn list_of(cmd: VkCommandBuffer) -> u64 {
-    let Some(probe) = PROBE.get().and_then(Option::as_ref) else {
+    let Some(probe) = made() else {
         return 0;
     };
     probe.cmds[shard(cmd as u64)].lock().unwrap_or_else(|e| e.into_inner()).get(&(cmd as u64)).copied().unwrap_or(0)
 }
 
+pub(crate) fn ray_build(cmd: VkCommandBuffer, top: bool, structures: u32, updates: u32, rehydrated: u32, primitives: u64, scratch: u64) {
+    let Some(probe) = made() else { return };
+    let list = list_of(cmd);
+    if list == 0 {
+        return;
+    }
+    let ordinal = {
+        let mut open = probe.open[shard(list)].lock().unwrap_or_else(|e| e.into_inner());
+        let Some(open) = open.get_mut(&list) else { return };
+        let ordinal = open.builds;
+        open.builds += 1;
+        ordinal
+    };
+    pengvin_probe::emit!(RayBuild { list, ordinal, top, structures, updates, rehydrated, primitives, scratch });
+}
+
 #[inline]
 pub fn tag(cmd: VkCommandBuffer, call: u32) {
-    if let Some(probe) = PROBE.get().and_then(Option::as_ref)
+    if let Some(probe) = made()
         && cmd != 0
     {
         unsafe { (probe.tag)(cmd, call) };
@@ -397,21 +524,23 @@ pub fn ending(cmd: VkCommandBuffer) {
     unsafe { (probe.end)(cmd, &mut stamped, &mut unstamped) };
     pengvin_probe::emit!(Recorded { list, commands: stamped + unstamped, stamped, unstamped });
     if !open.chunks.is_empty() {
-        let _ = probe.closed.send(Closed { list, deep: open.deep, chunks: open.chunks, total: stamped + 1, at: Instant::now() });
+        let _ = probe.closed.send(Closed { list, deep: open.bank != 0, chunks: open.chunks, total: stamped + 1, at: Instant::now() });
     }
 }
 
 pub fn submitted_batches(queue: VkQueue, family: u32, index: u32, batches: &[super::ffi::VkSubmitInfo2]) {
-    if PROBE.get().and_then(Option::as_ref).is_none() {
+    if made().is_none() {
         return;
     }
-    let cmds = batches.iter().flat_map(|batch| {
-        (0..batch.commandBufferInfoCount as usize).map(move |at| unsafe { (*batch.pCommandBufferInfos.add(at)).commandBuffer })
-    });
-    submitted(queue, family, index, cmds);
+    for batch in batches {
+        let cmds = (0..batch.commandBufferInfoCount as usize).map(|at| unsafe { (*batch.pCommandBufferInfos.add(at)).commandBuffer });
+        let wait = (0..batch.waitSemaphoreInfoCount as usize).map(|at| unsafe { &*batch.pWaitSemaphoreInfos.add(at) });
+        let signal = (0..batch.signalSemaphoreInfoCount as usize).map(|at| unsafe { &*batch.pSignalSemaphoreInfos.add(at) });
+        submitted(queue, family, index, cmds, wait.map(|s| (s.semaphore, s.value, s.stageMask, false)).chain(signal.map(|s| (s.semaphore, s.value, s.stageMask, true))));
+    }
 }
 
-pub fn submitted(queue: VkQueue, family: u32, index: u32, cmds: impl Iterator<Item = VkCommandBuffer>) {
+pub fn submitted(queue: VkQueue, family: u32, index: u32, cmds: impl Iterator<Item = VkCommandBuffer>, semaphores: impl Iterator<Item = (u64, u64, u64, bool)>) {
     let Some(probe) = probe() else {
         return;
     };
@@ -431,9 +560,10 @@ pub fn submitted(queue: VkQueue, family: u32, index: u32, cmds: impl Iterator<It
     if fresh {
         pengvin_probe::emit!(Queue { id: queue_id, kind, family, index });
     }
-    if !ids.is_empty() {
-        let id = pengvin_probe::id();
-        pengvin_probe::emit!(Submit { id, queue: queue_id, frame: crate::frame::current() }, &ids);
+    let id = pengvin_probe::id();
+    pengvin_probe::emit!(Submit { id, queue: queue_id, frame: crate::frame::current() }, &ids);
+    for (semaphore, value, stages, signal) in semaphores {
+        pengvin_probe::emit!(Semaphore { submit: id, semaphore, value, stages, signal });
     }
 }
 
@@ -455,53 +585,69 @@ fn calibrate(probe: &Probe) {
 fn slot(probe: &Probe, chunks: &[u32], index: u32, words: u32) -> Option<*mut u64> {
     let each = CHUNK / words;
     let chunk = *chunks.get((index / each) as usize)?;
-    let at = u64::from(chunk) * u64::from(CHUNK) + u64::from(index % each) * u64::from(words);
-    Some(unsafe { probe.stamps.mapped.cast::<u64>().add(at as usize) })
+    let (buffer, first) = probe.stamps.chunk(chunk);
+    Some(unsafe { buffer.mapped.cast::<u64>().add(first + ((index % each) * words) as usize) })
 }
 
 const SLOT_READ: usize = card_at(CARD.len()) as usize;
 
-fn counted(list: u64, slots: &[Vec<u64>]) {
-    for (index, pair) in slots.windows(2).enumerate() {
-        let (before, after) = (&pair[0], &pair[1]);
-        let delta = |word: usize| after[word].checked_sub(before[word]).filter(|&count| count <= 1 << 40);
-        for at in 0..DEEP_COUNTS as usize {
-            if let (Some(count), Some(counted)) = (delta(1 + at), Counted::from_value(at as u64))
-                && count > 0
-            {
-                pengvin_probe::emit!(CardCounts { list, index: index as u32, counted, count });
-            }
+fn counted(list: u64, index: u32, before: &[u64; SLOT_READ], after: &[u64; SLOT_READ]) {
+    let delta = |word: usize| after[word].checked_sub(before[word]).filter(|&count| count <= 1 << 40);
+    for at in 0..DEEP_COUNTS as usize {
+        if let (Some(count), Some(counted)) = (delta(1 + at), Counted::from_value(at as u64))
+            && count > 0
+        {
+            pengvin_probe::emit!(CardCounts { list, index, counted, count });
         }
-        let mut card: Vec<(Counted, u64)> = Vec::new();
-        for (at, slot) in CARD.iter().enumerate() {
-            let first = card_at(at) as usize;
-            let deltas = (first..first + slot.room as usize).filter_map(delta);
-            let value = if slot.counted.summed() { deltas.sum() } else { deltas.max().unwrap_or(0) };
-            match card.iter_mut().find(|(counted, _)| *counted == slot.counted) {
-                Some((counted, total)) => *total = if counted.summed() { *total + value } else { (*total).max(value) },
-                None => card.push((slot.counted, value)),
-            }
+    }
+    let mut totals = [0u64; Counted::NAMES.len()];
+    let mut first = card_at(0) as usize;
+    for slot in CARD {
+        let end = first + slot.room as usize;
+        let deltas = (first..end).filter_map(delta);
+        let total = &mut totals[slot.counted as usize];
+        if slot.counted.summed() {
+            *total += deltas.sum::<u64>();
+        } else {
+            *total = (*total).max(deltas.max().unwrap_or(0));
         }
-        for (counted, count) in card.into_iter().filter(|&(_, count)| count > 0) {
-            pengvin_probe::emit!(CardCounts { list, index: index as u32, counted, count });
+        first = end;
+    }
+    for slot in CARD {
+        let counted = slot.counted;
+        let count = std::mem::take(&mut totals[counted as usize]);
+        if count > 0 {
+            pengvin_probe::emit!(CardCounts { list, index, counted, count });
         }
     }
 }
 
-fn read() {
+fn read_deep(probe: &Probe, list: &Closed, starts: &mut Vec<u64>) {
+    let mut pair = [[0u64; SLOT_READ]; 2];
+    starts.clear();
+    for index in 0..list.total {
+        let Some(at) = slot(probe, &list.chunks, index, DEEP_WORDS) else { return };
+        let current = index as usize & 1;
+        for (i, word) in pair[current].iter_mut().enumerate() {
+            *word = unsafe { at.add(i).read_volatile() };
+        }
+        if index != 0 {
+            let before = &pair[1 - current];
+            starts.push(before[DEEP_START as usize]);
+            counted(list.list, index - 1, before, &pair[current]);
+        }
+    }
+    pengvin_probe::emit!(Starts { list: list.list, first: 0 }, starts);
+}
+
+fn read(closed: Receiver<Closed>) {
     crate::topology::pin_background_worker();
     pengvin_probe::enter("pengvin-card-stamps");
-    let Some(probe) = PROBE.get().and_then(Option::as_ref).or_else(|| {
-        std::thread::sleep(Duration::from_millis(100));
-        PROBE.get().and_then(Option::as_ref)
-    }) else {
-        return;
-    };
-    let Some(closed) = CLOSED.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-        return;
-    };
+    let Some(probe) = PROBE.wait() else { return };
     let mut calibrated: Option<Instant> = None;
     let mut waiting: Vec<Closed> = Vec::new();
+    let mut ticks = Vec::new();
+    let mut starts = Vec::new();
     let mut kept: VecDeque<Vec<u32>> = VecDeque::new();
     loop {
         std::thread::sleep(POLL);
@@ -522,29 +668,28 @@ fn read() {
                 kept.push_back(std::mem::take(&mut list.chunks));
                 return false;
             }
-            let ticks: Vec<u64> = (0..list.total).map(read).collect();
+            ticks.clear();
+            ticks.extend((0..list.total).map(|index| {
+                if list.deep && let Some(at) = slot(probe, &list.chunks, index, words) {
+                    let end = unsafe { at.add(pengvin_probe::facts::DEEP_END as usize).read_volatile() };
+                    if end != 0 { return end; }
+                }
+                read(index)
+            }));
             pengvin_probe::emit!(Stamps { list: list.list, first: 0 }, &ticks);
             if list.deep && list.total > 1 {
-                let slots: Vec<Vec<u64>> = (0..list.total)
-                    .map(|index| match slot(probe, &list.chunks, index, words) {
-                        Some(at) => (0..SLOT_READ).map(|word| unsafe { at.add(word).read_volatile() }).collect(),
-                        None => vec![0; SLOT_READ],
-                    })
-                    .collect();
-                let starts: Vec<u64> = slots[..slots.len() - 1].iter().map(|words| words[DEEP_START as usize]).collect();
-                pengvin_probe::emit!(Starts { list: list.list, first: 0 }, &starts);
-                counted(list.list, &slots);
+                read_deep(probe, list, &mut starts);
             }
             kept.push_back(std::mem::take(&mut list.chunks));
             false
         });
         if !kept.is_empty() {
-            let mut free = probe.free.lock().unwrap_or_else(|e| e.into_inner());
-            if free.len() < LOW {
-                while free.len() < HIGH
+            let mut free = probe.stamps.free.lock().unwrap_or_else(|e| e.into_inner());
+            if free.available.len() < (free.total - PER_BUFFER / 2) as usize {
+                while free.available.len() < (free.total - PER_BUFFER / 4) as usize
                     && let Some(chunks) = kept.pop_front()
                 {
-                    free.extend(chunks);
+                    free.available.extend(chunks);
                 }
             }
         }

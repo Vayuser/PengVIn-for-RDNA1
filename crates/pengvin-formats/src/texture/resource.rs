@@ -8,7 +8,7 @@ pub const LAYOUT_PICK: u32 = 0;
 pub const LAYOUT_ROW_MAJOR: u32 = 1;
 pub const LAYOUT_SWIZZLE: u32 = 0x100;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Resource {
     pub dimension: Dimension,
     pub width: u32,

@@ -1,19 +1,31 @@
 mod bvh;
+mod effects;
+mod frame_trace;
 mod gates;
 mod mips;
 mod pager;
 mod pieces;
+mod place_count;
+mod render_phases;
+mod slot2;
 mod table;
 #[cfg(test)]
 mod tests;
+mod title_writes;
 
 use std::fmt;
 
 pub use bvh::*;
+pub use effects::*;
+pub use frame_trace::*;
 pub use gates::*;
 pub use mips::*;
 pub use pager::*;
 pub use pieces::*;
+pub use place_count::*;
+pub use render_phases::*;
+pub use slot2::*;
+pub use title_writes::*;
 
 use table::HOOKS;
 
@@ -36,6 +48,14 @@ pub struct Hooks {
     pub mips: Option<Mips>,
     pub gate_store: Option<GateStore>,
     pub bvh: Option<Bvh>,
+    pub vignette: Option<Vignette>,
+    pub heat_haze: Option<Function>,
+    pub depth_of_field: Option<DepthOfField>,
+    pub slot2: Option<Slot2>,
+    pub place_count: Option<PlaceCount>,
+    pub title_writes: Option<TitleWrites>,
+    pub frame_trace: Option<FrameTrace>,
+    pub render_phases: Option<RenderPhases>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,29 +204,61 @@ impl Hooks {
         if let Some(g) = &self.bvh {
             g.checks("bvh", &mut out);
         }
+        if let Some(g) = &self.vignette {
+            g.checks("vignette", &mut out);
+        }
+        if let Some(g) = &self.heat_haze {
+            g.push("heat_haze", "active", &mut out);
+        }
+        if let Some(g) = &self.depth_of_field {
+            g.checks("depth_of_field", &mut out);
+        }
+        if let Some(g) = &self.slot2 {
+            g.checks("slot2", &mut out);
+        }
+        if let Some(g) = &self.place_count {
+            g.checks("place_count", &mut out);
+        }
+        if let Some(g) = &self.title_writes {
+            g.checks("title_writes", &mut out);
+        }
+        if let Some(g) = &self.frame_trace {
+            g.checks("frame_trace", &mut out);
+        }
         out
     }
 
     pub fn verify(&self, image: &dyn Image) -> Result<(), HookError> {
-        let bad: Vec<Mismatch> = self
-            .checks()
-            .into_iter()
-            .filter_map(|c| {
-                let found = image.bytes_at(c.rva, c.expect.len());
-                (found != Some(c.expect)).then(|| Mismatch {
-                    group: c.group,
-                    entry: c.entry,
-                    rva: c.rva,
-                    expected: c.expect.to_vec(),
-                    found: found.map(<[u8]>::to_vec),
-                })
+        verify_checks(self.checks(), image)
+    }
+}
+
+impl RenderPhases {
+    pub fn verify(&self, image: &dyn Image) -> Result<(), HookError> {
+        let mut out = Vec::new();
+        self.checks("render_phases", &mut out);
+        verify_checks(out, image)
+    }
+}
+
+fn verify_checks(checks: Vec<Check>, image: &dyn Image) -> Result<(), HookError> {
+    let bad: Vec<Mismatch> = checks
+        .into_iter()
+        .filter_map(|c| {
+            let found = image.bytes_at(c.rva, c.expect.len());
+            (found != Some(c.expect)).then(|| Mismatch {
+                group: c.group,
+                entry: c.entry,
+                rva: c.rva,
+                expected: c.expect.to_vec(),
+                found: found.map(<[u8]>::to_vec),
             })
-            .collect();
-        if bad.is_empty() {
-            Ok(())
-        } else {
-            Err(HookError::Mismatch(bad))
-        }
+        })
+        .collect();
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(HookError::Mismatch(bad))
     }
 }
 

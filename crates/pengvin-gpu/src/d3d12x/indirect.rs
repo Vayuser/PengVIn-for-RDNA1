@@ -1,4 +1,3 @@
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use crate::d3d12x::list::CommandList;
 use crate::object::This;
@@ -102,7 +101,7 @@ pub(crate) fn execute_indirect(
     let Some((stride, arguments)) = signature::layout(sig) else {
         return;
     };
-    if !SEEN_HERE.with(|seen| seen.borrow().contains(&(sig as usize))) {
+    if cfg!(feature = "diagnostics") && !SEEN_HERE.with(|seen| seen.borrow().contains(&(sig as usize))) {
         SEEN_HERE.with(|seen| seen.borrow_mut().push(sig as usize));
         static SEEN: pengvin_probe::Mutex<Vec<usize>> = pengvin_probe::Mutex::new(Vec::new());
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());

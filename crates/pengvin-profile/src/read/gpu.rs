@@ -9,7 +9,7 @@ use super::cause::Causes;
 use super::{Quick, Recording};
 use super::query::{self, Filter};
 use super::text::{ms, percent};
-use pengvin_probe::facts::Counted;
+use pengvin_probe::facts::{CARD, Counted, RayBuild};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum By {
@@ -99,9 +99,23 @@ fn unnamed(causes: &Causes<'_>, card: &Card, command: &Command) -> String {
     }
 }
 
+fn ray_name(build: &RayBuild) -> &'static str {
+    match (build.top, build.updates, build.rehydrated) {
+        (true, 0, _) => "build TLAS",
+        (true, _, _) => "update TLAS",
+        (false, 0, 0) => "build BLAS",
+        (false, 0, n) if n == build.structures => "rehydrate BLAS",
+        (false, n, 0) if n == build.structures => "update BLAS",
+        _ => "mixed BLAS batch",
+    }
+}
+
 pub(crate) fn key(causes: &Causes<'_>, card: &Card, command: &Command, by: By) -> String {
     match by {
-        By::Shader => card.programs_name(command.state).unwrap_or_else(|| unnamed(causes, card, command)),
+        By::Shader => match card.ray_build(command) {
+            Some(build) => ray_name(build).to_owned(),
+            None => card.programs_name(command.state).unwrap_or_else(|| unnamed(causes, card, command)),
+        },
         By::Pipeline => match card.states.get(&command.state) {
             Some((pipeline, _)) if *pipeline != 0 => format!("pipeline {pipeline:#x}: {}", card.programs_name(command.state).unwrap_or_else(|| "no name".to_owned())),
             _ => card.programs_name(command.state).unwrap_or_else(|| unnamed(causes, card, command)),
@@ -133,6 +147,13 @@ impl<'a> Groups<'a> {
     }
 
     pub fn of(&mut self, command: &Command) -> u32 {
+        if self.by == By::Shader && let Some(build) = self.card.ray_build(command) {
+            let name = ray_name(build);
+            if let Some(&group) = self.named.get(name) {
+                return group;
+            }
+            return self.intern(name.to_owned());
+        }
         let kind = u64::from(command.kind.map_or(255, |kind| kind as u8));
         let raw = match self.by {
             By::Shader | By::Pipeline => (command.state, kind | u64::from(self.causes.owner(command) as u8) << 8),
@@ -148,15 +169,29 @@ impl<'a> Groups<'a> {
         if let Some(&group) = self.seen.get(&raw) {
             return group;
         }
-        let label = key(&self.causes, self.card, command, self.by);
+        let group = self.intern(key(&self.causes, self.card, command, self.by));
+        self.seen.insert(raw, group);
+        group
+    }
+
+    fn intern(&mut self, label: String) -> u32 {
         let next = self.labels.len() as u32;
         let group = *self.named.entry(label.clone()).or_insert(next);
         if group == next {
             self.labels.push(label);
         }
-        self.seen.insert(raw, group);
         group
     }
+}
+
+#[derive(Default)]
+struct RayWork {
+    structures: u64,
+    updates: u64,
+    rehydrated: u64,
+    primitives: u64,
+    instances: u64,
+    scratch: u64,
 }
 
 #[derive(Default)]
@@ -168,12 +203,39 @@ struct Row {
     open: Option<(u64, u64)>,
     counted: HashMap<u64, u64>,
     stages: [u64; 3],
+    ray: RayWork,
 }
 
 const FAMILIES: [&str; 4] = ["graphics", "compute", "copy", "other"];
 const FIXED: [&str; 4] = ["pipeline", "kind", "queue", "pass"];
 
-fn card_counts(recording: &Recording) -> HashMap<(u64, u32), Vec<(u64, u64)>> {
+fn counter_schema(recording: &Recording) -> u64 {
+    let Some(def) = recording.facts.get("card counts") else { return 0; };
+    let Some(super::facts::Kind::Enum(names)) = def.fields.iter().find(|f| f.name == "counted").map(|f| &f.kind) else { return 0; };
+    names.iter().zip(Counted::NAMES).enumerate().fold(0, |mask, (at, (name, expected))| {
+        mask | (u64::from(name == expected) << at)
+    })
+}
+
+pub(crate) fn banks(recording: &Recording) -> Quick<u64, u64> {
+    let rows = recording.rows_between("banks", 0, u64::MAX);
+    let schema = counter_schema(recording);
+    let valid = CARD.iter().enumerate().fold(0, |mask, (at, slot)| {
+        if schema & (1 << slot.counted as u8) != 0 { mask | (1 << at) } else { mask }
+    });
+    recording.column("banks", &rows, "list").iter().copied()
+        .zip(recording.column("banks", &rows, "mask").iter().map(|mask| mask & valid)).collect()
+}
+
+pub(crate) fn measured(mask: u64) -> u64 {
+    let mut valid = 0;
+    for (slot, def) in CARD.iter().enumerate() {
+        if mask & (1 << slot) != 0 { valid |= 1 << def.counted as u8; }
+    }
+    valid
+}
+
+pub(crate) fn card_counts(recording: &Recording) -> HashMap<(u64, u32), Vec<(u64, u64)>> {
     let mut out: HashMap<(u64, u32), Vec<(u64, u64)>> = HashMap::new();
     let Some(rows) = recording.table_unsorted("card counts") else {
         return out;
@@ -181,7 +243,9 @@ fn card_counts(recording: &Recording) -> HashMap<(u64, u32), Vec<(u64, u64)>> {
     let def = recording.facts.get("card counts");
     let get = |name: &str| def.and_then(|def| def.field(name)).and_then(|at| rows.columns.get(at)).map_or(&[][..], Vec::as_slice);
     let (lists, indices, counted, counts) = (get("list"), get("index"), get("counted"), get("count"));
+    let schema = counter_schema(recording);
     for i in 0..rows.len() {
+        if counted[i] >= 64 || schema & (1 << counted[i]) == 0 { continue; }
         out.entry((lists[i], indices[i] as u32)).or_default().push((counted[i], counts[i]));
     }
     out
@@ -201,7 +265,7 @@ fn hit(counted: &HashMap<u64, u64>, requests: Counted, misses: Counted) -> Optio
     (requests > 0).then(|| 1.0 - misses.min(requests) as f64 / requests as f64)
 }
 
-fn counted_line(row: &Row, frames: u64, by_stage: bool) -> String {
+fn counted_line(row: &Row, frames: u64, by_stage: bool, count_frames: &impl Fn(u64) -> u64) -> String {
     let mut parts = Vec::new();
     if !by_stage {
         let waves: Vec<String> = STAGES
@@ -217,7 +281,7 @@ fn counted_line(row: &Row, frames: u64, by_stage: bool) -> String {
     for (name, requests, misses) in [("l0", Counted::L0Requests, Counted::L0Misses), ("l2", Counted::L2Requests, Counted::L2Misses)] {
         if let Some(hit) = hit(&row.counted, requests, misses) {
             let asked = row.counted.get(&(requests as u64)).copied().unwrap_or(0);
-            parts.push(format!("{name} {:.0}% hit of {}", hit * 100.0, short(asked as f64 / frames as f64)));
+            parts.push(format!("{name} {:.0}% hit of {}", hit * 100.0, short(asked as f64 / count_frames(requests as u64) as f64)));
         }
     }
     let mut work: Vec<(u64, u64)> = row.counted.iter().filter(|&(&what, _)| what < Counted::L0Requests as u64).map(|(&what, &count)| (what, count)).collect();
@@ -260,7 +324,7 @@ pub fn gpu(recording: &Recording, ask: &Gpu<'_>) -> Result<String, String> {
     let mut queues: Vec<(u64, usize, u64)> = Vec::new();
     let mut total = 0u64;
     let mut by_frame: HashMap<(u32, u64), u64> = HashMap::new();
-    let ledgered = ask.filters.is_empty() && !ask.deep && recording.bare().is_empty();
+    let ledgered = ask.filters.is_empty() && !ask.deep && recording.bare().is_empty() && recording.deep_frames().is_empty();
     let mut stamped: [Vec<(u64, u64)>; 4] = Default::default();
     let mut window = (u64::MAX, 0u64);
     let (from, to) = match ask.frames {
@@ -269,8 +333,9 @@ pub fn gpu(recording: &Recording, ask: &Gpu<'_>) -> Result<String, String> {
     };
     let mut failed = None;
     let counted = if ask.deep { card_counts(recording) } else { HashMap::new() };
+    let masks = if ask.deep { banks(recording) } else { Quick::default() };
+    let mut measured_frames = Quick::<u64, BTreeSet<u64>>::default();
     let mut left_out: BTreeSet<u64> = BTreeSet::new();
-    let deep_frames = recording.deep_frames();
     let (fixed, moving): (Vec<Filter>, Vec<Filter>) = ask.filters.iter().cloned().partition(|filter| FIXED.contains(&filter.field.as_str()));
     let by_pass = fixed.iter().any(|filter| filter.field == "pass");
     let mut verdicts: Quick<(u64, u64, u64, u64), bool> = Quick::default();
@@ -278,10 +343,13 @@ pub fn gpu(recording: &Recording, ask: &Gpu<'_>) -> Result<String, String> {
         if failed.is_some() || command.frame < first || command.frame > last {
             return;
         }
-        if (!deep_frames.is_empty() && deep_frames.contains_key(&command.frame)) != ask.deep {
+        if command.isolated != ask.deep {
             if !ask.deep {
                 left_out.insert(command.frame);
             }
+            return;
+        }
+        if !ask.deep && recording.steady_stamps(command.frame) != Some(true) {
             return;
         }
         let mut holds = |filters: &[Filter]| {
@@ -337,6 +405,11 @@ pub fn gpu(recording: &Recording, ask: &Gpu<'_>) -> Result<String, String> {
             }
         }
         let found = if ask.deep { counted.get(&(command.list, command.index)) } else { None };
+        if let Some(mask) = masks.get(&command.list)
+            && found.is_some_and(|values| values.iter().any(|&(what, n)| what == Counted::Busy as u64 && n > 0))
+        {
+            measured_frames.entry(*mask).or_default().insert(command.frame);
+        }
         let stages = found.map_or([0; 3], |found| stage_times(found, took));
         let mut add = |group: u32, took: u64| {
             if rows.len() <= group as usize {
@@ -345,6 +418,17 @@ pub fn gpu(recording: &Recording, ask: &Gpu<'_>) -> Result<String, String> {
             let row = &mut rows[group as usize];
             row.took += took;
             row.count += 1;
+            if ask.by != By::Stage && let Some(build) = card.ray_build(command) {
+                row.ray.structures += u64::from(build.structures);
+                row.ray.updates += u64::from(build.updates);
+                row.ray.rehydrated += u64::from(build.rehydrated);
+                row.ray.scratch += build.scratch;
+                if build.top {
+                    row.ray.instances += build.primitives;
+                } else {
+                    row.ray.primitives += build.primitives;
+                }
+            }
             match &mut row.open {
                 Some((frame, sum)) if *frame == command.frame => *sum += took,
                 open => {
@@ -396,6 +480,14 @@ pub fn gpu(recording: &Recording, ask: &Gpu<'_>) -> Result<String, String> {
             row.worst = (frame, took);
         }
     }
+    let mut coverage = HashMap::<u64, BTreeSet<u64>>::new();
+    for (mask, seen) in measured_frames {
+        let valid = measured(mask);
+        for what in 0..Counted::NAMES.len() {
+            if valid & (1 << what) != 0 { coverage.entry(what as u64).or_default().extend(seen.iter().copied()); }
+        }
+    }
+    let count_frames = |what: u64| coverage.get(&what).map_or(frames, |seen| seen.len() as u64).max(1);
     let mut sorted: Vec<(String, Row)> = groups.labels.into_iter().zip(rows).filter(|(_, row)| row.count > 0).collect();
     sorted.sort_by(|a, b| b.1.took.cmp(&a.1.took).then_with(|| a.0.cmp(&b.0)));
     let mut queue_line: Vec<(String, u64)> = Vec::new();
@@ -432,14 +524,23 @@ pub fn gpu(recording: &Recording, ask: &Gpu<'_>) -> Result<String, String> {
                 "ms_a_frame": row.took as f64 / frames as f64 / 1e6,
                 "share": row.took as f64 / total.max(1) as f64,
                 "commands_a_frame": row.count as f64 / frames as f64,
+                "ray_work_a_frame": (row.ray.structures != 0).then(|| json!({
+                    "structures": row.ray.structures as f64 / frames as f64,
+                    "updates": row.ray.updates as f64 / frames as f64,
+                    "rehydrated": row.ray.rehydrated as f64 / frames as f64,
+                    "primitives": row.ray.primitives as f64 / frames as f64,
+                    "instances": row.ray.instances as f64 / frames as f64,
+                    "scratch_bytes_requested": row.ray.scratch as f64 / frames as f64,
+                })),
                 "frames": row.frames,
                 "worst_frame": if row.worst.1 > 0 { json!({"frame": row.worst.0, "ms": row.worst.1 as f64 / 1e6}) } else { Value::Null },
-                "counted_a_frame": row.counted.iter().map(|(&what, &count)| (Counted::from_value(what).map_or("?", |counted| counted.name()).to_owned(), json!(count as f64 / frames as f64))).collect::<serde_json::Map<String, Value>>(),
+                "counted_a_frame": row.counted.iter().map(|(&what, &count)| (Counted::from_value(what).map_or("?", |counted| counted.name()).to_owned(), json!(count as f64 / count_frames(what) as f64))).collect::<serde_json::Map<String, Value>>(),
                 "waves_ms_a_frame": STAGES.iter().zip(row.stages).filter(|&(_, took)| took > 0).map(|((_, name), took)| ((*name).to_owned(), json!(took as f64 / frames as f64 / 1e6))).collect::<serde_json::Map<String, Value>>(),
                 "l0_hit": hit(&row.counted, Counted::L0Requests, Counted::L0Misses),
                 "l2_hit": hit(&row.counted, Counted::L2Requests, Counted::L2Misses),
             })).collect::<Vec<_>>(),
             "deep": ask.deep,
+            "counter_frames": coverage.iter().map(|(&what, seen)| (Counted::from_value(what).map_or("?", |counted| counted.name()).to_owned(), json!(seen.len()))).collect::<serde_json::Map<String, Value>>(),
             "deep_frames_left_out": left_out.len(),
             "ledger": ledger_json,
             "unstamped_commands": unstamped,
@@ -454,8 +555,15 @@ pub fn gpu(recording: &Recording, ask: &Gpu<'_>) -> Result<String, String> {
     let _ = writeln!(out, "{:>9} {:>7} {:>10} {:>16}  {}", "ms/frame", "share", "cmds/frame", "worst frame", ask.by.name());
     for (label, row) in sorted.iter().take(ask.limit) {
         let worst = if row.worst.1 > 0 { format!("{} ({})", row.worst.0, ms(row.worst.1)) } else { String::new() };
-        let line = counted_line(row, frames, ask.by == By::Stage);
-        let counted = if line.is_empty() { String::new() } else { format!(" · {line}") };
+        let line = counted_line(row, frames, ask.by == By::Stage, &count_frames);
+        let mut counted = if line.is_empty() { String::new() } else { format!(" · {line}") };
+        if row.ray.structures != 0 {
+            for (n, unit) in [(row.ray.structures, "structures"), (row.ray.primitives, "primitives"), (row.ray.instances, "instances")] {
+                if n != 0 {
+                    let _ = write!(counted, " · {} {unit}/frame", short(n as f64 / frames as f64));
+                }
+            }
+        }
         let _ = writeln!(
             out,
             "{:>9} {:>7} {:>10.1} {:>16}  {label}{counted}",

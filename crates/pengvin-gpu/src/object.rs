@@ -1,5 +1,4 @@
 //! IUnknown's three slots. Our objects are static and never destroyed.
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::BTreeMap;
 use pengvin_probe::Mutex;
@@ -71,6 +70,15 @@ pub(crate) fn refs(this: This) -> u32 {
 pub(crate) extern "win64" fn add_ref(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+pub(crate) fn try_add_ref(this: This) -> bool {
+    unsafe { &*this }
+        .refs
+        .try_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+            n.checked_add(1).filter(|_| n > 0)
+        })
+        .is_ok()
 }
 
 /// Releases one reference through the object's own `Release` slot, so an

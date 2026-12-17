@@ -14,12 +14,13 @@ serde_json.workspace = true
 rustc-demangle.workspace = true
 object = { workspace = true, features = ["elf"] }
 pengvin-probe.workspace = true
+iced-x86 = { workspace = true, optional = true }
 gimli = { workspace = true, optional = true }
 pengvin-loader = { workspace = true, optional = true }
 pengvin-linux = { workspace = true, optional = true }
 
 [features]
-record = ["pengvin-probe/profiling", "dep:gimli", "dep:pengvin-loader", "dep:pengvin-linux"]
+record = ["dep:iced-x86", "pengvin-probe/profiling", "dep:gimli", "dep:pengvin-loader", "dep:pengvin-linux"]
 
 [lints]
 workspace = true

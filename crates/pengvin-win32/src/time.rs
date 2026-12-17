@@ -1,7 +1,10 @@
 
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 
-use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use pengvin_linux::clock::{self, Deadline};
 
 pub type BOOL = i32;
 pub type NTSTATUS = i32;
@@ -21,7 +24,6 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 pub const QPC_FREQUENCY: i64 = 10_000_000;
 
 const TICKS_PER_SEC: u64 = 10_000_000;
-const NS_PER_SEC: i64 = 1_000_000_000;
 const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
 const WINDOWS_TO_UNIX_EPOCH_DAYS: i64 = 134_774;
 
@@ -60,55 +62,12 @@ pub struct SYSTEMTIME {
     pub wMilliseconds: u16,
 }
 
-#[inline]
-pub(crate) fn clock_now(clock_id: libc::clockid_t) -> libc::timespec {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a valid writable `timespec` for a known Linux clock id.
-    let rc = unsafe { libc::clock_gettime(clock_id, &mut ts) };
-    debug_assert_eq!(rc, 0, "clock_gettime failed");
-    ts
-}
-
-#[inline]
-pub(crate) fn timespec_add_ns(base: libc::timespec, ns: u64) -> libc::timespec {
-    let add_sec = (ns / (NS_PER_SEC as u64)) as i64;
-    let add_nsec = (ns % (NS_PER_SEC as u64)) as i64;
-    let mut nsec = base.tv_nsec + add_nsec;
-    let mut sec = base.tv_sec.saturating_add(add_sec);
-    if nsec >= NS_PER_SEC {
-        nsec -= NS_PER_SEC;
-        sec = sec.saturating_add(1);
-    }
-    libc::timespec {
-        tv_sec: sec,
-        tv_nsec: nsec,
-    }
-}
-
-#[inline]
-pub(crate) fn monotonic_deadline_ms(ms: u32) -> Option<libc::timespec> {
+/// A wait of `ms` milliseconds from now; [`INFINITE`] never ends.
+pub(crate) fn monotonic_deadline_ms(ms: u32) -> Deadline {
     if ms == INFINITE {
-        return None;
+        return Deadline::Never;
     }
-    let now = clock_now(libc::CLOCK_MONOTONIC);
-    Some(timespec_add_ns(now, u64::from(ms) * 1_000_000))
-}
-
-fn sleep_until(clock_id: libc::clockid_t, target: &libc::timespec) {
-    let _waiting = pengvin_probe::waiting(pengvin_probe::Wait::Sleep, 0, 0);
-    loop {
-        // SAFETY: `target` is a valid absolute `timespec`; `rem` is null as
-        // permitted with `TIMER_ABSTIME`.
-        let rc = unsafe {
-            libc::clock_nanosleep(clock_id, libc::TIMER_ABSTIME, target, ptr::null_mut())
-        };
-        if rc == 0 || rc != libc::EINTR {
-            break;
-        }
-    }
+    Deadline::Monotonic(clock::monotonic().saturating_add(Duration::from_millis(u64::from(ms))))
 }
 
 /// # Safety
@@ -132,23 +91,79 @@ pub unsafe extern "win64" fn QueryPerformanceCounter(lpPerformanceCount: *mut i6
         crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    let ticks = qpc_ticks(clock_now(libc::CLOCK_MONOTONIC_RAW));
+    let ticks = qpc_ticks(clock::monotonic_raw());
     // SAFETY: caller guarantees `lpPerformanceCount` is valid and writable.
     unsafe { lpPerformanceCount.write_unaligned(ticks) };
     TRUE
 }
 
-pub(crate) fn qpc_ticks(ts: libc::timespec) -> i64 {
-    ts.tv_sec
-        .saturating_mul(QPC_FREQUENCY)
-        .saturating_add(ts.tv_nsec / 100)
+pub(crate) fn qpc_ticks(at: Duration) -> i64 {
+    i64::try_from(at.as_nanos() / 100).unwrap_or(i64::MAX)
+}
+
+const NS_PER_SEC: i64 = 1_000_000_000;
+const PACED_GUARD_NS: u64 = 50_000;
+const PACED_LEAD_MAX_NS: u64 = 2_000_000;
+const PACED_LEAD_FALL: u64 = 32;
+
+static PACED_LEAD_NS: AtomicU64 = AtomicU64::new(PACED_LEAD_MAX_NS / 2);
+
+pub fn paced_counter() -> usize {
+    query_performance_counter_until as *const () as usize
+}
+
+unsafe extern "win64" fn query_performance_counter_until(count: *mut i64, until: i64) -> BOOL {
+    if count.is_null() {
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let reached = count_reaching(until);
+    unsafe { count.write_unaligned(reached) };
+    TRUE
+}
+
+fn count_reaching(until: i64) -> i64 {
+    let deadline = until.saturating_mul(NS_PER_SEC / QPC_FREQUENCY);
+    let mut now = raw_ns();
+    let lead = PACED_LEAD_NS.load(Ordering::Relaxed);
+    let aim = deadline.saturating_sub(lead as i64);
+    if aim > now {
+        let target = clock::monotonic().saturating_add(Duration::from_nanos(aim.abs_diff(now)));
+        {
+            let _waiting = pengvin_probe::waiting(pengvin_probe::Wait::Limiter, 0, 0);
+            clock::sleep_until(Deadline::Monotonic(target));
+        }
+        let late = clock::monotonic().saturating_sub(target);
+        learn_lead(lead, i64::try_from(late.as_nanos()).unwrap_or(i64::MAX));
+        now = raw_ns();
+    }
+    while now < deadline {
+        std::hint::spin_loop();
+        now = raw_ns();
+    }
+    now / (NS_PER_SEC / QPC_FREQUENCY)
+}
+
+fn learn_lead(lead: u64, late: i64) {
+    let wanted = late
+        .max(0)
+        .unsigned_abs()
+        .saturating_add(PACED_GUARD_NS)
+        .min(PACED_LEAD_MAX_NS);
+    let next = if wanted >= lead {
+        wanted
+    } else {
+        lead - (lead - wanted) / PACED_LEAD_FALL
+    };
+    PACED_LEAD_NS.store(next, Ordering::Relaxed);
+}
+
+fn raw_ns() -> i64 {
+    i64::try_from(clock::monotonic_raw().as_nanos()).unwrap_or(i64::MAX)
 }
 
 pub extern "win64" fn GetTickCount64() -> u64 {
-    let ts = clock_now(libc::CLOCK_MONOTONIC_RAW);
-    (ts.tv_sec as u64)
-        .saturating_mul(1_000)
-        .saturating_add((ts.tv_nsec as u64) / 1_000_000)
+    clock::monotonic_raw().as_millis() as u64
 }
 
 pub extern "win64" fn GetTickCount() -> u32 {
@@ -192,40 +207,12 @@ pub extern "win64" fn SleepEx(dwMilliseconds: u32, bAlertable: BOOL) -> u32 {
             && wait(dwMilliseconds) {
                 return 0;
             }
-    if bAlertable != 0 {
-        let ran = if dwMilliseconds == 0 {
-            crate::apc::deliver_current() || {
-                std::thread::yield_now();
-                false
-            }
-        } else {
-            crate::apc::alertable_sleep(crate::apc::SleepUntil::Monotonic(monotonic_deadline_ms(
-                dwMilliseconds,
-            )))
-        };
-        return if ran {
-            crate::sync::WAIT_IO_COMPLETION
-        } else {
-            0
-        };
+    let until = (dwMilliseconds != 0).then(|| monotonic_deadline_ms(dwMilliseconds));
+    if delay(bAlertable != 0, until) {
+        crate::sync::WAIT_IO_COMPLETION
+    } else {
+        0
     }
-    if dwMilliseconds == 0 {
-        std::thread::yield_now();
-        return 0;
-    }
-    if dwMilliseconds == INFINITE {
-        loop {
-            let target =
-                timespec_add_ns(clock_now(libc::CLOCK_MONOTONIC), 3_600 * NS_PER_SEC as u64);
-            sleep_until(libc::CLOCK_MONOTONIC, &target);
-        }
-    }
-    let target = timespec_add_ns(
-        clock_now(libc::CLOCK_MONOTONIC),
-        u64::from(dwMilliseconds) * 1_000_000,
-    );
-    sleep_until(libc::CLOCK_MONOTONIC, &target);
-    0
 }
 
 /// # Safety
@@ -240,68 +227,50 @@ pub unsafe extern "win64" fn NtDelayExecution(
     }
     // SAFETY: caller guarantees `delay_interval` is readable.
     let interval = unsafe { delay_interval.read_unaligned() };
-    if alertable != 0 {
-        return if delay_alertable(interval) {
-            STATUS_USER_APC
-        } else {
-            STATUS_SUCCESS
-        };
+    let until = match interval {
+        0 => None,
+        ..0 => Some(Deadline::Monotonic(
+            clock::monotonic().saturating_add(Duration::from_nanos(interval.unsigned_abs().saturating_mul(100))),
+        )),
+        _ => Some(Deadline::Realtime(realtime_deadline(interval))),
+    };
+    if delay(alertable != 0, until) {
+        STATUS_USER_APC
+    } else {
+        STATUS_SUCCESS
     }
-    if interval == 0 {
-        std::thread::yield_now();
-        return STATUS_SUCCESS;
-    }
-    if interval < 0 {
-        let ticks_100ns = interval.unsigned_abs();
-        let ns = ticks_100ns.saturating_mul(100);
-        let target = timespec_add_ns(clock_now(libc::CLOCK_MONOTONIC), ns);
-        sleep_until(libc::CLOCK_MONOTONIC, &target);
-        return STATUS_SUCCESS;
-    }
-    if let Some(target) = realtime_deadline(interval) {
-        sleep_until(libc::CLOCK_REALTIME, &target);
-    }
-    STATUS_SUCCESS
 }
 
-/// An absolute NT time as a `CLOCK_REALTIME` deadline; `None` before the Unix epoch.
-fn realtime_deadline(interval: i64) -> Option<libc::timespec> {
-    let unix_ticks =
-        (interval as u64).checked_sub((WINDOWS_TO_UNIX_EPOCH_SECS as u64) * TICKS_PER_SEC)?;
-    Some(libc::timespec {
-        tv_sec: (unix_ticks / TICKS_PER_SEC) as i64,
-        tv_nsec: ((unix_ticks % TICKS_PER_SEC) * 100) as i64,
-    })
-}
-
-fn delay_alertable(interval: i64) -> bool {
-    use crate::apc::{SleepUntil, alertable_sleep, deliver_current};
-    if interval == 0 {
-        return deliver_current() || {
+/// `NtDelayExecution`'s sleep: `None` is a yield; with `alertable` an APC queued to this thread
+/// ends it, and whether one ran is the answer.
+fn delay(alertable: bool, until: Option<Deadline>) -> bool {
+    match until {
+        None if alertable => crate::apc::deliver_current() || {
             std::thread::yield_now();
             false
-        };
+        },
+        None => {
+            std::thread::yield_now();
+            false
+        }
+        Some(until) if alertable => crate::apc::alertable_sleep(until),
+        Some(until) => {
+            let _waiting = pengvin_probe::waiting(pengvin_probe::Wait::Sleep, 0, 0);
+            clock::sleep_until(until);
+            false
+        }
     }
-    if interval < 0 {
-        let ns = interval.unsigned_abs().saturating_mul(100);
-        let target = timespec_add_ns(clock_now(libc::CLOCK_MONOTONIC), ns);
-        return alertable_sleep(SleepUntil::Monotonic(Some(target)));
-    }
-    match realtime_deadline(interval) {
-        Some(target) => alertable_sleep(SleepUntil::Realtime(target)),
-        None => deliver_current(),
-    }
+}
+
+/// An absolute NT time as time since the Unix epoch, zero (long past) before it.
+fn realtime_deadline(interval: i64) -> Duration {
+    let unix_ticks = (interval as u64).saturating_sub((WINDOWS_TO_UNIX_EPOCH_SECS as u64) * TICKS_PER_SEC);
+    Duration::from_nanos(unix_ticks.saturating_mul(100))
 }
 
 fn realtime_filetime_ticks() -> u64 {
-    let ts = clock_now(libc::CLOCK_REALTIME);
-    let secs = ts.tv_sec + WINDOWS_TO_UNIX_EPOCH_SECS;
-    if secs < 0 {
-        return 0;
-    }
-    (secs as u64)
-        .saturating_mul(TICKS_PER_SEC)
-        .saturating_add((ts.tv_nsec as u64) / 100)
+    let since_unix = u64::try_from(clock::wall().as_nanos() / 100).unwrap_or(u64::MAX);
+    since_unix.saturating_add(WINDOWS_TO_UNIX_EPOCH_SECS as u64 * TICKS_PER_SEC)
 }
 
 /// # Safety
@@ -486,11 +455,12 @@ pub unsafe extern "win64" fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME) {
     if lpSystemTime.is_null() {
         return;
     }
-    let ts = clock_now(libc::CLOCK_REALTIME);
+    let now = clock::wall();
+    let secs = now.as_secs() as libc::time_t;
     // SAFETY: `tm` is POD and initialized by `localtime_r`.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: valid pointers to stack `time_t` and `tm`.
-    let res = unsafe { libc::localtime_r(&ts.tv_sec, &mut tm) };
+    let res = unsafe { libc::localtime_r(&secs, &mut tm) };
     if res.is_null() {
         // Fallback to UTC if localtime_r ever fails.
         // SAFETY: `lpSystemTime` is caller's writable pointer.
@@ -505,7 +475,7 @@ pub unsafe extern "win64" fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME) {
         wHour: tm.tm_hour as u16,
         wMinute: tm.tm_min as u16,
         wSecond: tm.tm_sec.min(59) as u16,
-        wMilliseconds: (ts.tv_nsec / 1_000_000) as u16,
+        wMilliseconds: now.subsec_millis() as u16,
     };
     // SAFETY: caller guarantees `lpSystemTime` is writable.
     unsafe { lpSystemTime.write_unaligned(st) };
@@ -516,11 +486,11 @@ pub unsafe extern "win64" fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME) {
 /// below agree with it. `0` if `localtime_r` fails, as [`GetLocalTime`] falls
 /// back to UTC.
 pub(crate) fn local_offset_secs() -> i64 {
-    let ts = clock_now(libc::CLOCK_REALTIME);
+    let secs = clock::wall().as_secs() as libc::time_t;
     // SAFETY: `tm` is POD and initialized by `localtime_r`.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: valid pointers to stack `time_t` and `tm`.
-    if unsafe { libc::localtime_r(&ts.tv_sec, &mut tm) }.is_null() {
+    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
         return 0;
     }
     tm.tm_gmtoff
@@ -704,6 +674,7 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ptr;
     use std::time::Instant;
 
     #[test]
@@ -746,9 +717,9 @@ mod tests {
 
         let past = 1i64;
         assert_eq!(unsafe { NtDelayExecution(0, &past) }, STATUS_SUCCESS);
-        assert!(realtime_deadline(past).is_none());
-        let deadline = realtime_deadline(116_444_736_000_000_000 + 15_000_001).unwrap();
-        assert_eq!((deadline.tv_sec, deadline.tv_nsec), (1, 500_000_100));
+        assert_eq!(realtime_deadline(past), Duration::ZERO);
+        let deadline = realtime_deadline(116_444_736_000_000_000 + 15_000_001);
+        assert_eq!(deadline, Duration::new(1, 500_000_100));
 
         let t2 = Instant::now();
         let mut now_ft = FILETIME::default();

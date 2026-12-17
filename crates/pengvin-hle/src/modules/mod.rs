@@ -57,9 +57,8 @@ fn all_for(host_structures: bool) -> Vec<HleModule> {
     all.push(rpcrt4::module());
     all.push(xmem::module());
     all.push(xsystem::module());
-    // Only when AMD's upscaler DLL serves it; the title's own DLL does otherwise.
     if fidelityfx::serving() {
-        all.push(fidelityfx::module());
+        all.push(if fidelityfx::xess::requested() && !fidelityfx::switching() { fidelityfx::xess::module() } else { fidelityfx::module() });
         all.push(gdi32::module());
     }
     // Answers XboxBvhBuilder.dll whole, so the title's own is never loaded.

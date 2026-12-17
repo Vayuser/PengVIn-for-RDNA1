@@ -1,6 +1,13 @@
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingPackages {
+    pub message: String,
+    pub names: String,
+    pub command: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
     Config(String),
     Tool(String),
@@ -8,6 +15,7 @@ pub enum Failure {
     Game(String),
     Locked(String),
     Requirement(String),
+    Packages(Box<MissingPackages>),
     Fetch(String),
     Source(String),
     Build(String),
@@ -21,7 +29,7 @@ impl Failure {
             Self::Driver(_) => 11,
             Self::Game(_) => 13,
             Self::Locked(_) => 14,
-            Self::Requirement(_) => 12,
+            Self::Requirement(_) | Self::Packages(_) => 12,
             Self::Fetch(_) => 20,
             Self::Source(_) => 30,
             Self::Build(_) => 40,
@@ -35,7 +43,7 @@ impl Failure {
             Self::Driver(_) => "driver",
             Self::Game(_) => "game",
             Self::Locked(_) => "locked",
-            Self::Requirement(_) => "requirement",
+            Self::Requirement(_) | Self::Packages(_) => "requirement",
             Self::Fetch(_) => "fetch",
             Self::Source(_) => "source",
             Self::Build(_) => "build",
@@ -53,6 +61,7 @@ impl Failure {
             | Self::Fetch(message)
             | Self::Source(message)
             | Self::Build(message) => message,
+            Self::Packages(missing) => &missing.message,
         }
     }
 }

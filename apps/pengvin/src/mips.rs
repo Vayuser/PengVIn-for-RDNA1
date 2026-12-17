@@ -1,7 +1,7 @@
 //! The mip functions run on the stream tick's thread under `g_tex_mip_lock`; the address getter and view writers on any thread.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use pengvin_probe::{Mutex, MutexGuard};
 
@@ -10,6 +10,7 @@ use pengvin_gpu::streamed::{self, Content, Kind, Loaded, Note, Plain, Range, Rea
 use pengvin_loader::replace::{Call, Entry as Replacement, ReplaceError};
 
 mod loaded;
+mod lod_scale;
 mod readback;
 mod readers;
 mod residency;
@@ -65,7 +66,6 @@ impl Layer {
 pub(crate) struct State {
     small: Mutex<HashMap<u64, u32>>,
     cpu_read: Mutex<HashSet<u64>>,
-    no_image: AtomicU64,
     view_images: Mutex<Vec<Box<[u8]>>>,
     ramp: Mutex<HashMap<u64, Arc<[u8]>>>,
 }
@@ -79,6 +79,8 @@ pub(crate) struct At {
 }
 
 static AT: OnceLock<At> = OnceLock::new();
+
+pub use lod_scale::set_lod_scale;
 
 fn at() -> &'static At {
     AT.get()
@@ -502,7 +504,8 @@ enum Warn {
 static WARNED: [AtomicBool; 11] = [const { AtomicBool::new(false) }; 11];
 
 fn warn(kind: Warn, what: impl FnOnce() -> String) {
-    if !WARNED[kind as usize].swap(true, Ordering::Relaxed) {
+    let warned = &WARNED[kind as usize];
+    if !warned.load(Ordering::Relaxed) && !warned.swap(true, Ordering::Relaxed) {
         tracing::warn!("mips: {}", what());
     }
 }

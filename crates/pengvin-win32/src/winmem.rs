@@ -817,6 +817,10 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/write_probe.rs"]
+mod write_probe;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
@@ -825,20 +829,9 @@ pub(crate) mod tests {
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn write_faults(at: usize) -> bool {
+    fn write_faults(at: usize) -> bool {
         let _forking = crate::forks::starting();
-        match unsafe { libc::fork() } {
-            0 => unsafe {
-                std::ptr::write_volatile(at as *mut u8, 1);
-                pengvin_linux::sys::exit_now(0)
-            },
-            child => {
-                let mut status = 0;
-                unsafe { libc::waitpid(child, &mut status, 0) };
-                libc::WIFSIGNALED(status)
-                    && matches!(libc::WTERMSIG(status), libc::SIGSEGV | libc::SIGBUS)
-            }
-        }
+        write_probe::write_faults(at)
     }
 
     pub(crate) struct DriverPages {

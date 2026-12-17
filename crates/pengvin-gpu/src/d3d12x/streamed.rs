@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use pengvin_probe::{Mutex, MutexGuard};
 
-use pengvin_formats::texture::Layout;
+use pengvin_formats::texture::{Layout, Texture};
 
 pub use crate::d3d12x::host_textures::Counts as HostCounts;
 pub use crate::d3d12x::host_textures::readback::{Plain, PlainLayout, ReadError};
@@ -57,7 +57,7 @@ pub fn start() -> Result<(), String> {
         crate::d3d12x::descriptors::DescriptorBackend::Indexed(indexed) => {
             let views = HandleViews::after_lists(CardViews::new(ctx, indexed));
             let hosts = HostTextures::after_submissions(ctx);
-            let front = Front::new(hosts, views, range_shape);
+            let front = Front::new(hosts, views, range_shape).making_by(maker());
             front.keep(kept_cap(), true, card_room);
             Box::new(front)
         }
@@ -65,7 +65,7 @@ pub fn start() -> Result<(), String> {
             let views =
                 HandleViews::native_after_lists(NativeViews::new(ctx, native, native.host_gfx()));
             let hosts = HostTextures::after_submissions(ctx);
-            let front = Front::new(hosts, views, range_shape);
+            let front = Front::new(hosts, views, range_shape).making_by(maker());
             front.keep(kept_cap(), false, card_room);
             Box::new(front)
         }
@@ -76,6 +76,47 @@ pub fn start() -> Result<(), String> {
 
 pub fn started() -> bool {
     FRONT.get().is_some()
+}
+
+pub(crate) fn retry_pins() {
+    if let Some(front) = front() {
+        front.retry_pins();
+    }
+}
+
+pub(crate) fn footprint() -> Option<(crate::vk::texture_heap::Stats, u64)> {
+    let front = front()?;
+    Some((front.heap_stats(), front.model().read_bytes()))
+}
+
+pub(crate) fn trim_heap(heap: u32, urgent: bool) -> bool {
+    front().is_some_and(|front| front.trim_heap(heap, urgent))
+}
+
+type Unmade = (u64, u64, Arc<HostTexture>);
+
+enum Maker {
+    Here,
+    Worker(std::sync::mpsc::Sender<Unmade>),
+}
+
+fn maker() -> Maker {
+    let (send, taken) = std::sync::mpsc::channel::<Unmade>();
+    let spawned = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Io, "streamed textures", 0, move || {
+        crate::topology::pin_background_worker();
+        for (handle, change, texture) in taken {
+            if let Some(front) = front() {
+                front.made(handle, change, &texture);
+            }
+        }
+    });
+    match spawned {
+        Ok(_) => Maker::Worker(send),
+        Err(why) => {
+            tracing::warn!(%why, "streamed: no textures' worker; a change that waits for no read has its image made by the thread that issues it");
+            Maker::Here
+        }
+    }
 }
 
 fn kept_cap() -> u64 {
@@ -148,11 +189,11 @@ pub enum ShapeError {
 }
 
 pub fn shape(desc: &Desc) -> Result<Shape, ShapeError> {
-    shaped(desc).map(|(shape, _)| shape)
+    describe(desc).map(|(shape, _)| shape)
 }
 
 pub fn can_hold(desc: &Desc) -> bool {
-    shaped(desc).is_ok()
+    describe(desc).is_ok()
 }
 
 fn resource_desc(desc: &Desc) -> crate::resource::ResourceDesc {
@@ -164,7 +205,12 @@ fn resource_desc(desc: &Desc) -> crate::resource::ResourceDesc {
     }
 }
 
-fn shaped(desc: &Desc) -> Result<(Shape, Layout), ShapeError> {
+fn shaped(desc: &Desc) -> Result<(Shape, Arc<Layout>), ShapeError> {
+    let (shape, console) = describe(desc)?;
+    Ok((shape, shared_layout(console)))
+}
+
+fn describe(desc: &Desc) -> Result<(Shape, Arc<Texture>), ShapeError> {
     use crate::vk::ffi::VK_SAMPLE_COUNT_1_BIT;
     let d = resource_desc(desc);
     let (line, volume) = match d.dimension {
@@ -206,10 +252,7 @@ fn shaped(desc: &Desc) -> Result<(Shape, Layout), ShapeError> {
     full.is_cube = !volume && !line && pieces >= 6 && width == height;
     let console = crate::resource::texture_layout(&d)
         .ok_or_else(|| ShapeError::Layout("the layout library gives none".into()))?;
-    let [plane] = <[_; 1]>::try_from(console.planes).map_err(|planes| {
-        ShapeError::Layout(format!("{} planes: a host texture has one", planes.len()))
-    })?;
-    let layout = plane.layout;
+    let layout = one_plane(&console)?;
     if layout.desc.mips != levels {
         return Err(ShapeError::Layout(format!(
             "{} levels in the console layout, {levels} in the description",
@@ -228,10 +271,10 @@ fn shaped(desc: &Desc) -> Result<(Shape, Layout), ShapeError> {
         size: layout.size,
         full,
     };
-    Ok((shape, layout))
+    Ok((shape, console))
 }
 
-fn shifted_layout(desc: &Desc, first: u32) -> Result<Layout, ShapeError> {
+fn shifted_layout(desc: &Desc, first: u32) -> Result<Arc<Layout>, ShapeError> {
     let mut d = resource_desc(desc);
     if first >= u32::from(d.mip_levels) {
         return Err(ShapeError::Layout(format!(
@@ -245,10 +288,38 @@ fn shifted_layout(desc: &Desc, first: u32) -> Result<Layout, ShapeError> {
     let console = crate::resource::texture_layout(&d).ok_or_else(|| {
         ShapeError::Layout(format!("the layout library gives none shifted by {first}"))
     })?;
-    let [plane] = <[_; 1]>::try_from(console.planes).map_err(|planes| {
-        ShapeError::Layout(format!("{} planes: a host texture has one", planes.len()))
-    })?;
-    Ok(plane.layout)
+    one_plane(&console)?;
+    Ok(shared_layout(console))
+}
+
+fn one_plane(console: &Texture) -> Result<&Layout, ShapeError> {
+    let [plane] = console.planes.as_slice() else {
+        return Err(ShapeError::Layout(format!(
+            "{} planes: a host texture has one",
+            console.planes.len()
+        )));
+    };
+    Ok(&plane.layout)
+}
+
+fn shared_layout(console: Arc<Texture>) -> Arc<Layout> {
+    thread_local! {
+        static PLANES: std::cell::RefCell<[Option<(Arc<Texture>, Arc<Layout>)>; 64]> =
+            const { std::cell::RefCell::new([const { None }; 64]) };
+    }
+    PLANES.with_borrow_mut(|cache| {
+        let address = Arc::as_ptr(&console).addr();
+        let index = ((address >> 5) ^ (address >> 11)) % cache.len();
+        let slot = &mut cache[index];
+        if let Some((known, layout)) = slot
+            && Arc::ptr_eq(known, &console)
+        {
+            return layout.clone();
+        }
+        let layout = Arc::new(console.planes[0].layout.clone());
+        *slot = Some((console, layout.clone()));
+        layout
+    })
 }
 
 pub(crate) struct RangeShape {
@@ -258,19 +329,20 @@ pub(crate) struct RangeShape {
 }
 
 fn range_shape(range: &Range) -> Result<RangeShape, ShapeError> {
-    let (shape, full) = shaped(&range.desc)?;
     // A whole range's levels from `first` are a prefix of the full layout (smallest levels first per slice),
     // but where the title views the range shifted, its bytes are the shifted description's image.
-    let (layout, shift) = match range.kind {
-        Kind::Whole if range.shifted && range.first > 0 => {
-            (shifted_layout(&range.desc, range.first)?, range.first)
-        }
-        Kind::Whole | Kind::InPlace | Kind::Loaded => (full, 0),
-    };
+    if matches!(range.kind, Kind::Whole) && range.shifted && range.first > 0 {
+        return Ok(RangeShape {
+            shape: shape(&range.desc)?,
+            layout: shifted_layout(&range.desc, range.first)?,
+            shift: range.first,
+        });
+    }
+    let (shape, layout) = shaped(&range.desc)?;
     Ok(RangeShape {
         shape,
-        layout: Arc::new(layout),
-        shift,
+        layout,
+        shift: 0,
     })
 }
 
@@ -567,6 +639,9 @@ pub struct Stats {
     pub heap_blocks: u64,
     pub heap_bytes: u64,
     pub heap_used_bytes: u64,
+    pub heap_empty_bytes: u64,
+    pub heap_reclaimable_bytes: u64,
+    pub heap_trimmed_bytes: u64,
     pub heap_own_bytes: u64,
     pub staging: crate::d3d12x::host_textures::StagingStats,
     pub read_bytes: u64,
@@ -693,6 +768,9 @@ impl Stats {
         put("heap_blocks", &self.heap_blocks);
         put("heap_mb", &mb(self.heap_bytes));
         put("heap_used_mb", &mb(self.heap_used_bytes));
+        put("heap_empty_mb", &mb(self.heap_empty_bytes));
+        put("heap_reclaimable_mb", &mb(self.heap_reclaimable_bytes));
+        put("heap_trimmed_mb", &mb(self.heap_trimmed_bytes));
         put("heap_own_mb", &mb(self.heap_own_bytes));
         put("staged_mb", &mb(h.staged_live_bytes));
         put("staging_blocks", &self.staging.blocks);
@@ -816,6 +894,7 @@ pub(crate) trait Facade: Send + Sync {
     fn wants_reads(&self, handle: u64) -> bool;
     fn read_into(&self, handle: u64, offset: u64, len: u64) -> *mut u8;
     fn issued(&self, handle: u64);
+    fn made(&self, handle: u64, change: u64, texture: &HostTexture);
     fn release(&self, handle: u64);
     fn hand_out_loaded(&self, loaded: &Loaded) -> u64;
     fn landed(&self, into: Destination, ok: bool);
@@ -832,6 +911,9 @@ pub(crate) trait Facade: Send + Sync {
     fn first_shows(&self, shows: Shows) -> (Shows, Shows);
     fn note(&self, what: Note);
     fn stats(&self) -> Stats;
+    fn retry_pins(&self);
+    fn heap_stats(&self) -> crate::vk::texture_heap::Stats;
+    fn trim_heap(&self, heap: u32, urgent: bool) -> bool;
 }
 
 impl<C: Card<Texture = HostTexture>> Facade for Front<C> {
@@ -855,6 +937,9 @@ impl<C: Card<Texture = HostTexture>> Facade for Front<C> {
     }
     fn issued(&self, handle: u64) {
         Front::issued(self, handle)
+    }
+    fn made(&self, handle: u64, change: u64, texture: &HostTexture) {
+        Front::made(self, handle, change, texture)
     }
     fn release(&self, handle: u64) {
         Front::release(self, handle)
@@ -904,6 +989,19 @@ impl<C: Card<Texture = HostTexture>> Facade for Front<C> {
     fn stats(&self) -> Stats {
         Front::stats(self)
     }
+    fn retry_pins(&self) {
+        self.views.retry_pins();
+    }
+    fn heap_stats(&self) -> crate::vk::texture_heap::Stats {
+        self.hosts.heap().stats()
+    }
+    fn trim_heap(&self, heap: u32, urgent: bool) -> bool {
+        let mut freed = 0;
+        while freed < 64 << 20 && self.hosts.heap().trim_one(heap, urgent) {
+            freed += crate::vk::texture_heap::BLOCK;
+        }
+        freed != 0
+    }
 }
 
 pub(crate) struct Front<C: Card<Texture = HostTexture>> {
@@ -918,6 +1016,7 @@ pub(crate) struct Front<C: Card<Texture = HostTexture>> {
     level0: Mutex<HashMap<u64, Arc<Plain>>>,
     counts: Counts,
     sender: Sender,
+    maker: Maker,
     kept: OnceLock<fn(&HostTextures) -> Option<Room>>,
 }
 
@@ -948,8 +1047,14 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
             level0: Mutex::new(HashMap::new()),
             counts: Counts::default(),
             sender: Sender::Prologue,
+            maker: Maker::Here,
             kept: OnceLock::new(),
         }
+    }
+
+    fn making_by(mut self, maker: Maker) -> Self {
+        self.maker = maker;
+        self
     }
 
     #[cfg(test)]
@@ -1118,17 +1223,38 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
 
     pub(crate) fn issued(&self, handle: u64) {
         add(&self.counts.issued);
-        self.model.issued(handle)
+        let Some((change, texture)) = self.model.issued_unless(handle, |t| !t.placed()) else {
+            return;
+        };
+        let unmade = match &self.maker {
+            Maker::Worker(send) => match send.send((handle, change, texture)) {
+                Ok(()) => return,
+                Err(unsent) => unsent.0,
+            },
+            Maker::Here => (handle, change, texture),
+        };
+        let (handle, change, texture) = unmade;
+        self.made(handle, change, &texture);
+    }
+
+    fn made(&self, handle: u64, change: u64, texture: &HostTexture) {
+        let ok = texture.image().is_some();
+        if ok {
+            self.views.make_ready(handle, texture.first(), texture);
+        }
+        self.model.made(handle, change, ok);
     }
 
     pub(crate) fn release(&self, handle: u64) {
         let live = self.model.kind(handle).is_some();
-        if live && self.views.unshown_with_views(handle)
+        if cfg!(feature = "diagnostics")
+            && live
+            && self.views.unshown_with_views(handle)
             && let Some((why, life)) = self.model.unshown_why(handle)
         {
             let i = UnshownWhy::ALL.iter().position(|u| *u == why).unwrap_or(0);
             add(&self.counts.released_unshown_why[i]);
-            let secs = life.as_secs();
+            let secs = life.map_or(0, |life| life.as_secs());
             add(&self.counts.released_unshown_life[usize::from(secs >= 1) + usize::from(secs >= 10)]);
         }
         self.model.release(handle);
@@ -1166,9 +1292,12 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
             shifted: false,
         };
         let (mut texture, shaped) = self.texture(&range, 0);
+        if texture.as_ref().is_some_and(|t| t.image().is_none()) {
+            texture = None;
+        }
         let mut staged = None;
         let mut unstaged = false;
-        if let (Some(_), Some(s)) = (&texture, &shaped) {
+        if let (Some(into), Some(s)) = (&texture, &shaped) {
             range.levels = s.full.mip_levels.max(1);
             range.slices = if s.full.image_type == crate::vk::ffi::VK_IMAGE_TYPE_3D {
                 1
@@ -1190,6 +1319,9 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
                 staged = self
                     .hosts
                     .stage_bytes(bytes, &s.layout, s.shift, &held.pieces);
+                if let Some(staged) = &staged {
+                    into.make_retile_views(staged);
+                }
                 unstaged = staged.is_none();
             } else {
                 let at = loaded.texture;
@@ -1246,7 +1378,11 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
             .get(&landed.handle)
             .map(|s| (s.layout.clone(), s.shift));
         match layout {
-            Some((layout, shift)) => self.hosts.stage(&self.model, landed, &layout, shift),
+            Some((layout, shift)) => {
+                self.views
+                    .make_ready(landed.handle, landed.texture.first(), &landed.texture);
+                self.hosts.stage(&self.model, landed, &layout, shift)
+            }
             None => self.model.detiled(landed, std::iter::empty(), None),
         }
     }
@@ -1459,7 +1595,10 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
         let (unshown_handles, unshown_views) = self.views.unshown();
         Stats {
             handed_out: load(&c.handed_out),
-            no_texture: load(&c.no_texture),
+            no_texture: {
+                let [shape, card] = load(&c.no_texture);
+                [shape, card + self.hosts.counts().refused]
+            },
             no_shape: {
                 let mut by: Vec<(String, u64)> = locked(&c.no_shape)
                     .iter()
@@ -1513,6 +1652,9 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
             heap_blocks: heap.blocks,
             heap_bytes: heap.block_bytes,
             heap_used_bytes: heap.used_bytes,
+            heap_empty_bytes: heap.empty_bytes,
+            heap_reclaimable_bytes: heap.reclaimable_bytes,
+            heap_trimmed_bytes: heap.trimmed_bytes,
             heap_own_bytes: heap.own_bytes,
             staging: self.hosts.staging(),
             read_bytes: self.model.read_bytes(),

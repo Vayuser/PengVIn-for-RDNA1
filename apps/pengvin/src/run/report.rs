@@ -5,6 +5,7 @@ use pengvin_probe::Mutex;
 use serde::{Deserialize, Serialize};
 
 use super::bench::Benched;
+use super::scene::Scened;
 use super::channel::Progress;
 use super::failure::Failure;
 
@@ -23,6 +24,9 @@ pub enum Outcome {
 pub enum Phase {
     Shaders,
     Title,
+    Warmup,
+    Measured,
+    Cooldown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -40,6 +44,15 @@ pub enum Event {
         profile: Option<String>,
         log: PathBuf,
     },
+    SessionStarted {
+        session_id: String,
+        profile: Option<String>,
+        log: PathBuf,
+    },
+    #[serde(rename = "started")]
+    BenchmarkStarted {
+        run: String,
+    },
     Note {
         text: String,
     },
@@ -55,10 +68,21 @@ pub enum Event {
         total: u64,
     },
     Bench(Benched),
+    Scene(Scened),
     Ended {
         code: i32,
         outcome: Outcome,
         record: PathBuf,
+        #[serde(skip_serializing_if = "Vec::is_empty", default)]
+        xids: Vec<super::record::Xid>,
+    },
+    #[serde(rename = "ended")]
+    BenchmarkEnded {
+        run: String,
+        code: u8,
+        status: crate::benchmark::cli::Status,
+        verdict: crate::benchmark::Verdict,
+        path: Option<PathBuf>,
     },
     Refused {
         kind: &'static str,
@@ -78,6 +102,7 @@ impl Event {
 }
 
 pub enum Said {
+    Installing(String),
     Event(Event),
     Output(Vec<u8>),
 }
@@ -86,6 +111,8 @@ enum Sink {
     Terminal { tty: bool, line_open: Mutex<bool> },
     Json,
     Listener(Box<dyn Fn(Said) + Send + Sync>),
+    #[cfg(test)]
+    Recorded(Mutex<Vec<serde_json::Value>>),
 }
 
 pub struct Reporter {
@@ -111,12 +138,34 @@ impl Reporter {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn recording() -> Self {
+        Self {
+            sink: Sink::Recorded(Mutex::new(Vec::new())),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_recorded(&self) -> Vec<serde_json::Value> {
+        let Sink::Recorded(recorded) = &self.sink else {
+            panic!("this reporter does not record");
+        };
+        std::mem::take(&mut *recorded.lock().unwrap())
+    }
+
     pub fn terminal(&self) -> bool {
         matches!(self.sink, Sink::Terminal { tty: true, .. })
     }
 
     pub fn listens(&self) -> bool {
         matches!(self.sink, Sink::Listener(_))
+    }
+
+    pub fn installing(&self, stage: &str) {
+        match &self.sink {
+            Sink::Listener(listener) => listener(Said::Installing(stage.to_owned())),
+            _ => self.note(stage),
+        }
     }
 
     pub fn note(&self, text: &str) {
@@ -129,12 +178,31 @@ impl Reporter {
         }
     }
 
+    pub fn evidence(&self, events: &[crate::benchmark::Event]) {
+        if !matches!(self.sink, Sink::Json) {
+            return;
+        }
+        let mut out = std::io::stdout().lock();
+        for event in events {
+            write_json(&mut out, event);
+        }
+        let _ = out.flush();
+    }
+
     pub fn event(&self, event: Event) {
         let (tty, line_open) = match &self.sink {
             Sink::Listener(listener) => return listener(Said::Event(event)),
+            #[cfg(test)]
+            Sink::Recorded(recorded) => {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::to_value(&event).unwrap());
+                return;
+            }
             Sink::Json => {
                 let mut out = std::io::stdout().lock();
-                let _ = writeln!(out, "{}", serde_json::to_string(&event).unwrap_or_default());
+                write_json(&mut out, &event);
                 let _ = out.flush();
                 return;
             }
@@ -177,14 +245,55 @@ impl Reporter {
                 let profile = profile.map_or_else(String::new, |name| format!(", profile {name}"));
                 let _ = writeln!(out, "run {run}{profile}, log {}", log.display());
             }
+            Event::SessionStarted {
+                session_id,
+                profile,
+                log,
+            } => {
+                let profile = profile.map_or_else(String::new, |name| format!(", profile {name}"));
+                let _ = writeln!(
+                    out,
+                    "benchmark session {session_id}{profile}, log {}",
+                    log.display()
+                );
+            }
+            Event::BenchmarkStarted { run } => {
+                let _ = writeln!(out, "benchmark {run} started");
+            }
             Event::Note { text } => {
                 let _ = writeln!(out, "{text}");
             }
             Event::Bench(benched) => {
                 let _ = writeln!(out, "{benched}");
             }
-            Event::Ended { record, .. } => {
+            Event::Scene(scened) => {
+                let _ = writeln!(out, "{scened}");
+            }
+            Event::Ended { record, xids, .. } => {
                 let _ = writeln!(out, "run record: {}", record.display());
+                for xid in xids {
+                    let _ = writeln!(out, "{xid}");
+                }
+            }
+            Event::BenchmarkEnded {
+                run,
+                status,
+                verdict,
+                path,
+                ..
+            } => {
+                if let Some(path) = path {
+                    let _ = writeln!(
+                        out,
+                        "benchmark {run} {status}: {verdict:?}, report {}",
+                        path.display()
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "benchmark {run} {status}: {verdict:?}, report unavailable"
+                    );
+                }
             }
             Event::Refused { message, .. } => {
                 drop(out);
@@ -200,6 +309,8 @@ impl Reporter {
         let line_open = match &self.sink {
             Sink::Listener(listener) => return listener(Said::Output(bytes.to_vec())),
             Sink::Json => return,
+            #[cfg(test)]
+            Sink::Recorded(_) => return,
             Sink::Terminal { line_open, .. } => line_open,
         };
         let mut open = line_open.lock().unwrap_or_else(|p| p.into_inner());
@@ -215,5 +326,11 @@ impl Reporter {
         if let Sink::Listener(listener) = &self.sink {
             listener(Said::Output(format!("{line}\n").into_bytes()));
         }
+    }
+}
+
+fn write_json(out: &mut impl Write, value: &impl Serialize) {
+    if let Ok(line) = serde_json::to_string(value) {
+        let _ = writeln!(out, "{line}");
     }
 }

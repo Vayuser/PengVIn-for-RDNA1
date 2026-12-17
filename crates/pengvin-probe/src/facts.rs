@@ -224,7 +224,11 @@ names! {
     PresentStep {
         Asked = "asked by the title",
         Handed = "handed to the window system",
-        Shown = "on screen",
+        Unconfirmed = "display unconfirmed",
+        Shown = "first pixel confirmed",
+        Unseen = "no first pixel reported",
+        Late = "display wait timed out",
+        Lost = "display feedback lost",
     }
     Counted {
         PixelInvocations = "pixel shader invocations",
@@ -249,6 +253,31 @@ names! {
         PreRasterBusy = "cycles pre-raster waves were in flight",
         PixelBusy = "cycles pixel waves were in flight",
         ComputeBusy = "cycles compute waves were in flight",
+        Waves = "waves launched",
+        Valu = "vector alu instructions",
+        Salu = "scalar alu instructions",
+        ValuCycles = "vector alu cycles",
+        VmemLoads = "vector loads",
+        VmemStores = "vector stores",
+        Smem = "scalar memory instructions",
+        Lds = "local data share instructions",
+        Reads32 = "32 byte reads",
+        Reads64 = "64 byte reads",
+        Reads128 = "128 byte reads",
+        Reads256 = "256 byte reads",
+        Writes = "write requests",
+        Writes64 = "64 byte writes",
+        Waves32 = "wave32 launches",
+        Waves64 = "wave64 launches",
+        Items = "lanes at launch",
+        WaveCycles = "resident wave cycles",
+        SqCycles = "shader engine cycles",
+        SqBusy = "active shader engine cycles",
+        ValuItems = "active vector instruction lanes",
+        Reads = "read requests",
+        Writes32 = "32 byte writes",
+        Writes128 = "128 byte writes",
+        Writes256 = "256 byte writes",
     }
     Binding {
         Descriptors = "descriptor tables",
@@ -268,6 +297,8 @@ names! {
         Images = "image blocks",
         Ours = "ours",
         Driver = "the driver's own",
+        ImageAllocations = "image allocator: occupied",
+        ImageReserve = "image allocator: unused",
     }
     DeepWhy {
         Every = "every so many frames",
@@ -488,6 +519,18 @@ facts! {
         { taken: u32 = Count, address: u64 = Handle, bytes: u64 = Bytes, backing: Backing = Kind::Enum(Backing::NAMES), access: u32 = Number, parts: u32 = Count };
     52 Bare "bare frames" Probe false false "from this frame on the card's commands go unstamped, or stamped again: what the stamps cost shows between the two"
         { frame: u64 = Number, bare: bool = Count };
+    53 Silicon "silicon" Driver false false "the device that executed the command buffers"
+        { units: u32 = Count, simd: u32 = Count, waves: u32 = Count, mhz: u32 = Number, gbps: u32 = Number, pcie_mbps: u32 = Number, bus_bits: u32 = Count, gfx12: bool = Count };
+    54 Native "native" Driver false false "the executable bound to a state after driver compilation"
+        { state: u64 = Id("states"), stage: Stage = Kind::Enum(Stage::NAMES), wave: u32 = Count, vgprs: u32 = Count, sgprs: u32 = Count, spilled_v: u32 = Count, spilled_s: u32 = Count, scratch: u32 = Bytes, lds: u32 = Bytes, code: u32 = Bytes, waves: u32 = Count };
+    55 Bank "banks" Driver false false "enabled hardware counters for this list, one bit per card slot"
+        { list: u64 = Id("lists"), mask: u64 = Number };
+    56 Semaphore "semaphores" Probe false false "a semaphore waited on or signalled by a queue submission"
+        { submit: u64 = Id("submits"), semaphore: u64 = Handle, value: u64 = Number, stages: u64 = Number, signal: bool = Count };
+    57 ProfilingLock "profiling lock" Probe false false "the hardware profiling lock can change GPU clocks while held"
+        { supported: bool = Count, acquired: bool = Count };
+    58 RayBuild "ray builds" Probe false false "one acceleration structure command, numbered among builds in its list; primitives count instances for a top-level build"
+        { list: u64 = Id("lists"), ordinal: u32 = Count, top: bool = Count, structures: u32 = Count, updates: u32 = Count, rehydrated: u32 = Count, primitives: u64 = Count, scratch: u64 = Bytes };
     45 Syscalls "syscall totals" Recorder false false "a thread's system calls of one kind over a tenth of a second: how many, how long in all"
         { number: u32 = Number, ioctl: u64 = Number, count: u64 = Count, took: u64 = Took };
 }
@@ -503,11 +546,13 @@ pub fn by_table(table: &str) -> Option<&'static Fact> {
 pub const PACK_KIND: u32 = 56;
 pub const PACK_STATE: u32 = 32;
 pub const STATE_MASK: u64 = (1 << 24) - 1;
-pub const DEEP_WORDS: u32 = 512;
+pub const DEEP_WORDS: u32 = 1024;
 pub const DEEP_COUNTS: u32 = 14;
 pub const DEEP_START: u32 = 15;
 pub const DEEP_CARD: u32 = 16;
-const HOOKS: &str = "fact state room deep origin";
+pub const DEEP_END: u32 = DEEP_WORDS - 1;
+const _: () = assert!(card_at(CARD.len()) <= DEEP_END);
+const HOOKS: &str = "fact state+fresh room deep+bank origin";
 
 #[derive(Clone, Copy, Debug)]
 pub struct CardSlot {
@@ -517,8 +562,8 @@ pub struct CardSlot {
 }
 
 pub const CARD: &[CardSlot] = &[
-    CardSlot { name: "l0 requests", counted: Counted::L0Requests, room: 128 },
-    CardSlot { name: "l0 misses", counted: Counted::L0Misses, room: 128 },
+    CardSlot { name: "l0 requests", counted: Counted::L0Requests, room: 64 },
+    CardSlot { name: "l0 misses", counted: Counted::L0Misses, room: 64 },
     CardSlot { name: "l2 requests", counted: Counted::L2Requests, room: 32 },
     CardSlot { name: "l2 misses", counted: Counted::L2Misses, room: 32 },
     CardSlot { name: "busy", counted: Counted::Busy, room: 1 },
@@ -528,6 +573,31 @@ pub const CARD: &[CardSlot] = &[
     CardSlot { name: "pixel busy 2", counted: Counted::PixelBusy, room: 8 },
     CardSlot { name: "pixel busy 3", counted: Counted::PixelBusy, room: 8 },
     CardSlot { name: "compute busy", counted: Counted::ComputeBusy, room: 8 },
+    CardSlot { name: "waves", counted: Counted::Waves, room: 8 },
+    CardSlot { name: "valu", counted: Counted::Valu, room: 48 },
+    CardSlot { name: "salu", counted: Counted::Salu, room: 48 },
+    CardSlot { name: "valucycles", counted: Counted::ValuCycles, room: 48 },
+    CardSlot { name: "vmemloads", counted: Counted::VmemLoads, room: 48 },
+    CardSlot { name: "vmemstores", counted: Counted::VmemStores, room: 48 },
+    CardSlot { name: "smem", counted: Counted::Smem, room: 48 },
+    CardSlot { name: "lds", counted: Counted::Lds, room: 48 },
+    CardSlot { name: "reads32", counted: Counted::Reads32, room: 32 },
+    CardSlot { name: "reads64", counted: Counted::Reads64, room: 32 },
+    CardSlot { name: "reads128", counted: Counted::Reads128, room: 32 },
+    CardSlot { name: "reads256", counted: Counted::Reads256, room: 32 },
+    CardSlot { name: "writes", counted: Counted::Writes, room: 32 },
+    CardSlot { name: "writes64", counted: Counted::Writes64, room: 32 },
+    CardSlot { name: "waves32", counted: Counted::Waves32, room: 8 },
+    CardSlot { name: "waves64", counted: Counted::Waves64, room: 8 },
+    CardSlot { name: "items", counted: Counted::Items, room: 8 },
+    CardSlot { name: "wavecycles", counted: Counted::WaveCycles, room: 8 },
+    CardSlot { name: "sqcycles", counted: Counted::SqCycles, room: 8 },
+    CardSlot { name: "sqbusy", counted: Counted::SqBusy, room: 8 },
+    CardSlot { name: "valuitems", counted: Counted::ValuItems, room: 48 },
+    CardSlot { name: "reads", counted: Counted::Reads, room: 32 },
+    CardSlot { name: "writes32", counted: Counted::Writes32, room: 32 },
+    CardSlot { name: "writes128", counted: Counted::Writes128, room: 32 },
+    CardSlot { name: "writes256", counted: Counted::Writes256, room: 32 },
 ];
 
 pub const fn card_at(slot: usize) -> u32 {
@@ -540,7 +610,20 @@ pub const fn card_at(slot: usize) -> u32 {
     at
 }
 
-const _: () = assert!(card_at(CARD.len()) <= DEEP_WORDS);
+const _: () = assert!(CARD.len() <= 64 && Counted::NAMES.len() <= 64);
+
+impl PresentStep {
+    pub fn outcome(self) -> Option<&'static str> {
+        match self {
+            Self::Asked | Self::Handed => None,
+            Self::Unconfirmed => Some("unconfirmed"),
+            Self::Shown => Some("shown"),
+            Self::Unseen => Some("unseen"),
+            Self::Late => Some("late"),
+            Self::Lost => Some("lost"),
+        }
+    }
+}
 
 impl Counted {
     pub fn summed(self) -> bool {
@@ -580,6 +663,7 @@ pub fn digest() -> u64 {
     eat(&DEEP_WORDS.to_le_bytes());
     eat(&DEEP_START.to_le_bytes());
     eat(&DEEP_CARD.to_le_bytes());
+    eat(&DEEP_END.to_le_bytes());
     for layout in [DETAIL_HEIGHT, DETAIL_FORMAT, DETAIL_LAYERS, DETAIL_LEVELS] {
         eat(&layout.to_le_bytes());
     }
@@ -632,7 +716,7 @@ pub fn c_header() -> String {
         out,
         "/* a deep list's slot, in 64-bit words: the stamp when the command ended, the card's pipeline statistics as\n * SAMPLE_PIPELINESTAT writes them, the stamp when the next command began, then each card counter's room of\n * one 64-bit value an instance, left zero past the card's instances */"
     );
-    let _ = writeln!(out, "#define PV_DEEP_WORDS {DEEP_WORDS}\n#define PV_DEEP_COUNTS {DEEP_COUNTS}\n#define PV_DEEP_START {DEEP_START}\n#define PV_DEEP_CARD {DEEP_CARD}");
+    let _ = writeln!(out, "#define PV_DEEP_WORDS {DEEP_WORDS}\n#define PV_DEEP_COUNTS {DEEP_COUNTS}\n#define PV_DEEP_START {DEEP_START}\n#define PV_DEEP_CARD {DEEP_CARD}\n#define PV_DEEP_END {DEEP_END}");
     let _ = writeln!(
         out,
         "/* a command's detail: an image's width, height, format, layers and levels for clears, copies, blits and resolves;\n * the flush bits of a cache flush; the bytes of a buffer copy, fill or update; the groups of a dispatch;\n * the vertices and instances of a draw */"
@@ -653,7 +737,7 @@ pub fn c_header() -> String {
     }
     for fact in FACTS.iter().filter(|fact| matches!(fact.source, Source::Driver)) {
         let name = upper(fact.table);
-        let _ = writeln!(out, "/* {} */\n#define PV_FACT_{name} {}", fact.about, fact.code);
+        let _ = writeln!(out, "#define PV_FACT_{name} {}", fact.code);
         let _ = writeln!(out, "#define PV_FACT_{name}_FIELDS {}", fact.fields.len());
         for (at, field) in fact.fields.iter().enumerate() {
             let _ = writeln!(out, "#define PV_FACT_{name}_{} {at}", upper(field.name));

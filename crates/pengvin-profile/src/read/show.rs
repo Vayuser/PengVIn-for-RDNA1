@@ -58,7 +58,7 @@ pub(crate) struct Times {
 }
 
 pub(crate) fn times(recording: &Recording, from: u64, to: u64) -> Times {
-    let mut took: Vec<u64> = recording.frames_in(from, to).iter().filter(|frame| !recording.is_deep(frame.frame)).map(|frame| frame.took).collect();
+    let mut took: Vec<u64> = recording.frames_in(from, to).iter().filter(|frame| recording.steady_stamps(frame.frame).is_some()).map(|frame| frame.took).collect();
     took.sort_unstable();
     let p50 = percentile(&took, 50);
     let hitch = (p50 * 2).max(p50 + 8_000_000);
@@ -96,7 +96,7 @@ pub fn list(dir: &Path, json: bool) -> Result<String, String> {
                         "commit": recording.meta.get("commit"),
                         "marks": recording.fact("marks"),
                         "whole": recording.whole(),
-                        "lost_samples_share": recording.lost_samples(),
+                        "sample_loss_ceiling": recording.sample_loss_ceiling(),
                     })
                 }
                 None => json!({"run": run, "unreadable": true}),
@@ -124,8 +124,8 @@ pub fn list(dir: &Path, json: bool) -> Result<String, String> {
         if !recording.whole() {
             notes.push("cut short".to_owned());
         }
-        if let Some(lost) = recording.lost_samples() {
-            notes.push(format!("{:.0}% of the samples lost", lost * 100.0));
+        if let Some(lost) = recording.sample_loss_ceiling() {
+            notes.push(format!("up to {:.1}% of cpu samples lost", lost * 100.0));
         }
         let _ = writeln!(
             out,
@@ -253,6 +253,16 @@ struct Leg {
     length: u64,
 }
 
+fn steady_card(recording: &Recording, inside: &[super::FrameTime]) -> (u64, Option<u64>) {
+    let steady: Vec<_> = inside.iter().copied().filter(|frame| recording.steady_stamps(frame.frame).is_some()).collect();
+    let length = steady.iter().map(|frame| frame.took).sum();
+    let card = recording.card();
+    let busy = (length > 0 && !card.jobs.is_empty()).then(|| {
+        super::holds::runs(&steady).into_iter().map(|(from, to)| super::gpu::busy(card, from, to)).sum()
+    });
+    (length, busy)
+}
+
 fn route(recording: &Recording, from: u64, to: u64) -> Vec<Leg> {
     let mut stops: Vec<(u64, u64, String)> = super::diff::segments(recording).into_values().map(|(place, began, ended)| (began, ended, place)).collect();
     stops.sort();
@@ -261,15 +271,13 @@ fn route(recording: &Recording, from: u64, to: u64) -> Vec<Leg> {
     };
     stops.insert(0, (0, first, "before the route".to_owned()));
     stops.push((last, u64::MAX, "after the route".to_owned()));
-    let card = recording.card();
     stops
         .into_iter()
         .filter_map(|(began, ended, place)| {
             let (began, ended) = (began.max(from), ended.min(to));
             let inside = recording.frames_in(began, ended);
             let (first, last) = (inside.first()?, inside.last()?);
-            let length = last.at + last.took - first.at;
-            let card = (!card.jobs.is_empty()).then(|| super::gpu::busy(card, first.at, first.at + length));
+            let (length, card) = steady_card(recording, inside);
             Some(Leg { place, first: first.frame, last: last.frame, times: times(recording, began, ended), card, length })
         })
         .collect()
@@ -282,7 +290,7 @@ pub fn show(recording: &Recording, frames: Option<(u64, u64)>, limit: usize, jso
     let first = recording.frames.partition_point(|frame| frame.at < from);
     let times = times(recording, from, to);
     let stream = recording.frame_stream();
-    let mut worst: Vec<usize> = (first..first + inside.len()).collect();
+    let mut worst: Vec<usize> = (first..first + inside.len()).filter(|&at| recording.steady_stamps(recording.frames[at].frame).is_some()).collect();
     worst.sort_by_key(|&at| (std::cmp::Reverse(recording.frames[at].took), at));
     worst.truncate(limit);
     let explained: Vec<(usize, Vec<(String, u64)>)> = super::parallel(&worst, |chunk| {
@@ -312,17 +320,20 @@ pub fn show(recording: &Recording, frames: Option<(u64, u64)>, limit: usize, jso
     let probes = events as f64 * recording.fact("span_ticks") as f64 / recording.ticks_per_ns() / 2.0;
     let whole_cpu: u64 = recording.thread_totals().iter().map(|row| row[1]).sum();
     let mut warnings = Vec::new();
+    if !recording.gpu_stamps && !inside.is_empty() {
+        warnings.push("no GPU command timestamps recorded".to_owned());
+    }
     if !recording.whole() {
         warnings.push("the recording was cut short: what is here is what reached the file".to_owned());
     }
-    if let Some(lost) = recording.lost_samples() {
-        warnings.push(format!("{:.0}% of the samples were lost over the run: cpu times are short by about that much", lost * 100.0));
+    if let Some(lost) = recording.sample_loss_ceiling() {
+        warnings.push(format!("up to {:.1}% of cpu samples lost across the run; the same ring also carries faults and tagged ops", lost * 100.0));
     }
     if recording.fact("lost_events") > 0 {
         warnings.push(format!("{} events were lost over the run: spans and waits are short", grouped(recording.fact("lost_events"))));
     }
     if recording.fact("lost_switches") > 0 {
-        warnings.push(format!("{} context switches were lost over the run: the times on cpu and blocked are off around them", grouped(recording.fact("lost_switches"))));
+        warnings.push(format!("{} scheduling records were lost over the run: the times on cpu and blocked are off around them", grouped(recording.fact("lost_switches"))));
     }
     if whole_cpu > 0 && probes * 100.0 >= whole_cpu as f64 {
         warnings.push(format!("the probes cost {:.1}% of the cpu time recorded", probes * 100.0 / whole_cpu as f64));
@@ -331,13 +342,8 @@ pub fn show(recording: &Recording, frames: Option<(u64, u64)>, limit: usize, jso
         warnings.push(format!("no samples, the sampler was off ({why}): spans, waits and counts only"));
     }
     let system = system(recording, from, to);
-    let length_ns = match inside {
-        [] => 0,
-        [first, .., last] => last.at + last.took - first.at,
-        [only] => only.took,
-    };
+    let (length_ns, card_busy) = steady_card(recording, inside);
     let legs = route(recording, from, to);
-    let card_busy = inside.first().filter(|_| !recording.card().jobs.is_empty()).map(|first| super::gpu::busy(recording.card(), first.at, first.at + length_ns));
     if json {
         let value = json!({
             "run": recording.meta.get("run"),
@@ -348,6 +354,7 @@ pub fn show(recording: &Recording, frames: Option<(u64, u64)>, limit: usize, jso
             "warnings": warnings,
             "frames": {
                 "count": times.count,
+                "excluded": inside.len() - times.count,
                 "seconds": length_ns as f64 / 1e9,
                 "mean_ms": times.mean as f64 / 1e6,
                 "p50_ms": times.p50 as f64 / 1e6,
@@ -363,7 +370,7 @@ pub fn show(recording: &Recording, frames: Option<(u64, u64)>, limit: usize, jso
                 "modules": modules.iter().take(8).map(|(module, samples, _)| json!({"module": module, "ms": (samples * cpu.period) as f64 / 1e6})).collect::<Vec<_>>(),
                 "threads": pools.iter().take(8).map(|&(pool, (count, cpu))| json!({"thread": pool, "threads": count, "on_cpu_ms": cpu as f64 / 1e6})).collect::<Vec<_>>(),
             },
-            "card": card_busy.map(|busy| json!({"busy_share": busy as f64 / length_ns.max(1) as f64, "busy_ms_a_frame": busy as f64 / inside.len().max(1) as f64 / 1e6})),
+            "card": card_busy.map(|busy| json!({"busy_share": busy as f64 / length_ns.max(1) as f64, "busy_ms_a_frame": busy as f64 / times.count.max(1) as f64 / 1e6})),
             "route": legs.iter().map(|leg| json!({
                 "where": leg.place,
                 "first_frame": leg.first,
@@ -403,7 +410,7 @@ pub fn show(recording: &Recording, frames: Option<(u64, u64)>, limit: usize, jso
         let _ = writeln!(out, "! {warning}");
     }
     if times.count == 0 {
-        let _ = writeln!(out, "frames   none: the title never began one");
+        let _ = writeln!(out, "frames   {}", if inside.is_empty() { "none in this interval" } else { "only isolated or settling frames; use limits to inspect them" });
     } else {
         let _ = writeln!(
             out,
@@ -424,7 +431,7 @@ pub fn show(recording: &Recording, frames: Option<(u64, u64)>, limit: usize, jso
         let _ = writeln!(out, "cpu      {} sampled{}: {}", length(sampled * cpu.period), recording.space(), module_line(&modules, sampled));
     }
     if let Some(busy) = card_busy.filter(|_| !inside.is_empty()) {
-        let _ = writeln!(out, "card     its graphics engine ran {} of the time, {} ms a frame", percent(busy, length_ns), ms(busy / inside.len() as u64));
+        let _ = writeln!(out, "card     its graphics engine ran {} of the time, {} ms a frame", percent(busy, length_ns), ms(busy / times.count.max(1) as u64));
     }
     if on > 0 {
         let names: Vec<String> = pools
@@ -446,13 +453,15 @@ pub fn show(recording: &Recording, frames: Option<(u64, u64)>, limit: usize, jso
         }
     }
     let deep = recording.deep_frames();
-    if !deep.is_empty() {
+    if times.count < inside.len() {
         let mut whys: BTreeMap<&str, usize> = BTreeMap::new();
-        for why in deep.values() {
+        for why in inside.iter().filter_map(|frame| deep.get(&frame.frame)) {
             *whys.entry(why.as_str()).or_default() += 1;
         }
+        let settling = inside.len() - times.count - whys.values().sum::<usize>();
+        if settling > 0 { whys.insert("settling", settling); }
         let whys: Vec<String> = whys.iter().map(|(why, count)| format!("{why} ×{count}")).collect();
-        let _ = writeln!(out, "deep     {} frames, each command alone on the card, left out of the numbers above ({}): gpu --deep and mem --deep read them", deep.len(), whys.join(", "));
+        let _ = writeln!(out, "timing   {} frames excluded ({}); gpu --deep and mem --deep read isolated frames", inside.len() - times.count, whys.join(", "));
     }
     if !system.is_empty() {
         let _ = writeln!(out, "system   {}", system.join(" · "));

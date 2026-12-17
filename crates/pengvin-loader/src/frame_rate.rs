@@ -13,7 +13,7 @@ impl Default for Interval {
 }
 
 pengvin_core::choices!(open Interval {
-    Interval::Title => "Title timing",
+    Interval::Title => "Title default",
     Interval::Ms(0.0) => "Uncapped",
     Interval::Ms(10.0) => "10 ms",
 });
@@ -134,16 +134,13 @@ pub const TIMERS: [usize; 7] = [
     0xa943788, 0x856c6b4, 0xabbef40, 0xa958358, 0xa958380, 0x74fa558, 0xa943768,
 ];
 
-pub(crate) fn replacement(kind: Kind, rate: u32) -> Vec<u8> {
+const SIM_RATE_HZ: u32 = 1000;
+
+fn replacement(kind: Kind, rate: u32) -> Vec<u8> {
+    let r = rate.to_le_bytes();
     match kind {
-        Kind::Load => {
-            let r = rate.to_le_bytes();
-            vec![0xb8, r[0], r[1], r[2], r[3], 0x90]
-        }
-        Kind::SimRate => {
-            let r = (if rate == 0 { 1000 } else { rate }).to_le_bytes();
-            vec![0xb8, r[0], r[1], r[2], r[3], 0xeb, 0x0d]
-        }
+        Kind::Load => vec![0xb8, r[0], r[1], r[2], r[3], 0x90],
+        Kind::SimRate => vec![0xb8, r[0], r[1], r[2], r[3], 0xeb, 0x0d],
     }
 }
 
@@ -156,11 +153,20 @@ pub enum Patched {
 
 /// # Safety
 /// The image stays mapped and no thread runs its code yet.
-pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<Patched> {
+pub unsafe fn apply(
+    base: usize,
+    size: usize,
+    target_rate: Option<u32>,
+    sites: &[Site],
+) -> Vec<Patched> {
     use pengvin_linux::mem;
     sites
         .iter()
-        .map(|site| {
+        .filter_map(|site| {
+            let rate = match site.kind {
+                Kind::Load => target_rate?,
+                Kind::SimRate => SIM_RATE_HZ,
+            };
             let code = replacement(site.kind, rate);
             let len = code.len();
             let done = (|| {
@@ -185,7 +191,7 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
                 Patched::Differs => tracing::warn!(site = %offset, "frame rate: not patched, the title's bytes there are not the ones expected (another build?)"),
                 Patched::Failed(why) => tracing::warn!(site = %offset, why, "frame rate: not patched"),
             }
-            done
+            Some(done)
         })
         .collect()
 }
@@ -195,7 +201,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sites_take_the_rate_and_others_are_left_alone() {
+    fn matching_sites_use_separate_display_and_simulation_rates() {
         // SAFETY: fresh memory of our own, written and run inside it.
         unsafe {
             let place = libc::mmap(
@@ -243,18 +249,18 @@ mod tests {
                     bytes,
                 },
             ];
-            let done = apply(place as usize, 0x10000, 60, &mine);
+            let done = apply(place as usize, 0x10000, Some(60), &mine);
             assert_eq!(done[..3], [Patched::Done, Patched::Differs, Patched::Done]);
             assert!(matches!(done[3], Patched::Failed(_)));
             let after = std::slice::from_raw_parts(place.add(0x100), bytes.len());
-            assert_eq!(after[..6], replacement(Kind::Load, 60)[..]);
+            assert_eq!(after[..6], [0xb8, 60, 0, 0, 0, 0x90]);
             assert_eq!(after[6..], bytes[6..]);
             assert_eq!(
                 std::slice::from_raw_parts(place.add(0x200), other.len()),
                 &other[..]
             );
             let rate: extern "win64" fn() -> f32 = std::mem::transmute(place.add(0x300));
-            assert_eq!(rate(), 60.0);
+            assert_eq!(rate(), 1000.0);
             libc::munmap(place.cast(), 0x10000);
         }
     }

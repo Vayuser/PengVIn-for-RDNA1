@@ -108,7 +108,7 @@ pub unsafe fn apply(base: usize, size: usize, render: Option<(u32, u32)>) {
     let Some((pool_2_mb, transient_mb)) = sized(u64::from(w) * u64::from(h)) else {
         return;
     };
-    let why = format!("for FSR 4's {w}x{h} render");
+    let why = format!("for a {w}x{h} render");
     let code = pool_2_code(pool_2_mb);
     // SAFETY: the caller's promise.
     if unsafe { write_all(base, size, "pool 2", &[(&POOL_2[0], code.clone()), (&POOL_2[1], code)]) } {
@@ -138,6 +138,10 @@ pub unsafe fn apply(base: usize, size: usize, render: Option<(u32, u32)>) {
     if unsafe { write_all(base, size, "transient pages", &asked) } {
         let array = moved.map_or("the title's array".to_string(), |array| format!("{pages} pages' array at {:#x}", array.as_ptr() as usize));
         println!("transient pages: {transient_mb} MiB on either console {why}, in place of 710 (Series X) and 297 (Series S); {array}");
+    } else if let Some(array) = moved {
+        // Another boot patch already sized these pages: leave the title's code alone and the
+        // mapping we never wired up goes back.
+        pengvin_linux::mem::unmap_near(array);
     }
 }
 

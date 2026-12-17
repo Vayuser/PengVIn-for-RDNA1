@@ -2,7 +2,6 @@
 //! what constrains addresses (alignment, 2 MiB pages, address-bit limits) is honoured.
 #![allow(non_snake_case)]
 // Title code passes pointers the real API would trust.
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
@@ -11,11 +10,10 @@ use std::sync::{Arc, LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use pengvin_probe::{Mutex, MutexGuard};
 
 use pengvin_win32::winmem::{
-    BOOL, HANDLE, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
-    MEM_FREE, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements,
-    PAGE_NOACCESS, PAGE_READWRITE, PAGE_WRITECOMBINE, VirtualAlloc, VirtualAlloc2, VirtualFree,
-    VirtualQueryEx,
+    BOOL, HANDLE, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_FREE,
+    MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
+    MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements, PAGE_NOACCESS,
+    PAGE_READWRITE, PAGE_WRITECOMBINE, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
 
 use pengvin_win32::thread::GetCurrentProcess;
@@ -85,6 +83,19 @@ pub(crate) extern "win64" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    virtual_alloc(base, size, kind, flags, protect, false)
+}
+
+/// `XMemVirtualAlloc`; with `on_demand`, committed graphics memory is only reserved, at the
+/// address and alignment it would have had, for `crate::slot2` to back chunk by chunk.
+pub(crate) fn virtual_alloc(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+    on_demand: bool,
+) -> *mut c_void {
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -134,6 +145,11 @@ pub(crate) extern "win64" fn XMemVirtualAlloc(
         && size.is_multiple_of(4096);
     let reserved = kind & MEM_RESERVE_PLACEHOLDER != 0;
     let spanned = base.is_null() && (backed || reserved);
+    // Spanned and aligned as the committed memory would be, but nothing is committed or backed.
+    let backed = backed && !on_demand;
+    if on_demand {
+        kind &= !MEM_COMMIT;
+    }
     let asked_size = size;
     let size = if spanned {
         size.next_multiple_of(pengvin_gpu::um::CELL)
@@ -230,13 +246,6 @@ pub(crate) extern "win64" fn XMemVirtualAlloc(
         pengvin_gpu::gpu_only::register(at as usize, size);
     }
     let size = asked_size;
-    // The title asks for its 32-bit heap with kind 0x42000, without the 64 KiB page bits (not `placeholder`), though the host makes a placeholder of it.
-    if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
-        LOW_RESERVATIONS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((at as usize, size));
-    }
     if !at.is_null() {
         pengvin_gpu::um::asked(at as usize, size, combined, is_graphics_heap_commit(kind, flags));
     }
@@ -249,9 +258,7 @@ static BACKED: Mutex<BTreeMap<usize, (usize, u32)>> = Mutex::new(BTreeMap::new()
 /// Reservations for physical pages asked for write-combined: base and bytes.
 static COMBINED: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 
-/// Parts of a split placeholder asked for one by one, each with its own protection: base, bytes, whether write-combined, and the mark that asks the card for a write-combined one, 2 MiB page by 2 MiB page (a page that also holds write-back parts stays in RAM).
-/// A part never moves its whole section to the card the way a write-combined reservation does (`settle`): the section's other parts may be write-back.
-static PARTS: Mutex<BTreeMap<usize, (usize, bool, Option<u64>)>> = Mutex::new(BTreeMap::new());
+static PARTS: Mutex<BTreeMap<usize, u64>> = Mutex::new(BTreeMap::new());
 
 fn split_part(at: usize, size: usize, combined: bool, heap: bool) {
     pengvin_gpu::um::asked(at, size, combined, heap);
@@ -263,21 +270,29 @@ fn split_part(at: usize, size: usize, combined: bool, heap: bool) {
         on_card = mark.is_some(),
         "part of a split placeholder asked for"
     );
-    let old = PARTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(at, (size, combined, mark));
-    if let Some((_, _, Some(id))) = old {
+    let old = {
+        let mut parts = PARTS.lock().unwrap_or_else(|e| e.into_inner());
+        match mark {
+            Some(id) => parts.insert(at, id),
+            None => parts.remove(&at),
+        }
+    };
+    if let Some(id) = old {
         pengvin_gpu::um::unkeep(id);
     }
 }
 
-fn part_gone(at: usize) -> Option<usize> {
-    let (size, _, mark) = PARTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&at)?;
-    if let Some(id) = mark {
+fn forget_reservation(range: std::ops::Range<usize>) {
+    pengvin_gpu::um::forget_asked(range.clone());
+    COMBINED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extract_if(range.clone(), |_, _| true)
+        .for_each(drop);
+    let mut parts = PARTS.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, id) in parts.extract_if(range, |_, _| true) {
         pengvin_gpu::um::unkeep(id);
     }
-    Some(size)
 }
 
 fn combined_at(at: usize) -> bool {
@@ -328,9 +343,13 @@ fn unback(at: usize) {
 }
 
 /// The protection bits say how each processor reaches the memory (0x200 uncached, 0x400 write-combined, 0x800 and up the GPU's);
-/// logged for the 1st, 2nd, 4th.. time of each, with how much so far.
+/// logged with diagnostics for the 1st, 2nd, 4th.. time of each, with how much so far.
 fn note_protection(protect: u32, kind: u32, flags: u64, at: usize, size: usize) {
     pengvin_probe::emit!(Asked { address: at as u64, bytes: size as u64, protection: protect, kind, flags });
+    if !cfg!(feature = "diagnostics") {
+        return;
+    }
+    pengvin_gpu::footprint::note_range(at as u64, size as u64, &format!("XMem kind {kind:#x} flags {flags:#x} protection {protect:#x}"));
     type Seen = std::collections::HashMap<(u32, u32, u64), (u64, usize)>;
     static SEEN: pengvin_probe::Mutex<Option<Seen>> = pengvin_probe::Mutex::new(None);
     let (n, bytes) = {
@@ -508,8 +527,7 @@ pub(crate) extern "win64" fn XMemFreeDefault(address: *mut c_void, attributes: u
     if kind == UNIFIED_BLOCK {
         unback(block);
         pengvin_gpu::um::span_gone(block);
-        // SAFETY: the whole reservation `allocate_unified` made.
-        unsafe { VirtualFree(block as *mut c_void, 0, MEM_RELEASE) };
+        release_natively(block);
         return;
     }
     // The pool index is stored in the header, so freeing with other cache-type bits returns the block to its own pool.
@@ -532,8 +550,7 @@ pub(crate) extern "win64" fn XMemFreeDefault(address: *mut c_void, attributes: u
     if let Some(cell) = emptied {
         unback(cell);
         pengvin_gpu::um::span_gone(cell);
-        // SAFETY: the whole reservation `allocate_unified` made for this cell.
-        unsafe { VirtualFree(cell as *mut c_void, 0, MEM_RELEASE) };
+        release_natively(cell);
     }
 }
 
@@ -603,6 +620,18 @@ struct Home {
 }
 
 impl Section {
+    fn allocate(pages: usize) -> Option<Arc<Self>> {
+        let bytes = (pages * PAGE) as u64;
+        let (id, window) = pengvin_gpu::um::pool(bytes, false, true, pengvin_gpu::um::Origin::TitlePages)?;
+        Some(Arc::new(Self {
+            handle: (UNIFIED_HANDLE | id as usize) as HANDLE,
+            um: id,
+            pages,
+            home: Mutex::new(Home { window, settled: false }),
+            store: std::sync::OnceLock::new(),
+        }))
+    }
+
     fn window(&self, index: usize, n: usize) -> Option<usize> {
         let mut home = self.home.lock().unwrap_or_else(|e| e.into_inner());
         home.settled = true;
@@ -737,7 +766,10 @@ pub(crate) extern "win64" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    let Some((id, window)) = pengvin_gpu::um::pool(size as u64, false, true, pengvin_gpu::um::Origin::TitlePages) else {
+    let stock = n.min(pengvin_loader::ultrawide::STOCK_POOL_PAGES);
+    const STEP: usize = 16 * MIB / PAGE;
+    let sizes = std::iter::once(stock).chain((stock..n).step_by(STEP).map(|i| (n - i).min(STEP)));
+    let Some(sections) = sizes.map(Section::allocate).collect::<Option<Vec<_>>>() else {
         pengvin_gpu::um::refuse();
         tracing::warn!(
             mb = size >> 20,
@@ -750,28 +782,17 @@ pub(crate) extern "win64" fn XMemAllocatePhysicalPages(
     tracing::info!(
         mb = size >> 20,
         flags = format_args!("{flags:#x}"),
+        sections = sections.len(),
         "XMemAllocatePhysicalPages"
     );
-    let handle = (UNIFIED_HANDLE | id as usize) as HANDLE;
-    let section = Arc::new(Section {
-        handle,
-        um: id,
-        pages: n,
-        home: Mutex::new(Home {
-            window,
-            settled: false,
-        }),
-        store: std::sync::OnceLock::new(),
-    });
     let mut table = page_table_mut();
     let first = table.next_page;
-    table.next_page += n * FRAMES;
-    for index in 0..n {
-        let slice = Slice {
-            section: section.clone(),
-            index,
-        };
-        table.pages.insert(first + index * FRAMES, slice);
+    for section in sections {
+        for index in 0..section.pages {
+            let number = table.next_page;
+            table.next_page += FRAMES;
+            table.pages.insert(number, Slice { section: section.clone(), index });
+        }
     }
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
@@ -958,9 +979,6 @@ pub(crate) fn lift_thread() {
         });
     }
 }
-
-/// The title's reservations of 64 KiB pages for 32-bit graphics memory: base and bytes.
-static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 pub(crate) extern "win64" fn XMemMapPhysicalPages(
     address: *mut c_void,
@@ -1252,8 +1270,12 @@ pub(crate) extern "win64" fn XMemGetWorkingSetStatistics(
         gpu_optimal_limit: pengvin_gpu::console::current().title_memory().0,
         ..Default::default()
     };
-    // Logged at the first asking and every 1,024th: a title that budgets its streaming from these figures acts on them.
-    let asked = ASKED.fetch_add(1, Ordering::Relaxed);
+    // Logged at the first asking, and with diagnostics every 1,024th: a title that budgets its streaming from these figures acts on them.
+    let asked = if ASKED.load(Ordering::Relaxed) == 0 || cfg!(feature = "diagnostics") {
+        ASKED.fetch_add(1, Ordering::Relaxed)
+    } else {
+        1
+    };
     if asked.is_multiple_of(1024) {
         tracing::info!(
             asked = asked + 1,
@@ -1368,49 +1390,47 @@ fn allocation_len(address: *const c_void) -> usize {
 
 /// What the GPU side noted of the memory goes first: the address may be other memory's the moment it is free.
 extern "win64" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
-    const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
-    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0
-        && kind & MEM_RELEASE != 0 {
-            pengvin_gpu::um::outside_block_gone(address as usize);
-            // First, while the reservation is still cpu_only's if it was: the card never saw
-            // those pages, and must not be shown them on the way out.
-            unmap_released(address as usize);
-            let cpu_only = pengvin_gpu::um::cpu_only_touches(address as usize, size.max(1));
-            let gpu_only = pengvin_gpu::gpu_only::touches(address as usize, size.max(1));
-            if cpu_only || gpu_only {
-                let released = if size != 0 { size } else { allocation_len(address) };
-                if cpu_only {
-                    pengvin_gpu::um::cpu_only_released(address as usize, released);
-                }
-                if gpu_only {
-                    pengvin_gpu::gpu_only::release(address as usize, released);
-                }
-            }
-            unback(address as usize);
-            part_gone(address as usize);
-            if let Some(len) = pengvin_gpu::um::span_gone(address as usize) {
-                released_shown(address as usize, len);
-            }
-            COMBINED
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(address as usize));
-        }
-    if kind == MEM_RELEASE {
-        return release_natively(address as usize, size);
+    if kind != MEM_RELEASE {
+        // SAFETY: the title's own arguments.
+        return unsafe { VirtualFree(address, size, kind) };
     }
-    // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
-}
-
-fn release_natively(at: usize, size: usize) -> BOOL {
-    use pengvin_linux::mem::{Released, release};
     if size != 0 {
         return 0;
     }
-    match release(at) {
+    pengvin_gpu::um::outside_block_gone(address as usize);
+    pengvin_gpu::footprint::forget_range(address as u64);
+    // First, while the reservation is still cpu_only's if it was: the card never saw
+    // those pages, and must not be shown them on the way out.
+    unmap_released(address as usize);
+    let cpu_only = pengvin_gpu::um::cpu_only_touches(address as usize, 1);
+    let gpu_only = pengvin_gpu::gpu_only::touches(address as usize, 1);
+    if cpu_only || gpu_only {
+        let released = allocation_len(address);
+        if cpu_only {
+            pengvin_gpu::um::cpu_only_released(address as usize, released);
+        }
+        if gpu_only {
+            pengvin_gpu::gpu_only::release(address as usize, released);
+        }
+    }
+    unback(address as usize);
+    if let Some(len) = pengvin_gpu::um::span_gone(address as usize) {
+        released_shown(address as usize, len);
+    }
+    release_natively(address as usize)
+}
+
+fn release_natively(at: usize) -> BOOL {
+    use pengvin_linux::mem::{Refused, Released, transact};
+    let result = transact(|table| {
+        let held = table.reservation(at).ok_or(Refused::NotReserved)?;
+        let released = table.release(at)?;
+        forget_reservation(held.range);
+        Ok(released)
+    });
+    match result {
         Ok(Released::Now) => 1,
-        Err(pengvin_linux::mem::Refused::Stores) => {
+        Err(Refused::Stores) => {
             tracing::error!(
                 at = format_args!("{at:#x}"),
                 "a reservation is released with pages of a store still mapped in it; refused, it stays reserved"
@@ -1675,6 +1695,7 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pengvin_win32::winmem::MEM_PRESERVE_PLACEHOLDER;
 
     #[test]
     fn a_unified_reservation_is_taken_only_inside_the_window() {

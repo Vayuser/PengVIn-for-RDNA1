@@ -101,7 +101,7 @@ fn stretches_text(recording: &Recording, held: &Holds, out: &mut String) -> Vec<
     }
     let _ = writeln!(out, "  held by · where");
     for stretch in &all {
-        let times = spread(recording.frames_in(stretch.from, stretch.to).iter().filter(|frame| !recording.is_deep(frame.frame)).map(|frame| frame.took));
+        let times = spread(recording.frames_in(stretch.from, stretch.to).iter().filter(|frame| recording.steady_stamps(frame.frame).is_some()).map(|frame| frame.took));
         let _ = write!(
             out,
             "  {:>12} {:>6} {:>7} {:>13}",
@@ -164,7 +164,7 @@ fn held_by(busy: &[(String, u64)]) -> String {
     }
 }
 
-fn spread_of(held: &Holds, keep: impl Fn(&FrameTime) -> bool) -> f64 {
+fn spread_of(held: &Holds, keep: impl Fn(&FrameTime) -> bool) -> Option<f64> {
     let mut blocks: Vec<(u64, u64)> = Vec::new();
     let mut last: Option<u64> = None;
     for frame in held.inside.iter().filter(|frame| keep(frame)) {
@@ -176,22 +176,22 @@ fn spread_of(held: &Holds, keep: impl Fn(&FrameTime) -> bool) -> f64 {
     }
     let means: Vec<f64> = blocks.iter().filter(|block| block.1 >= 8).map(|&(took, count)| took as f64 / count as f64).collect();
     if means.len() < 2 {
-        return 0.0;
+        return None;
     }
     let mean = means.iter().sum::<f64>() / means.len() as f64;
     let variance = means.iter().map(|value| (value - mean).powi(2)).sum::<f64>() / (means.len() - 1) as f64;
-    variance / means.len() as f64
+    Some(variance / means.len() as f64)
 }
 
 fn cost_text(recording: &Recording, held: &Holds, out: &mut String) -> Value {
     let stages = busies(held);
-    let stamped = side(held, &stages, |frame| recording.stamped(frame.frame) == Some(true) && !recording.is_deep(frame.frame));
-    let bare = side(held, &stages, |frame| recording.stamped(frame.frame) == Some(false) && !recording.is_deep(frame.frame));
+    let stamped = side(held, &stages, |frame| recording.steady_stamps(frame.frame) == Some(true));
+    let bare = side(held, &stages, |frame| recording.steady_stamps(frame.frame) == Some(false));
     let frames = held.frames.max(1) as u64;
     let mut value = json!({});
     match (&stamped, &bare) {
         (Some(stamped), Some(bare)) => {
-            let _ = writeln!(out, "the card's stamps: frames ran in turns with and without them, so the two sides are the same scene");
+            let _ = writeln!(out, "alternating windows with and without card stamps; scene changes can affect the difference");
             let _ = write!(out, "  {:>16} {:>7} {:>8}", "", "frames", "frame ms");
             for (name, _) in &stamped.busy {
                 let _ = write!(out, " {:>10}", name.split(' ').next_back().unwrap_or(name));
@@ -205,22 +205,27 @@ fn cost_text(recording: &Recording, held: &Holds, out: &mut String) -> Value {
                 let _ = writeln!(out, "  {}", held_by(&side.busy));
             }
             let adds = stamped.frame as i64 - bare.frame as i64;
-            let unsure = (spread_of(held, |frame| recording.stamped(frame.frame) == Some(true)) + spread_of(held, |frame| recording.stamped(frame.frame) == Some(false))).sqrt() * 2.0;
+            let unsure = spread_of(held, |frame| recording.steady_stamps(frame.frame) == Some(true))
+                .zip(spread_of(held, |frame| recording.steady_stamps(frame.frame) == Some(false)))
+                .map(|(a, b)| (a + b).sqrt() * 2.0);
             let (with, without) = (holders(&stamped.busy), holders(&bare.busy));
             let same = with.iter().any(|name| without.contains(name));
             let _ = writeln!(
                 out,
-                "  the stamps {} {} ms a frame, give or take {}; {}",
-                if adds >= 0 { "add" } else { "take off" },
+                "  stamped frames ran {} {} ms a frame, {}; {}",
+                if adds >= 0 { "longer by" } else { "shorter by" },
                 ms(adds.unsigned_abs()),
-                ms(unsure as u64),
-                if same { "the frame is held by the same stage with and without them" } else { "THE STAGE THAT HOLDS THE FRAME CHANGES WITH THEM: trust the side without" }
+                unsure.map_or_else(|| "too few windows to estimate spread".to_owned(), |ns| format!("give or take {} ms", ms(ns as u64))),
+                if same { "the frame is held by the same stage with and without them" } else { "the busiest stage differs between windows" }
             );
             let each = |side: &Side| json!({"frames": side.frames, "frame_ms": side.frame as f64 / 1e6, "busy_ms": side.busy.iter().map(|(name, busy)| (name.clone(), json!(*busy as f64 / 1e6))).collect::<serde_json::Map<String, Value>>(), "held_by": holders(&side.busy)});
-            value["stamps"] = json!({"with": each(stamped), "without": each(bare), "add_ms": adds as f64 / 1e6, "give_or_take_ms": unsure / 1e6, "same_holder": same});
+            value["stamps"] = json!({"with": each(stamped), "without": each(bare), "add_ms": adds as f64 / 1e6, "give_or_take_ms": unsure.map(|ns| ns / 1e6), "same_holder": same});
+        }
+        _ if !recording.gpu_stamps => {
+            let _ = writeln!(out, "no GPU command timestamps recorded");
         }
         _ => {
-            let _ = writeln!(out, "the card's stamps: every frame here ran with them, so what they cost is not told; --set profiling.bare_every=60 runs every other 60 frames without");
+            let _ = writeln!(out, "no paired windows here; --set profiling.bare_every=60 alternates every 60 frames");
         }
     }
     let mut probes = Vec::new();
@@ -245,16 +250,9 @@ fn cost_text(recording: &Recording, held: &Holds, out: &mut String) -> Value {
     value
 }
 
-struct Bound {
-    name: String,
-    busy: u64,
-    floor: u64,
-}
-
 fn fixes_text(held: &Holds, card: &cardview::View, touched: &memory::View, limit: usize, out: &mut String) -> Value {
     let frames = held.frames.max(1) as u64;
     let per = |took: u64| took / frames;
-    let mut bounds: Vec<Bound> = Vec::new();
     let mut blocks: Vec<(String, u64, Vec<(u64, String)>)> = Vec::new();
     for stage in &held.stages {
         let name = stage_name(&stage.what).to_owned();
@@ -298,7 +296,6 @@ fn fixes_text(held: &Holds, card: &cardview::View, touched: &memory::View, limit
             rows.push((ram_misses, "of the title's own code, held at loads that leave the L2 in ram".to_owned()));
         }
         rows.sort_by_key(|(took, _)| std::cmp::Reverse(*took));
-        bounds.push(Bound { name: name.clone(), busy: stage.busy, floor: title });
         blocks.push((name, stage.busy, rows));
     }
     if let Some(stage) = &held.card {
@@ -332,41 +329,31 @@ fn fixes_text(held: &Holds, card: &cardview::View, touched: &memory::View, limit
             }
         }
         rows.sort_by_key(|(took, _)| std::cmp::Reverse(*took));
-        bounds.push(Bound { name: "the card".to_owned(), busy: stage.busy, floor: owner(Owner::Title) + owner(Owner::Library) });
         blocks.push(("the card".to_owned(), stage.busy, rows));
     }
-    let mut order: Vec<usize> = (0..bounds.len()).collect();
-    order.sort_by_key(|&at| std::cmp::Reverse(bounds[at].busy));
-    let listed: Vec<String> = order.iter().map(|&at| format!("{} {}", bounds[at].name, ms(per(bounds[at].busy)))).collect();
-    let _ = writeln!(out, "the frame takes {} ms and no less than its busiest stage: {}", ms(per(held.length)), listed.join(" · "));
-    let _ = writeln!(out, "a fix gives the frame back what it takes off the busiest stage, down to the next one; past that, each stage above the mark has to come down");
-    let _ = write!(out, "  {:>28}", "to take off the frame");
-    for &at in &order {
-        let _ = write!(out, " {:>16}", bounds[at].name);
+    blocks.sort_by_key(|(_, busy, _)| std::cmp::Reverse(*busy));
+    let _ = writeln!(out, "ms over budget per stage, including the title's work; stages overlap, not predicted savings");
+    let _ = write!(out, "  {:>6} {:>10}", "fps", "budget");
+    for (name, _, _) in &blocks {
+        let _ = write!(out, " {name:>16}");
     }
     let _ = writeln!(out);
-    let most = order.first().map_or(0, |&at| bounds[at].busy);
-    for wanted in [1u64, 2, 4, 6] {
-        let mark = most.saturating_sub(wanted * 1_000_000 * frames);
-        let _ = write!(out, "  {:>25} ms", wanted);
-        for &at in &order {
-            let down = bounds[at].busy.saturating_sub(mark);
-            let short = bounds[at].busy.saturating_sub(bounds[at].floor) < down;
-            let _ = write!(out, " {:>16}", if down == 0 { "-".to_owned() } else if short { format!("{} (has {})", ms(per(down)), ms(per(bounds[at].busy.saturating_sub(bounds[at].floor)))) } else { ms(per(down)) });
+    let mut targets = Vec::new();
+    for fps in [60, 90, 120, 144] {
+        let budget = 1000.0 / f64::from(fps);
+        let _ = write!(out, "  {fps:>6} {budget:>10.2}");
+        let mut excess = serde_json::Map::new();
+        for (name, busy, _) in &blocks {
+            let over = (*busy as f64 / frames as f64 / 1e6 - budget).max(0.0);
+            let _ = write!(out, " {over:>16.2}");
+            excess.insert(name.clone(), json!(over));
         }
         let _ = writeln!(out);
+        targets.push(json!({"fps":fps,"budget_ms":budget,"over_ms":excess}));
     }
-    let _ = writeln!(out, "  each cell: what that stage has to lose; (has N): more than the N ms on it that are not the title's own");
     let mut value = Vec::new();
-    for (rank, &at) in order.iter().enumerate() {
-        let (name, busy, rows) = &blocks[at];
-        let next = order.get(rank + 1).map(|&next| bounds[next].busy);
-        let head = match (rank, next) {
-            (0, Some(next)) => format!("holds the frame, {} ms above {}", ms(per(busy.saturating_sub(next))), bounds[order[1]].name),
-            (0, None) => "holds the frame".to_owned(),
-            _ => format!("{} ms under {}", ms(per(bounds[order[0]].busy.saturating_sub(*busy))), bounds[order[0]].name),
-        };
-        let _ = writeln!(out, "{name} · {} ms busy a frame · {head}", ms(per(*busy)));
+    for (rank, (name, busy, rows)) in blocks.iter().enumerate() {
+        let _ = writeln!(out, "{name} · {} ms busy a frame", ms(per(*busy)));
         for (took, what) in rows.iter().filter(|(took, _)| *took * 200 >= *busy) {
             let _ = writeln!(out, "  {:>8} {:>6}  {what}", ms(per(*took)), percent(*took, *busy));
         }
@@ -377,23 +364,7 @@ fn fixes_text(held: &Holds, card: &cardview::View, touched: &memory::View, limit
             "parts": rows.iter().map(|(took, what)| json!({"what": what, "ms_a_frame": per(*took) as f64 / 1e6})).collect::<Vec<_>>(),
         }));
     }
-    let floors: Vec<String> = order.iter().map(|&at| format!("{} {}", bounds[at].name, ms(per(bounds[at].floor)))).collect();
-    let least = bounds.iter().max_by_key(|bound| bound.floor);
-    if let Some(least) = least {
-        let _ = writeln!(
-            out,
-            "with nothing of ours left on any stage: {} · the frame would be held by {} at {} ms, {} less than now",
-            floors.join(" · "),
-            least.name,
-            ms(per(least.floor)),
-            ms(per(held.length.saturating_sub(least.floor)))
-        );
-    }
-    json!({
-        "frame_ms": per(held.length) as f64 / 1e6,
-        "stages": value,
-        "floor_without_ours": least.map(|least| json!({"held_by": least.name, "ms_a_frame": per(least.floor) as f64 / 1e6})),
-    })
+    json!({"frame_ms": per(held.length) as f64 / 1e6, "stages": value, "stage_targets":targets})
 }
 
 pub fn picture(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> {
@@ -416,6 +387,9 @@ pub fn picture(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> {
     let mut out = String::new();
     out.push_str(&context::header(recording));
     let _ = writeln!(out, "\n[1] where the run went: each stretch's frames, and how long each stage is busy in a frame of it, in ms");
+    if held.frames < inside.len() {
+        let _ = writeln!(out, "  timing excludes {} isolated or settling frames; cpu and memory inventories cover the entire selection", inside.len() - held.frames);
+    }
     let stretches = stretches_text(recording, &held, &mut out);
     let _ = writeln!(out, "\n[2] what holds the frame · {} · frames {}..{} · {} ms a frame", stretch.name, stretch.first, stretch.last, ms(held.length / held.frames.max(1) as u64));
     holds::text(&held, &mut out);
@@ -428,13 +402,13 @@ pub fn picture(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> {
     out.push_str(&touched.text(ask.limit.min(14)));
     let _ = writeln!(out, "\n[6] what the profiler itself costs");
     let cost = cost_text(recording, &held, &mut out);
-    let _ = writeln!(out, "\n[7] what each fix would give back");
+    let _ = writeln!(out, "\n[7] stage budgets and work");
     let fixes = fixes_text(&held, &card, &touched, ask.limit, &mut out);
     if ask.json {
         let value = json!({
             "run": recording.meta.get("run"),
             "context": context::context(recording),
-            "where": {"name": stretch.name, "first": stretch.first, "last": stretch.last, "frames": held.frames},
+            "where": {"name": stretch.name, "first": stretch.first, "last": stretch.last, "frames": held.frames, "excluded": inside.len() - held.frames},
             "stretches": stretches,
             "holds": holds::json(&held),
             "card": card.json(),

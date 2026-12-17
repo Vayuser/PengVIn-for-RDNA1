@@ -41,7 +41,7 @@ pub fn compare(recordings: &[Recording], as_json: bool) -> Result<String, String
         let mut by = BTreeMap::new();
         for found in stretch::stretches(recording) {
             let key = key(found.kind, &found.stop, &found.name);
-            let mut took: Vec<u64> = recording.frames_in(found.from, found.to).iter().filter(|frame| !recording.is_deep(frame.frame)).map(|frame| frame.took).collect();
+            let mut took: Vec<u64> = recording.frames_in(found.from, found.to).iter().filter(|frame| recording.steady_stamps(frame.frame).is_some()).map(|frame| frame.took).collect();
             took.sort_unstable();
             if took.is_empty() {
                 continue;
@@ -58,7 +58,7 @@ pub fn compare(recordings: &[Recording], as_json: bool) -> Result<String, String
         contexts
             .iter()
             .map(|context| {
-                let moving: Vec<(&String, &String)> = context.iter().filter(|(key, _)| differing.iter().any(|(differs, _)| differs == *key) && !key.starts_with("profiling.") && !key.starts_with("dev.")).collect();
+                let moving: Vec<(&String, &String)> = context.iter().filter(|(key, _)| differing.iter().any(|(differs, _)| differs == *key) && !key.starts_with("dev.")).collect();
                 match groups.iter().position(|known| *known == moving) {
                     Some(at) => at,
                     None => {

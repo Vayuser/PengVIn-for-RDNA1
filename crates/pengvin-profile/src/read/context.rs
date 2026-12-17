@@ -7,10 +7,13 @@ use super::Recording;
 use super::text::length;
 
 const NAME_CONTEXT: u64 = 16 + pengvin_probe::NAME_CONTEXT as u64;
-const MOVES: [&str; 22] = [
+const MOVES: [&str; 24] = [
     "display.output",
     "display.render_scale",
+    // Recordings from before display.upscaler have this one instead.
     "display.fsr4",
+    "display.upscaler",
+    "display.upscaler_quality",
     "display.frame_generation",
     "display.vsync",
     "display.frame_interval",
@@ -58,6 +61,11 @@ pub fn context(recording: &Recording) -> BTreeMap<String, String> {
     });
     if let Some(settings) = settings {
         flatten("", &settings, &mut out);
+    }
+    if let Some(rows) = recording.table_unsorted("profiling lock")
+        && let Some(&held) = recording.column("profiling lock", &rows, "acquired").first()
+    {
+        out.insert("profiling.gpu_lock".to_owned(), (held != 0).to_string());
     }
     for (key, value) in &recording.meta {
         if key.starts_with("machine.") || ["commit", "driver", "build"].contains(&key.as_str()) {

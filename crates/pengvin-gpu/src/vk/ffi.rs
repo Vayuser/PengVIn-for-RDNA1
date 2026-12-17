@@ -1,5 +1,5 @@
 
-#![allow(non_camel_case_types, non_snake_case, dead_code)]
+#![allow(non_camel_case_types, non_snake_case)]
 
 use std::ffi::{CStr, c_char, c_void};
 
@@ -124,6 +124,7 @@ pub const VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR: VkStructureType = 1
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: VkStructureType = 1_000_059_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: VkStructureType = 1_000_059_001;
 pub const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO: VkStructureType = 1_000_060_000;
+pub const VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO: VkStructureType = 1_000_072_000;
 pub const VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO: VkStructureType = 1_000_072_002;
 pub const VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO: VkStructureType = 1_000_147_000;
 pub const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO: VkStructureType =
@@ -143,6 +144,7 @@ pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT: VkStru
     1_000_238_000;
 pub const VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO: VkStructureType = 1_000_244_001;
 pub const VK_STRUCTURE_TYPE_BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO: VkStructureType = 1_000_257_002;
+pub const VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO: VkStructureType = 1_000_257_003;
 pub const VK_STRUCTURE_TYPE_MEMORY_MAP_INFO: VkStructureType = 1_000_271_000;
 pub const VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO: VkStructureType = 1_000_271_001;
 pub const VK_STRUCTURE_TYPE_MEMORY_BARRIER_2: VkStructureType = 1_000_314_000;
@@ -180,8 +182,6 @@ pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT: VkStruct
     1_000_482_000;
 pub const VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT: VkStructureType = 1_000_482_002;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT: VkStructureType = 1_000_081_001;
-pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT:
-    VkStructureType = 1_000_572_000;
 
 
 pub const VK_PRIMITIVE_TOPOLOGY_RECT_LIST_RADV: u32 = 1_000_999_000;
@@ -218,6 +218,7 @@ pub const VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT: VkFlags = 0x0000_0010;
 pub const VK_MEMORY_PROPERTY_PROTECTED_BIT: VkFlags = 0x0000_0020;
 
 pub const VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT: VkFlags = 0x0000_0002;
+pub const VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT: VkFlags = 0x0000_0004;
 
 pub const VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT: VkFlags = 0x0000_0001;
 pub const VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT: VkFlags = 0x0000_0002;
@@ -357,6 +358,7 @@ pub const VK_COMMAND_POOL_CREATE_TRANSIENT_BIT: VkFlags = 0x0000_0001;
 pub const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: VkFlags = 0x0000_0002;
 pub const VK_COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
 pub const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: VkFlags = 0x0000_0001;
+pub const VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT: VkFlags = 0x0000_0004;
 
 pub const VK_FILTER_NEAREST: u32 = 0;
 pub const VK_FILTER_LINEAR: u32 = 1;
@@ -454,6 +456,7 @@ pub const VK_DYNAMIC_STATE_VIEWPORT: u32 = 0;
 pub const VK_DYNAMIC_STATE_SCISSOR: u32 = 1;
 pub const VK_ATTACHMENT_LOAD_OP_LOAD: u32 = 0;
 pub const VK_ATTACHMENT_LOAD_OP_CLEAR: u32 = 1;
+pub const VK_ATTACHMENT_LOAD_OP_DONT_CARE: u32 = 2;
 pub const VK_ATTACHMENT_STORE_OP_STORE: u32 = 0;
 pub const VK_RESOLVE_MODE_NONE: u32 = 0;
 
@@ -1103,6 +1106,20 @@ pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES
     VkStructureType = 1_000_203_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR: VkStructureType = 1_000_201_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: VkStructureType = 1_000_506_000;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE: VkStructureType =
+    1_000_673_000;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE {
+    pub sType: VkStructureType,
+    pub pNext: *mut c_void,
+    pub shaderMixedFloatDotProductFloat16AccFloat32: VkBool32,
+    pub shaderMixedFloatDotProductFloat16AccFloat16: VkBool32,
+    pub shaderMixedFloatDotProductBFloat16Acc: VkBool32,
+    pub shaderMixedFloatDotProductFloat8AccFloat32: VkBool32,
+}
+
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT: VkStructureType = 1_000_567_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR: VkStructureType =
     1_000_527_000;
@@ -1137,15 +1154,6 @@ pub struct VkPhysicalDeviceMaintenance5FeaturesKHR {
     pub sType: VkStructureType,
     pub pNext: *mut c_void,
     pub maintenance5: VkBool32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT {
-    pub sType: VkStructureType,
-    pub pNext: *mut c_void,
-    pub deviceGeneratedCommands: VkBool32,
-    pub dynamicGeneratedPipelineLayout: VkBool32,
 }
 
 #[repr(C)]
@@ -1249,6 +1257,10 @@ pub struct VkUnifiedMemoryFactsPENGVIN {
 const _: () = assert!(size_of::<VkUnifiedMemoryFactsPENGVIN>() == 64);
 
 pub const VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN: u32 = 3;
+
+/// The title's `PA_SC_AA_MASK` for the draws that follow: bits `16 * pixel ..` are the samples kept for the pixel at
+/// `(x & 1) + 2 * (y & 1)` of each 2x2 quad (patches/mesa.patch, `radv_um.h`).
+pub type PFN_vkCmdSetQuadMaskPENGVIN = unsafe extern "system" fn(VkCommandBuffer, u64);
 
 pub type PFN_vkGetUnifiedMemoryFactsPENGVIN =
     unsafe extern "system" fn(VkDevice, *mut VkUnifiedMemoryFactsPENGVIN) -> VkResult;
@@ -1517,6 +1529,20 @@ pub struct VkExportMemoryAllocateInfo {
     pub sType: VkStructureType,
     pub pNext: *const c_void,
     pub handleTypes: VkFlags,
+}
+
+#[repr(C)]
+pub struct VkExternalMemoryBufferCreateInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub handleTypes: VkFlags,
+}
+
+#[repr(C)]
+pub struct VkMemoryOpaqueCaptureAddressAllocateInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub opaqueCaptureAddress: u64,
 }
 
 #[repr(C)]
@@ -2137,6 +2163,7 @@ pub struct VkCommandBufferBeginInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct VkSemaphoreSubmitInfo {
     pub sType: VkStructureType,
     pub pNext: *const c_void,
@@ -2147,6 +2174,7 @@ pub struct VkSemaphoreSubmitInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct VkCommandBufferSubmitInfo {
     pub sType: VkStructureType,
     pub pNext: *const c_void,
@@ -2155,6 +2183,23 @@ pub struct VkCommandBufferSubmitInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkSubmitInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub waitSemaphoreCount: u32,
+    pub pWaitSemaphores: *const VkSemaphore,
+    pub pWaitDstStageMask: *const VkFlags,
+    pub commandBufferCount: u32,
+    pub pCommandBuffers: *const VkCommandBuffer,
+    pub signalSemaphoreCount: u32,
+    pub pSignalSemaphores: *const VkSemaphore,
+}
+
+const _: () = assert!(size_of::<VkSubmitInfo>() == 72);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct VkSubmitInfo2 {
     pub sType: VkStructureType,
     pub pNext: *const c_void,
@@ -2851,6 +2896,8 @@ pub type PFN_vkCmdCopyBuffer = unsafe extern "system" fn(
     u32,
     *const VkBufferCopy,
 );
+pub type PFN_vkCmdFillBuffer =
+    unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, u32);
 pub type PFN_vkCmdCopyBufferToImage2 =
     unsafe extern "system" fn(VkCommandBuffer, *const VkCopyBufferToImageInfo2);
 pub type PFN_vkCmdCopyImage2 = unsafe extern "system" fn(VkCommandBuffer, *const VkCopyImageInfo2);
@@ -2941,12 +2988,22 @@ pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR: VkStructu
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT: VkStructureType = 1_000_208_000;
 pub const VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT: VkStructureType = 1_000_208_003;
 pub const VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT: VkStructureType = 1_000_208_004;
+pub const VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT: VkStructureType = 1_000_208_001;
+pub const VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT: VkStructureType = 1_000_208_002;
 pub const VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT: VkStructureType = 1_000_208_005;
 pub const VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT: VkStructureType = 1_000_208_006;
 pub const VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT: VkStructureType = 1_000_208_007;
 pub const VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT: VkStructureType = 1_000_208_008;
+pub const VK_STRUCTURE_TYPE_SWAPCHAIN_CALIBRATED_TIMESTAMP_INFO_EXT: VkStructureType = 1_000_208_009;
+pub const VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR: VkStructureType = 1_000_184_000;
+pub const VK_TIME_DOMAIN_DEVICE_KHR: i32 = 0;
+pub const VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR: i32 = 1;
+pub const VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR: i32 = 2;
+pub const VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT: i32 = 1_000_208_000;
+pub const VK_TIME_DOMAIN_SWAPCHAIN_LOCAL_EXT: i32 = 1_000_208_001;
 pub const VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT: VkFlags = 0x0000_0200;
 pub const VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT: VkFlags = 0x0000_0004;
+pub const VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT: VkFlags = 0x0000_0002;
 pub const VK_PAST_PRESENTATION_TIMING_ALLOW_PARTIAL_RESULTS_BIT_EXT: VkFlags = 0x0000_0001;
 pub const VK_PAST_PRESENTATION_TIMING_ALLOW_OUT_OF_ORDER_RESULTS_BIT_EXT: VkFlags = 0x0000_0002;
 
@@ -3048,6 +3105,43 @@ pub type PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR = unsafe extern "system"
 ) -> VkResult;
 pub type PFN_vkSetSwapchainPresentTimingQueueSizeEXT =
     unsafe extern "system" fn(VkDevice, VkSwapchainKHR, u32) -> VkResult;
+#[repr(C)]
+pub struct VkSwapchainTimingPropertiesEXT {
+    pub sType: VkStructureType,
+    pub pNext: *mut c_void,
+    pub refreshDuration: u64,
+    pub refreshInterval: u64,
+}
+pub type PFN_vkGetSwapchainTimingPropertiesEXT =
+    unsafe extern "system" fn(VkDevice, VkSwapchainKHR, *mut VkSwapchainTimingPropertiesEXT, *mut u64) -> VkResult;
+#[repr(C)]
+pub struct VkSwapchainTimeDomainPropertiesEXT {
+    pub sType: VkStructureType,
+    pub pNext: *mut c_void,
+    pub timeDomainCount: u32,
+    pub pTimeDomains: *mut i32,
+    pub pTimeDomainIds: *mut u64,
+}
+pub type PFN_vkGetSwapchainTimeDomainPropertiesEXT =
+    unsafe extern "system" fn(VkDevice, VkSwapchainKHR, *mut VkSwapchainTimeDomainPropertiesEXT, *mut u64) -> VkResult;
+#[repr(C)]
+pub struct VkCalibratedTimestampInfoKHR {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub timeDomain: i32,
+}
+#[repr(C)]
+pub struct VkSwapchainCalibratedTimestampInfoEXT {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub swapchain: VkSwapchainKHR,
+    pub presentStage: VkFlags,
+    pub timeDomainId: u64,
+}
+pub type PFN_vkGetCalibratedTimestampsKHR =
+    unsafe extern "system" fn(VkDevice, u32, *const VkCalibratedTimestampInfoKHR, *mut u64, *mut u64) -> VkResult;
+pub type PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR =
+    unsafe extern "system" fn(VkPhysicalDevice, *mut u32, *mut i32) -> VkResult;
 pub type PFN_vkGetPastPresentationTimingEXT = unsafe extern "system" fn(
     VkDevice,
     *const VkPastPresentationTimingInfoEXT,
@@ -3056,8 +3150,7 @@ pub type PFN_vkGetPastPresentationTimingEXT = unsafe extern "system" fn(
 
 
 pub struct VulkanLibrary {
-    #[allow(dead_code)]
-    handle: *mut c_void,
+    _handle: *mut c_void,
     pub get_instance_proc_addr: PFN_vkGetInstanceProcAddr,
 }
 
@@ -3087,7 +3180,7 @@ impl VulkanLibrary {
             let get_instance_proc_addr: PFN_vkGetInstanceProcAddr =
                 unsafe { std::mem::transmute_copy(&sym) };
             Ok(Self {
-                handle,
+                _handle: handle,
                 get_instance_proc_addr,
             })
         }
@@ -3165,6 +3258,7 @@ pub struct VkInstanceFns {
     pub get_physical_device_surface_formats_khr: Option<PFN_vkGetPhysicalDeviceSurfaceFormatsKHR>,
     pub get_physical_device_surface_present_modes_khr:
         Option<PFN_vkGetPhysicalDeviceSurfacePresentModesKHR>,
+    pub get_physical_device_calibrateable_time_domains_khr: Option<PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR>,
 }
 
 impl VkInstanceFns {
@@ -3214,6 +3308,8 @@ impl VkInstanceFns {
             get_physical_device_surface_present_modes_khr: opt!(
                 c"vkGetPhysicalDeviceSurfacePresentModesKHR"
             ),
+            get_physical_device_calibrateable_time_domains_khr: opt!(c"vkGetPhysicalDeviceCalibrateableTimeDomainsKHR")
+                .or_else(|| opt!(c"vkGetPhysicalDeviceCalibrateableTimeDomainsEXT")),
         })
     }
 }
@@ -3304,6 +3400,7 @@ pub struct VkDeviceFns {
     pub cmd_clear_color_image: PFN_vkCmdClearColorImage,
     pub cmd_copy_image_to_buffer2: PFN_vkCmdCopyImageToBuffer2,
     pub cmd_copy_buffer: PFN_vkCmdCopyBuffer,
+    pub cmd_fill_buffer: PFN_vkCmdFillBuffer,
     pub cmd_copy_buffer_to_image2: PFN_vkCmdCopyBufferToImage2,
     pub cmd_copy_image2: PFN_vkCmdCopyImage2,
     pub cmd_update_buffer: PFN_vkCmdUpdateBuffer,
@@ -3311,6 +3408,7 @@ pub struct VkDeviceFns {
     pub create_query_pool: PFN_vkCreateQueryPool,
     pub destroy_query_pool: PFN_vkDestroyQueryPool,
     pub cmd_reset_query_pool: PFN_vkCmdResetQueryPool,
+    pub reset_query_pool: Option<PFN_vkResetQueryPool>,
     pub cmd_write_timestamp2: PFN_vkCmdWriteTimestamp2,
     pub cmd_copy_query_pool_results: PFN_vkCmdCopyQueryPoolResults,
     pub get_query_pool_results: PFN_vkGetQueryPoolResults,
@@ -3342,6 +3440,9 @@ pub struct VkDeviceFns {
     pub wait_for_present_khr: Option<PFN_vkWaitForPresentKHR>,
     pub set_swapchain_present_timing_queue_size_ext: Option<PFN_vkSetSwapchainPresentTimingQueueSizeEXT>,
     pub get_past_presentation_timing_ext: Option<PFN_vkGetPastPresentationTimingEXT>,
+    pub get_swapchain_timing_properties_ext: Option<PFN_vkGetSwapchainTimingPropertiesEXT>,
+    pub get_swapchain_time_domain_properties_ext: Option<PFN_vkGetSwapchainTimeDomainPropertiesEXT>,
+    pub get_calibrated_timestamps_khr: Option<PFN_vkGetCalibratedTimestampsKHR>,
     pub set_hdr_metadata_ext: Option<PFN_vkSetHdrMetadataEXT>,
     pub anti_lag_update_amd: Option<PFN_vkAntiLagUpdateAMD>,
 }
@@ -3359,7 +3460,7 @@ impl VkDeviceFns {
                 unsafe { load_device_fn(get_proc, device, $name) }
             };
         }
-        Ok(Self {
+        let mut loaded = Self {
             destroy_device: req!(c"vkDestroyDevice"),
             device_wait_idle: req!(c"vkDeviceWaitIdle"),
             get_device_queue: req!(c"vkGetDeviceQueue"),
@@ -3445,6 +3546,7 @@ impl VkDeviceFns {
             cmd_clear_color_image: req!(c"vkCmdClearColorImage"),
             cmd_copy_image_to_buffer2: req!(c"vkCmdCopyImageToBuffer2"),
             cmd_copy_buffer: req!(c"vkCmdCopyBuffer"),
+            cmd_fill_buffer: req!(c"vkCmdFillBuffer"),
             cmd_copy_buffer_to_image2: req!(c"vkCmdCopyBufferToImage2"),
             cmd_copy_image2: req!(c"vkCmdCopyImage2"),
             cmd_update_buffer: req!(c"vkCmdUpdateBuffer"),
@@ -3452,6 +3554,7 @@ impl VkDeviceFns {
             create_query_pool: req!(c"vkCreateQueryPool"),
             destroy_query_pool: req!(c"vkDestroyQueryPool"),
             cmd_reset_query_pool: req!(c"vkCmdResetQueryPool"),
+            reset_query_pool: opt!(c"vkResetQueryPool"),
             cmd_write_timestamp2: req!(c"vkCmdWriteTimestamp2"),
             cmd_copy_query_pool_results: req!(c"vkCmdCopyQueryPoolResults"),
             get_query_pool_results: req!(c"vkGetQueryPoolResults"),
@@ -3488,9 +3591,15 @@ impl VkDeviceFns {
             wait_for_present_khr: opt!(c"vkWaitForPresentKHR"),
             set_swapchain_present_timing_queue_size_ext: opt!(c"vkSetSwapchainPresentTimingQueueSizeEXT"),
             get_past_presentation_timing_ext: opt!(c"vkGetPastPresentationTimingEXT"),
+            get_swapchain_timing_properties_ext: opt!(c"vkGetSwapchainTimingPropertiesEXT"),
+            get_swapchain_time_domain_properties_ext: opt!(c"vkGetSwapchainTimeDomainPropertiesEXT"),
+            get_calibrated_timestamps_khr: opt!(c"vkGetCalibratedTimestampsKHR")
+                .or_else(|| opt!(c"vkGetCalibratedTimestampsEXT")),
             set_hdr_metadata_ext: opt!(c"vkSetHdrMetadataEXT"),
             anti_lag_update_amd: opt!(c"vkAntiLagUpdateAMD"),
-        })
+        };
+        crate::footprint::intercept(&mut loaded);
+        Ok(loaded)
     }
 }
 
@@ -3561,6 +3670,8 @@ pub type PFN_vkDestroyQueryPool =
     unsafe extern "system" fn(VkDevice, VkQueryPool, *const c_void);
 pub type PFN_vkCmdResetQueryPool =
     unsafe extern "system" fn(VkCommandBuffer, VkQueryPool, u32, u32);
+pub type PFN_vkResetQueryPool =
+    unsafe extern "system" fn(VkDevice, VkQueryPool, u32, u32);
 pub type PFN_vkCmdWriteTimestamp2 =
     unsafe extern "system" fn(VkCommandBuffer, VkFlags64, VkQueryPool, u32);
 pub type PFN_vkCmdCopyQueryPoolResults = unsafe extern "system" fn(

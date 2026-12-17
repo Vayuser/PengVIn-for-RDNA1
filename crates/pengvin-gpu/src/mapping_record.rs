@@ -162,6 +162,11 @@ fn maybe_log_window_at(tally: &Tally, last_ms: &AtomicU64, now_ms: u64, left_out
 }
 
 fn tick_at(tally: &Tally, last_ms: &AtomicU64, now_ms: u64, left_out: impl FnOnce() -> [u64; 3]) -> Option<Counts> {
+    if !pengvin_probe::ON {
+        let started = last_ms.compare_exchange(UNSTARTED, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+        let window_ms = if started { 0 } else { claim_window(last_ms, now_ms)? };
+        return Some(Counts { window_ms, ..Counts::default() });
+    }
     if last_ms.compare_exchange(UNSTARTED, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
         let before = tally.take(left_out());
         tally.frame();
@@ -196,5 +201,8 @@ fn counted(tally: &Tally, kind: Kind, ranges: impl IntoIterator<Item = Range>) {
 }
 
 pub fn asked(kind: Kind, ranges: impl IntoIterator<Item = Range>) {
+    if !pengvin_probe::ON {
+        return;
+    }
     counted(&TALLY, kind, ranges);
 }

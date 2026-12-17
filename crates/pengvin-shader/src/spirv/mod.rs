@@ -3,8 +3,12 @@ mod cfg;
 pub use cfg::BarrierPaths;
 mod addresses;
 mod check;
+mod dead_code;
+mod dead_stores;
+mod exact;
 mod execflow;
 mod float_mode;
+mod fp_clean;
 pub use float_mode::{FloatModeRoute, unsupported_float_mode};
 mod harness;
 mod image;
@@ -181,7 +185,34 @@ pub fn pixel_link_wanted(cntl: &[u32], in_control: u32, splits: &[(u8, u8)]) -> 
 }
 
 pub fn pixel_splits(code: &[u8], cntl: &[u32], in_control: u32, opts: &ShaderOptions) -> Vec<(u8, u8)> {
-    psin::splits_wanted(code, cntl, in_control, opts)
+    psin::splits_wanted(cfg::Cfg::build(code, opts.wave64, 0), cntl, in_control, opts)
+}
+
+pub fn checked_pixel_splits(
+    code: &[u8],
+    cntl: &[u32],
+    in_control: u32,
+    opts: &ShaderOptions,
+) -> Result<Vec<(u8, u8)>, crate::ShaderError> {
+    let inputs = crate::native::checked_interpolation(code, cntl, in_control, opts.wave64)?;
+    if !psin::may_split(&inputs, opts.ps_input_addr) {
+        return Ok(Vec::new());
+    }
+    let cfg = cfg::Cfg::from_decoded(inputs.instructions, code.len(), opts.wave64, 0);
+    Ok(psin::splits_wanted(cfg, cntl, in_control, opts))
+}
+
+pub fn pixel_reads(code: &[u8], opts: &ShaderOptions) -> Option<[u64; 4]> {
+    psin::reads(code, opts).map(|(mask, _)| mask)
+}
+
+/// A location mask alone cannot distinguish flat reads from interpolated ones.
+pub fn rect_interpolates_all(code: &[u8], opts: &ShaderOptions) -> bool {
+    psin::reads(code, opts).is_some_and(|(_, interpolated_only)| interpolated_only)
+}
+
+pub fn written_outputs(code: &[u8], opts: &ShaderOptions) -> Option<[u64; 4]> {
+    lower::written_locations(code, opts)
 }
 
 pub fn program_id(code: &[u8]) -> u32 {
@@ -196,6 +227,25 @@ impl std::hash::Hash for HashedVertexExtents {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         if self.0 {
             state.write(b"pengvin-ia-exact-byte-extents-v1");
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HashedPixelReads(pub Option<[u64; 4]>);
+
+impl std::hash::Hash for HashedPixelReads {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if let Some(reads) = self.0 {
+            if reads == [reads[0]; 4] {
+                state.write(b"pengvin-pixel-reads-v1");
+                state.write(&reads[0].to_le_bytes());
+            } else {
+                state.write(b"pengvin-pixel-channels-v1");
+                for mask in reads {
+                    state.write(&mask.to_le_bytes());
+                }
+            }
         }
     }
 }
@@ -253,14 +303,18 @@ pub struct ShaderOptions {
     pub ps_shader_mask: u32,
     pub ps_z_format: u32,
     pub db_shader_control: u32,
-    pub ps_quad_mask: bool,
     pub ps_baryc_cntl: u32,
     pub ps_per_sample: bool,
+    /// The pipeline blends with a second source (D3D12 `SRC1_*` factors): export 1 is that source,
+    /// declared at Location 0 Index 1 as Vulkan dual-source blending reads it, not at Location 1.
+    pub ps_dual_source: bool,
     pub vs_clip_cntl: u32,
     pub vs_pos_format: u32,
     pub mesh_max_vertices: u32,
     pub mesh_max_primitives: u32,
     pub mesh_topology: MeshTopology,
+    pub mesh_statistics: bool,
+    pub mesh_rows: bool,
     pub ngg_es_verts: u32,
     pub payload_bytes: u32,
     pub dispatch_threads: bool,
@@ -314,14 +368,16 @@ impl std::hash::Hash for ShaderOptions {
             ps_shader_mask,
             ps_z_format,
             db_shader_control,
-            ps_quad_mask,
             ps_baryc_cntl,
             ps_per_sample,
+            ps_dual_source,
             vs_clip_cntl,
             vs_pos_format,
             mesh_max_vertices,
             mesh_max_primitives,
             mesh_topology,
+            mesh_statistics,
+            mesh_rows,
             ngg_es_verts,
             payload_bytes,
             dispatch_threads,
@@ -395,7 +451,9 @@ impl std::hash::Hash for ShaderOptions {
         std::hash::Hash::hash(ps_shader_mask, state);
         std::hash::Hash::hash(ps_z_format, state);
         std::hash::Hash::hash(db_shader_control, state);
-        std::hash::Hash::hash(ps_quad_mask, state);
+        // The slot of the quad-mask variant's flag (deleted by #1795 D35), so that every key on a host
+        // that sets the mask on the card is the one its unmasked translation had.
+        std::hash::Hash::hash(&false, state);
         std::hash::Hash::hash(ps_baryc_cntl, state);
         std::hash::Hash::hash(ps_per_sample, state);
         std::hash::Hash::hash(vs_clip_cntl, state);
@@ -403,6 +461,12 @@ impl std::hash::Hash for ShaderOptions {
         std::hash::Hash::hash(mesh_max_vertices, state);
         std::hash::Hash::hash(mesh_max_primitives, state);
         std::hash::Hash::hash(mesh_topology, state);
+        if *mesh_rows {
+            state.write(b"pengvin-mesh-grid-v2");
+        }
+        if *mesh_statistics {
+            state.write(b"pengvin-mesh-statistics-v1");
+        }
         std::hash::Hash::hash(ngg_es_verts, state);
         std::hash::Hash::hash(payload_bytes, state);
         std::hash::Hash::hash(dispatch_threads, state);
@@ -427,6 +491,7 @@ impl std::hash::Hash for ShaderOptions {
         std::hash::Hash::hash(card_check_takes, state);
         std::hash::Hash::hash(vertex_buffer_extents, state);
         std::hash::Hash::hash(table_cbvs, state);
+        std::hash::Hash::hash(pixel_reads, state);
         target.hash_seams(state);
         target.hash_extra_facts(state);
         target.hash_nvidia_shapes(state);
@@ -472,14 +537,16 @@ impl Default for ShaderOptions {
             ps_shader_mask: 0,
             ps_z_format: 0,
             db_shader_control: 0,
-            ps_quad_mask: false,
             ps_baryc_cntl: 0,
             ps_per_sample: false,
+            ps_dual_source: false,
             vs_clip_cntl: 0,
             vs_pos_format: 0,
             mesh_max_vertices: 256,
             mesh_max_primitives: 256,
             mesh_topology: MeshTopology::Triangles,
+            mesh_statistics: false,
+            mesh_rows: false,
             ngg_es_verts: 0,
             payload_bytes: 0,
             dispatch_threads: false,
@@ -672,6 +739,26 @@ pub(crate) fn every_lane_on_host(options: &ShaderOptions) -> bool {
         }
 }
 
+pub fn mesh_grid_supported(code: &[u8], opts: &ShaderOptions) -> bool {
+    if opts.stage != ShaderStage::Mesh || !opts.wave64 || opts.target.gfx != HostGfx::Gfx12
+        || !opts.target.native_lanes() || opts.target.uniform_mesh_outputs || opts.target.nvidia_shapes
+        || opts.mesh_statistics || opts.harness.is_some() || opts.probe.is_some()
+        || opts.ngg_es_verts == 0 || opts.payload_bytes != 0 || opts.user_sgpr_base != 0
+        || !(10..=17).contains(&opts.user_sgpr_count)
+    {
+        return false;
+    }
+    let Ok((cfg, _)) = lifted(code, opts) else { return false };
+    if cfg.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
+            || matches!(i.fields(true), crate::gfx10::Fields::Ds { gds: true, .. })
+    }) {
+        return false;
+    }
+    let cfg::CfgPlan::Structured(cfg::Region::Seq(seq)) = cfg.plan() else { return false };
+    matches!(task::mesh_plan(&cfg, &seq, opts).and_then(|p| p.counts), Some(exact::Counts::Exact(_)))
+}
+
 pub fn translate_gfx10_to_spirv(
     code: &[u8],
     options: &ShaderOptions,
@@ -687,6 +774,12 @@ pub fn translate_gfx10_to_spirv(
 
 fn lifted(code: &[u8], options: &ShaderOptions) -> Result<(cfg::Cfg, rayquery::Plan), SpirvError> {
     let mut cfg = cfg::Cfg::build(code, options.wave64, options.vgprs)?;
+    if let Some(variants) = &options.variants {
+        if options.wave64 || options.stage != ShaderStage::Compute {
+            return Err(SpirvError::Lowering("merged programs are wave32 compute only".into()));
+        }
+        cfg.guard_variants(variants)?;
+    }
     float_mode::refuse(code, &cfg)?;
     if options.target.wave64 == Wave64::Paired
         && options.wave64
@@ -715,6 +808,9 @@ fn lifted(code: &[u8], options: &ShaderOptions) -> Result<(cfg::Cfg, rayquery::P
                 rq.unrewritten_hit_loads.len(),
                 program_id(code),
             )));
+        }
+        if rq.is_active() && options.variants.is_some() {
+            return Err(SpirvError::Lowering("merged programs make no ray queries".into()));
         }
         if rq.is_active() {
             rq.apply_to_cfg(&mut cfg, options.wave64);
@@ -1018,7 +1114,8 @@ pub fn tsharp_reads(code: &[u8], wave64: bool) -> Result<Vec<(usize, usize, u8, 
     };
     let cfg = cfg::Cfg::build(code, wave64, 0)?;
     let n = cfg.blocks.len();
-    let step = |held: &mut Held, inst: &crate::gfx10::Instruction, mut seen: Option<&mut dyn FnMut(Word, &Operand, &crate::gfx10::Instruction, bool)>| {
+    type Seen<'a> = dyn FnMut(Word, &Operand, &crate::gfx10::Instruction, bool) + 'a;
+    let step = |held: &mut Held, inst: &crate::gfx10::Instruction, mut seen: Option<&mut Seen<'_>>| {
         let name = inst.name().unwrap_or("");
         let fields = inst.fields(wave64);
         if let Fields::Image { rsrc: rsrc @ Operand::Scalar { code, .. }, .. } = &fields {
@@ -1147,9 +1244,9 @@ pub fn tsharp_reads(code: &[u8], wave64: bool) -> Result<Vec<(usize, usize, u8, 
         }
         let mut starts: BTreeMap<usize, BTreeSet<(u8, u8)>> = BTreeMap::new();
         let mut candidates: Vec<(Word, usize, String)> = Vec::new();
-        for b in 0..n {
+        for (b, block) in cfg.blocks.iter().enumerate() {
             let mut held = into(b, &outs);
-            for inst in &cfg.blocks[b].insts {
+            for inst in &block.insts {
                 step(
                     &mut held,
                     inst,

@@ -1,6 +1,6 @@
 use pengvin_formats::texture::{Desc, Dimension, Layout, Pipes, Swizzle};
 
-use super::compose::{Composer, Plane};
+use super::compose::{Composer, Output, Plane, Space};
 use super::context::VkContext;
 use super::ffi::*;
 use super::image::{NativeImage, NativeImageDesc, dxgi_format_info};
@@ -337,7 +337,7 @@ fn gpu_retile_multi_mip_2d_bit_exact() {
             )
             .expect("create rb");
 
-        let all_mips: Vec<u32> = (0..mips).collect();
+        let all_mips: Vec<(u32, u32)> = (0..mips).map(|mip| (mip, mip)).collect();
         ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
             cmd_transition_image(
                 ctx,
@@ -508,7 +508,7 @@ fn compose_attachment_view(ctx: &VkContext, image: &NativeImage) -> VkImageView 
 fn present_compose_rgba_to_bgra() {
     let ctx = VkContext::global().expect("VkContext::global");
     let retiler = GpuRetiler::new(ctx).expect("GpuRetiler::new");
-    let composer = Composer::new(ctx, VK_FORMAT_B8G8R8A8_UNORM).expect("Composer::new");
+    let composer = Composer::new(ctx, VK_FORMAT_B8G8R8A8_UNORM, Output::Sdr).expect("Composer::new");
 
     let w = 16u32;
     let h = 16u32;
@@ -568,7 +568,7 @@ fn present_compose_rgba_to_bgra() {
             cmd,
             &[Plane {
                 image: &src_img,
-                color_space: super::compose::SDR_COLOR_SPACE,
+                space: Space::Srgb,
                 source: None,
                 placement: None,
                 key: None,
@@ -741,25 +741,14 @@ fn upload_hdr_test_image(
                 u64::from(overlay_extent.width * overlay_extent.height * 4),
             ),
         )?;
-        let composition = composer.prepare_hdr10(
-            &[
-                Plane {
-                    image: &overlay,
-                    source: None,
-                    placement: None,
-                    color_space: 0,
-                    key: None,
-                },
-                Plane {
-                    image: &scene,
-                    source: None,
-                    placement: None,
-                    color_space: super::compose::HDR10_PQ_COLOR_SPACE,
-                    key: None,
-                },
-            ],
-            overlay_extent,
-        )?;
+        // PresentX can give the HUD first. Resolve it exactly as the presenter does.
+        let mut planes = [
+            Plane { image: &overlay, source: None, placement: None, space: Space::Srgb, key: None },
+            Plane { image: &scene, source: None, placement: None, space: Space::Pq, key: None },
+        ];
+        super::compose::scene_first(&mut planes);
+        assert_eq!(planes.last().unwrap().space, Space::Srgb);
+        let composition = composer.prepare_hdr10(&planes, overlay_extent)?;
         composer.record_prepared_hdr10(cmd, &composition, target.image, target_view, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         let region = VkBufferImageCopy2 {
             sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
@@ -822,7 +811,7 @@ fn present_compose_hdr10_sdr_overlay_and_linear_resampling() {
     let ctx = VkContext::global().expect("VkContext::global");
     let retiler = GpuRetiler::new(ctx).expect("GpuRetiler::new");
     let composer =
-        Composer::new_hdr10(ctx, VK_FORMAT_A2B10G10R10_UNORM_PACK32).expect("Composer::new_hdr10");
+        Composer::new(ctx, VK_FORMAT_A2B10G10R10_UNORM_PACK32, Output::Hdr10).expect("Composer::new");
 
     let scene_code = pq_encode_code(100.0);
     let scene_pixels: Vec<_> = (0..4)
@@ -905,18 +894,26 @@ fn present_compose_hdr10_sdr_overlay_and_linear_resampling() {
 
 #[test]
 fn compose_shaders_valid() {
-    use super::compose::{FILTERS, fragment_spirv, vertex_spirv};
+    use super::compose::{FILTERS, Filter, Transfer, fragment_spirv, vertex_spirv};
     let mut all = vec![("vertex".to_string(), vertex_spirv())];
-    for srgb_view in [false, true] {
-        for over in [false, true] {
-            for (k, filter) in FILTERS.iter().enumerate() {
-                all.push((
-                    format!("fragment srgb={srgb_view} over={over} filter={k}"),
-                    fragment_spirv(srgb_view, over, *filter),
-                ));
+    // Every variant a composer builds: the HDR grid's transfers with area filters only, sRGB views and
+    // premultiplied planes only of SDR planes, and the grid's PQ encode alone.
+    let transfers = [Transfer::Sdr, Transfer::PqToSdr, Transfer::LinearizeSdr, Transfer::DecodePq];
+    for transfer in transfers {
+        let sdr_plane = matches!(transfer, Transfer::Sdr | Transfer::LinearizeSdr);
+        let grid = matches!(transfer, Transfer::LinearizeSdr | Transfer::DecodePq);
+        for srgb_view in [false, true].into_iter().filter(|&v| sdr_plane || !v) {
+            for over in [false, true] {
+                for (k, filter) in FILTERS.iter().enumerate().skip(usize::from(grid)) {
+                    all.push((
+                        format!("fragment {transfer:?} srgb={srgb_view} over={over} filter={k}"),
+                        fragment_spirv(srgb_view, over, *filter, transfer),
+                    ));
+                }
             }
         }
     }
+    all.push(("fragment EncodePq".to_string(), fragment_spirv(false, false, Filter::Bilinear, Transfer::EncodePq)));
     for (name, words) in &all {
         assert_eq!(words[0], 0x0723_0203, "{name}: SPIR-V magic");
     }
@@ -986,7 +983,7 @@ fn an_alias_gets_its_views_on_the_image_the_store_picks() {
             unsafe { (ctx.dev.destroy_image_view)(ctx.device, view, std::ptr::null()) };
         }
     };
-    let pairs: [(NativeImageDesc, NativeImageDesc, bool, &[(u32, bool)]); 13] = [
+    let pairs: [(NativeImageDesc, NativeImageDesc, bool, &[(u32, bool)]); 14] = [
         (tex(10, true, false), tex(10, false, false), false, &[]),
         (tex(10, true, false), tex(10, false, true), true, &[]),
         (tex(10, true, false), tex(12, false, false), true, &[]),
@@ -997,6 +994,7 @@ fn an_alias_gets_its_views_on_the_image_the_store_picks() {
         (tex(28, true, false), tex(27, false, false), false, &[(30, false)]),
         (tex(27, true, false), tex(30, false, false), false, &[]),
         (tex(27, true, false), tex(27, false, false), false, &[(30, true)]),
+        (tex(41, true, true), tex(42, false, true), false, &[(43, false)]),
         (tex(10, false, false), tex(10, true, false), true, &[]),
         (tex(10, false, false), tex(12, false, true), false, &[]),
         (msaa(10, true, false), msaa(10, true, true), false, &[]),

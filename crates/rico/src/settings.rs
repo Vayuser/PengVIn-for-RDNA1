@@ -93,6 +93,22 @@ pub struct DeepBinds {
 }
 
 impl DeepBinds {
+    pub fn actions(&self) -> String {
+        let mut text = String::new();
+        for (key, actions) in self.spec.split(';').filter_map(|entry| entry.split_once('=')) {
+            for action in actions.split(',').map(str::trim).filter(|name| !name.is_empty()) {
+                if !action.starts_with("INPUT_") && !action.starts_with("0x") {
+                    text.push_str("INPUT_");
+                }
+                text.push_str(action);
+                text.push_str(" = ");
+                text.push_str(key.trim());
+                text.push('\n');
+            }
+        }
+        text
+    }
+
     pub fn parse(spec: &str) -> Result<Self, String> {
         let keys = crate::keyboard_events::parse_deep_binds(spec)?;
         Ok(Self {
@@ -128,18 +144,31 @@ pengvin_core::bounded!(
 
 pengvin_core::section! {
     pub struct Rico / RicoLayer {
+        #[help = "Logs the input actions each screen reads. Pause lists them, Scroll Lock watches them, Insert watches the camera for 3 s."]
         pub listen: bool = false,
+        #[help = "In play, the arrow keys press the d-pad instead of acting as keys. Menus are unchanged."]
         pub arrows_dpad: bool = true,
+        #[help = "Milliseconds keyboard steering takes from 28% to full lock; 0 is off. With a ramp, steering stays near its first steps."]
         pub steer_ramp_ms: SteerRamp = SteerRamp::default(),
+        #[help = "While the mouse steers a wheel, the map, a minigame or the Alt view, the title is told the controller is in use."]
         pub mouse_device: bool = true,
+        #[help = "In a vehicle, the camera stays where the mouse left it for a moment before the vehicle camera recentres it."]
         pub vehicle_hold: bool = true,
+        #[help = "Button prompts switch between key caps and controller pictures to match the device used last."]
         pub live_prompts: bool = true,
+        #[help = "Key-cap art in button prompts. Off, or when drawing it fails, shows plain key caps."]
         pub icon_art: bool = true,
+        #[help = "Keyboard key caps in place of controller buttons in on-screen prompts (the retail build only)."]
         pub key_prompts: bool = true,
+        #[help = "In menus, moving the mouse steps the selection like d-pad presses. Always on when Keyboard and mouse is off."]
         pub menu_mouse_step: bool = false,
+        #[help = "A pointer over the weapon wheel picks the slot under it. Off: the mouse moves a stick instead."]
         pub wheel_pointer: bool = true,
+        #[help = "The weapon wheel's centre from the window's, as [x, y] in window heights (y down), each within 0.2. Needs wheel_pointer."]
         pub wheel_offset: WheelOffset = WheelOffset::default(),
+        #[help = "Room around each weapon wheel slot that still picks it, in window heights (0 to under 0.2). Needs wheel_pointer."]
         pub wheel_margin: WheelMargin = WheelMargin::default(),
+        #[help = "Mouse counts that move the wheel pointer one window height (above 50), until the real pointer shows. Needs wheel_pointer."]
         pub wheel_speed: WheelSpeed = WheelSpeed::default(),
     }
 }

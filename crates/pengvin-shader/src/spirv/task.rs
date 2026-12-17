@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
-use crate::gfx10::Instruction;
+use crate::gfx10::{Encoding, Fields, Instruction, Operand};
 
 use super::builder::SpirvBuilder;
-use super::cfg::Cfg;
+use super::cfg::{Cfg, Region};
 use super::ops::*;
 use super::pcrel::{self, CodeReads, Root};
 use super::{ShaderOptions, ShaderStage, SpirvError};
@@ -163,6 +163,8 @@ pub(crate) fn analyze(cfg: &Cfg, code: &[u8], opts: &ShaderOptions) -> Result<Pl
 
 #[derive(Debug, Default)]
 pub(crate) struct Vars {
+    pub meshlet: Option<super::exact::Meshlet>,
+    pub triangle: Option<super::exact::TriangleLoad>,
     payload: Option<u32>,
     shared: Option<u32>,
     launch: Option<u32>,
@@ -174,6 +176,8 @@ pub(crate) struct Vars {
 impl Vars {
     pub fn new(opts: &ShaderOptions) -> Self {
         Self {
+            meshlet: None,
+            triangle: None,
             payload: None,
             shared: None,
             launch: None,
@@ -465,4 +469,317 @@ impl Vars {
         let hidden = self.payload_element(b, at);
         b.load(u32_ty, hidden)
     }
+}
+
+fn exec_move(inst: &Instruction, source: u8) -> bool {
+    let Fields::Sop {
+        dst: Some(Operand::Scalar { code: 126, .. }),
+        src,
+        ..
+    } = inst.fields(true)
+    else {
+        return false;
+    };
+    inst.name() == Some("s_mov_b64") && src == [Operand::Const(source)]
+}
+
+fn zero_addr(inst: &Instruction) -> Option<Operand> {
+    let Fields::Valu(v) = inst.fields(true) else {
+        return None;
+    };
+    (inst.name()? == "v_mov_b32"
+        && inst.encoding == Encoding::Vop1
+        && inst.words.len() == 1
+        && v.src == [Operand::Const(128)])
+    .then_some(v.dst?)
+}
+
+fn group_broadcast<'a>(cfg: &'a Cfg, item: &Region) -> Option<&'a [Instruction]> {
+    let Region::If {
+        header: 0,
+        cond_op: "s_cbranch_scc1",
+        then_body,
+        else_body: Some(other),
+    } = item
+    else {
+        return None;
+    };
+    let (Region::Block(r), Region::Block(w)) = (&**then_body, &**other) else {
+        return None;
+    };
+    let mut header = cfg.blocks[0]
+        .insts
+        .iter()
+        .filter(|i| !matches!(i.name(), Some("v_nop" | "s_inst_prefetch")));
+    if !exec_move(header.next()?, 129) {
+        return None;
+    }
+    let mut test = header.next()?;
+    if test.name()? == "s_mov_b64"
+        && matches!(
+            test.fields(true),
+            Fields::Sop {
+                dst: Some(Operand::Scalar { code: 4..=104, .. }),
+                ..
+            }
+        )
+    {
+        test = header.next()?;
+    }
+    let Fields::Sop {
+        dst: Some(Operand::Scalar { code: 0..=105, .. }),
+        src,
+        ..
+    } = test.fields(true)
+    else {
+        return None;
+    };
+    if header.next().is_some()
+        || test.name()? != "s_and_b32"
+        || !matches!(
+            src.as_slice(),
+            [
+                Operand::Scalar { code: 3, .. },
+                Operand::Literal(0x0f000000)
+            ]
+        )
+    {
+        return None;
+    }
+    let writer = cfg.blocks[*w].insts.as_slice();
+    let [shift, zero, store, wait, release] = writer else {
+        return None;
+    };
+    let [acquire, addr, load] = cfg.blocks[*r].insts.as_slice() else {
+        return None;
+    };
+    let id = Operand::Vector { reg: 5, dwords: 1 };
+    let base = zero_addr(zero)?;
+    let Fields::Ds {
+        addr: Some(write_addr),
+        data,
+        offset0: 8,
+        offset1: 0,
+        gds: false,
+        ..
+    } = store.fields(true)
+    else {
+        return None;
+    };
+    let Fields::Ds {
+        addr: Some(read_addr),
+        dst: Some(dst),
+        offset0: 8,
+        offset1: 0,
+        gds: false,
+        ..
+    } = load.fields(true)
+    else {
+        return None;
+    };
+    if write_addr != base
+        || read_addr != base
+        || data != [id]
+        || dst != id
+        || base == id
+        || zero_addr(addr)? != base
+        || shift.name()? != "v_lshrrev_b32"
+        || shift.encoding != Encoding::Vop2
+        || shift.words.len() != 1
+        || !matches!(shift.fields(true), Fields::Valu(v) if v.dst == Some(id) && v.src == [Operand::Const(135), id])
+        || wait.name()? != "s_waitcnt_depctr"
+        || release.name()? != "s_barrier"
+        || acquire.name()? != "s_barrier"
+        || store.name()? != "ds_write_b32"
+        || load.name()? != "ds_read_b32"
+    {
+        return None;
+    }
+    for block in &cfg.blocks {
+        if block.id == *w || block.id == *r {
+            continue;
+        }
+        let mut known_zero = None;
+        for inst in &block.insts {
+            let op = inst.name()?;
+            if op.contains("store")
+                || op.contains("atomic")
+                || op.contains("movrel")
+                || op.contains("gpr_idx")
+            {
+                return None;
+            }
+            match inst.encoding {
+                Encoding::Ds => {
+                    let Fields::Ds {
+                        addr: Some(a),
+                        dst,
+                        offset0: 0 | 4,
+                        offset1: 0,
+                        gds: false,
+                        ..
+                    } = inst.fields(true)
+                    else {
+                        return None;
+                    };
+                    if op == "ds_write_b32" {
+                        continue;
+                    }
+                    if op != "ds_read_b32" || Some(a) != known_zero {
+                        return None;
+                    }
+                    if dst == known_zero {
+                        known_zero = None;
+                    }
+                    continue;
+                }
+                Encoding::Flat => return None,
+                Encoding::Mubuf | Encoding::Mtbuf | Encoding::Global
+                    if matches!(
+                        inst.fields(true),
+                        Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. }
+                    ) =>
+                {
+                    return None;
+                }
+                _ => (),
+            }
+            if matches!(
+                inst.encoding,
+                Encoding::Vop1 | Encoding::Vop2 | Encoding::Vop3 | Encoding::Vop3p | Encoding::Vopc
+            ) && matches!(inst.fields(true), Fields::Valu(v) if v.src.contains(&Operand::Const(254)))
+            {
+                return None;
+            }
+            known_zero = if op == "v_mov_b32" {
+                zero_addr(inst)
+            } else {
+                None
+            };
+        }
+    }
+    Some(&writer[..2])
+}
+
+pub(crate) struct MeshPlan<'a> {
+    pub counts: Option<super::exact::Counts>,
+    pub group: Option<&'a [Instruction]>,
+    pub exports: [ExportGuard<'a>; 2],
+}
+
+pub(crate) fn mesh_plan<'a>(
+    cfg: &'a Cfg,
+    items: &[Region],
+    opts: &ShaderOptions,
+) -> Option<MeshPlan<'a>> {
+    if cfg.uses_dynamic_vgprs
+        || opts.vgprs != 0 && cfg.max_vgpr > opts.vgprs
+        || opts.workgroup_size != [128, 1, 1]
+        || opts.lds_bytes.min(opts.target.lds_limits.mesh) < 12
+    {
+        return None;
+    }
+    let group = group_broadcast(cfg, items.first()?);
+    let exports = mesh_exports(cfg, items)?;
+    let counts = group.and_then(|_| super::exact::counts(cfg, items, opts, &exports));
+    Some(MeshPlan { group, exports, counts })
+}
+
+pub(crate) struct ExportGuard<'a> {
+    pub count: Operand,
+    pub lane: Operand,
+    pub body: &'a [Instruction],
+}
+
+fn mesh_exports<'a>(cfg: &'a Cfg, seq: &[Region]) -> Option<[ExportGuard<'a>; 2]> {
+    let [.., vertices, primitives, Region::End(end)] = seq else {
+        return None;
+    };
+    if !cfg.blocks[*end].insts.is_empty() {
+        return None;
+    }
+    let local = |op: &Operand| match *op {
+        Operand::Scalar { code, .. } => code <= 105,
+        Operand::Vector { .. } => true,
+        Operand::Const(c) => c <= 248,
+        Operand::Literal(_) => true,
+        _ => false,
+    };
+    let guard = |item: &Region, prim: bool| {
+        let Region::If {
+            header,
+            cond_op: "s_cbranch_execz",
+            then_body,
+            else_body: Some(body),
+        } = item
+        else {
+            return None;
+        };
+        let Region::Block(id) = **body else {
+            return None;
+        };
+        if !matches!(**then_body, Region::Seq(ref arms) if arms.is_empty()) {
+            return None;
+        }
+        let (cmp, lead) = cfg.blocks[*header].insts.split_last()?;
+        if prim {
+            let mut setup = lead.iter().filter(|i| i.name() != Some("s_waitcnt"));
+            if !exec_move(setup.next()?, 193) || setup.next().is_some() {
+                return None;
+            }
+        } else if !lead.is_empty() {
+            return None;
+        }
+        let Fields::Valu(v) = cmp.fields(true) else {
+            return None;
+        };
+        let &[
+            count @ Operand::Scalar { code: 0..=105, .. },
+            lane @ Operand::Vector { .. },
+        ] = v.src.as_slice()
+        else {
+            return None;
+        };
+        if cmp.words.len() != 1 || cmp.name()? != "v_cmpx_gt_i32" || cmp.encoding != Encoding::Vopc
+        {
+            return None;
+        }
+        let body = cfg.blocks[id].insts.as_slice();
+        for inst in body {
+            match inst.fields(true) {
+                Fields::Sopp { .. } if inst.name()? == "s_waitcnt" => (),
+                Fields::Valu(v)
+                    if !prim
+                        && inst.name()? == "v_mov_b32"
+                        && inst.encoding == Encoding::Vop1
+                        && v.dpp.is_none()
+                        && v.src.iter().all(local) =>
+                {
+                    ()
+                }
+                Fields::Exp {
+                    target: 12..=14 | 32..=63,
+                    ..
+                } if !prim => (),
+                Fields::Exp { target: 20, .. } if prim => (),
+                Fields::Sop {
+                    dst: Some(Operand::Scalar { code: 0..=105, .. }),
+                    src,
+                    ..
+                } if prim && inst.name()? == "s_add_u32" && src.iter().all(local) => (),
+                Fields::Valu(v)
+                    if prim
+                        && matches!(inst.name()?, "v_min_u32" | "v_lshl_or_b32")
+                        && v.dpp.is_none()
+                        && v.src.iter().all(local)
+                        && matches!(v.dst, Some(Operand::Vector { .. })) =>
+                {
+                    ()
+                }
+                _ => return None,
+            }
+        }
+        Some(ExportGuard { count, lane, body })
+    };
+    Some([guard(vertices, false)?, guard(primitives, true)?])
 }

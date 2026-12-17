@@ -220,6 +220,9 @@ fn rows_from(text: &str) -> Vec<Row> {
         .collect()
 }
 
+const PERFORMANCE: ((u32, u32), (u32, u32)) = ((1920, 1080), (3840, 2160));
+const PERFORMANCE_ROWS: std::ops::RangeInclusive<u32> = 167..=245;
+
 fn built_in() -> &'static [Row] {
     static ROWS: OnceLock<Vec<Row>> = OnceLock::new();
     ROWS.get_or_init(|| rows_from(include_str!("discard_classes.txt")))
@@ -233,6 +236,9 @@ fn resolve(rows: &[Row], render: (u32, u32), output: (u32, u32)) -> HashMap<Clas
         return out;
     }
     for row in rows {
+        if PERFORMANCE_ROWS.contains(&row.id) && !row.need && (render, output) != PERFORMANCE {
+            continue;
+        }
         for w in row.width.at(render.0, output.0).into_iter().flatten() {
             for h in row.height.at(render.1, output.1).into_iter().flatten() {
                 let class = Class { format: row.format, extent: (w, h, row.depth), mips: row.mips, layers: row.layers, layout_after: row.layout_after };
@@ -282,12 +288,12 @@ fn decide(mode: DiscardZero, at: Option<(u32, bool)>, poison: &DiscardPoison) ->
     }
 }
 
-/// The title's render and output sizes from its upscaling, 16 bits each (0: no upscaling seen yet).
-static SIZES: AtomicU64 = AtomicU64::new(0);
-
 fn pack(render: (u32, u32), output: (u32, u32)) -> u64 {
-    let s = |v: u32| u64::from(v.min(0xffff));
-    (s(render.0) << 48) | (s(render.1) << 32) | (s(output.0) << 16) | s(output.1)
+    let sides = [render.0, render.1, output.0, output.1];
+    if sides.iter().any(|&v| v == 0 || v > 0xffff) || render.0 > output.0 || render.1 > output.1 {
+        return 0;
+    }
+    sides.iter().fold(0, |packed, &v| (packed << 16) | u64::from(v))
 }
 
 fn unpack(v: u64) -> ((u32, u32), (u32, u32)) {
@@ -295,40 +301,62 @@ fn unpack(v: u64) -> ((u32, u32), (u32, u32)) {
     ((s(48), s(32)), (s(16), s(0)))
 }
 
-/// The title's upscaling (the FidelityFX upscaling dispatch FSR 4 runs in) gives its render and output sizes. The
-/// discards recorded before the first one name no class of the table, so all are zeroed; when the title changes its
-/// render size, the discards recorded before its next upscaling go by the old sizes.
+/// Each class's id and whether it needs the clear.
+type Resolved = HashMap<Class, (u32, bool)>;
+
+/// The title's upscaling sizes and the table resolved at them.
+struct Extents {
+    /// Render and output sizes, 16 bits each (0: unknown).
+    sizes: AtomicU64,
+    resolved: Mutex<Option<(u64, Arc<Resolved>)>>,
+}
+
+impl Extents {
+    const fn new() -> Self {
+        Self { sizes: AtomicU64::new(0), resolved: Mutex::new(None) }
+    }
+
+    fn publish(&self, render: (u32, u32), output: (u32, u32)) {
+        self.sizes.store(pack(render, output), Ordering::Relaxed);
+    }
+
+    fn sizes(&self) -> ((u32, u32), (u32, u32)) {
+        unpack(self.sizes.load(Ordering::Relaxed))
+    }
+
+    fn resolved(&self) -> Arc<Resolved> {
+        let key = self.sizes.load(Ordering::Relaxed);
+        let mut held = self.resolved.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, map)) = held.as_ref()
+            && *at == key
+        {
+            return map.clone();
+        }
+        let (render, output) = unpack(key);
+        let map = Arc::new(resolve(built_in(), render, output));
+        let need: Vec<String> = map.iter().filter(|(_, (_, need))| *need).map(|(c, (id, _))| format!("{id}: dxgi {} {}x{}", c.format, c.extent.0, c.extent.1)).collect();
+        tracing::info!(
+            render = ?render,
+            output = ?output,
+            rows = built_in().len(),
+            classes = map.len(),
+            need = ?need,
+            "discard classes: the table resolved at the title's sizes (a class it does not name is zeroed)"
+        );
+        *held = Some((key, map.clone()));
+        map
+    }
+}
+
+static TITLE: Extents = Extents::new();
+
+/// The sizes of the title's upscaling, from FidelityFX's dispatch or the built-in upscaler's size query; zeros forget them.
 pub fn upscaling(render: [u32; 2], output: [u32; 2]) {
-    SIZES.store(pack((render[0], render[1]), (output[0], output[1])), Ordering::Relaxed);
+    TITLE.publish((render[0], render[1]), (output[0], output[1]));
 }
 
 pub(crate) fn sizes() -> ((u32, u32), (u32, u32)) {
-    unpack(SIZES.load(Ordering::Relaxed))
-}
-
-static RESOLVED: Mutex<Option<(u64, Arc<HashMap<Class, (u32, bool)>>)>> = Mutex::new(None);
-
-fn resolved() -> Arc<HashMap<Class, (u32, bool)>> {
-    let key = SIZES.load(Ordering::Relaxed);
-    let mut held = RESOLVED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, map)) = held.as_ref()
-        && *at == key
-    {
-        return map.clone();
-    }
-    let (render, output) = unpack(key);
-    let map = Arc::new(resolve(built_in(), render, output));
-    let need: Vec<String> = map.iter().filter(|(_, (_, need))| *need).map(|(c, (id, _))| format!("{id}: dxgi {} {}x{}", c.format, c.extent.0, c.extent.1)).collect();
-    tracing::info!(
-        render = ?render,
-        output = ?output,
-        rows = built_in().len(),
-        classes = map.len(),
-        need = ?need,
-        "discard classes: the table resolved at the title's sizes (a class it does not name is zeroed)"
-    );
-    *held = Some((key, map.clone()));
-    map
+    TITLE.sizes()
 }
 
 fn mode() -> DiscardZero {
@@ -341,7 +369,7 @@ pub(crate) fn act(image: &NativeImage, layout_after: u32) -> (Act, Option<(u32, 
     if !matches!(mode, DiscardZero::Fill | DiscardZero::Need) {
         return (Act::Zero, None);
     }
-    let at = resolved().get(&class_of(image, layout_after)).copied();
+    let at = TITLE.resolved().get(&class_of(image, layout_after)).copied();
     (decide(mode, at, &crate::settings::settings().discard.poison), at)
 }
 
@@ -359,7 +387,7 @@ struct Key {
 
 #[derive(Default)]
 struct Tally {
-    /// The render and output sizes it counts at (`SIZES`): it starts again when they change.
+    /// The packed render and output sizes it counts at: it starts again when they change.
     sizes: u64,
     since: u64,
     last: u64,
@@ -389,7 +417,7 @@ pub(crate) struct Seen<'a> {
 pub(crate) fn seen(discards: &[Seen<'_>], fills: u64, fill_bytes: u64, clears: u64) {
     let now = crate::frame::current();
     let mut guard = TALLY.lock().unwrap_or_else(|e| e.into_inner());
-    let sizes = SIZES.load(Ordering::Relaxed);
+    let sizes = TITLE.sizes.load(Ordering::Relaxed);
     if guard.as_ref().is_some_and(|t| t.sizes != sizes) {
         *guard = None;
     }
@@ -491,7 +519,6 @@ mod tests {
 
     const BALANCED: ((u32, u32), (u32, u32)) = ((2258, 1270), (3840, 2160));
     const QUALITY: ((u32, u32), (u32, u32)) = ((2560, 1440), (3840, 2160));
-    const PERFORMANCE: ((u32, u32), (u32, u32)) = ((1920, 1080), (3840, 2160));
 
     fn class(format: u32, (w, h): (u32, u32), mips: u32, layout_after: u32) -> Class {
         Class { format, extent: (w, h, 1), mips, layers: 1, layout_after }
@@ -509,15 +536,15 @@ mod tests {
         let lines = text.lines().filter(|l| !l.starts_with('#')).count();
         assert_eq!(rows.len(), lines, "every row reads");
         assert!(rows.len() > 100);
-        let (render, output) = BALANCED;
         for line in text.lines().filter(|l| !l.starts_with('#')) {
             let f: Vec<&str> = line.split('\t').collect();
             let row = rows_from(line)[0];
+            let (render, output) = if PERFORMANCE_ROWS.contains(&row.id) { PERFORMANCE } else { BALANCED };
             let tallied: Vec<u32> = f[9].split('x').map(|v| v.parse().unwrap()).collect();
             assert_eq!((row.width, row.height), describe((tallied[0], tallied[1]), render, output), "row {} is written by the rule", row.id);
             let back = resolve(&[row], render, output);
             let want = Class { format: row.format, extent: (tallied[0], tallied[1], tallied[2]), mips: row.mips, layers: row.layers, layout_after: row.layout_after };
-            assert!(back.contains_key(&want), "row {} resolves to its tallied extent at the balanced sizes", row.id);
+            assert!(back.contains_key(&want), "row {} resolves to its tallied extent", row.id);
         }
         assert_eq!(rows.iter().filter(|r| r.need).count(), 1, "one class needs zeroing");
     }
@@ -563,7 +590,7 @@ mod tests {
             ("the old balanced extent at quality", QUALITY, class(10, (2258, 1270), 1, 0x3), None),
             ("aligned-up size kept absolute", QUALITY, class(42, (2560, 1440), 1, 0x2), None),
             ("unknown format", QUALITY, class(99, (1280, 720), 1, 0x3), None),
-            ("unknown layout", QUALITY, class(26, (1280, 720), 1, 0x6), None),
+            ("unknown layout", QUALITY, class(26, (1280, 720), 1, 0x7f), None),
         ];
         for (name, (render, output), c, want) in cases {
             assert_eq!(resolve(rows, render, output).get(&c).copied(), want, "case {name}");
@@ -629,6 +656,34 @@ mod tests {
     }
 
     #[test]
+    fn builtin_extent_changes_reclassify_discards_and_keep_required_radiance() {
+        let extents = Extents::new();
+        let act = |c: Class| decide(DiscardZero::Need, extents.resolved().get(&c).copied(), &DiscardPoison::None);
+        let full = |render: (u32, u32)| class(26, render, 1, 0x3);
+        assert_eq!(act(full(QUALITY.0)), Act::Zero, "nothing published yet");
+        for (step, (render, output), stale) in [(0, QUALITY, BALANCED), (1, BALANCED, QUALITY), (2, QUALITY, BALANCED)] {
+            extents.publish(render, output);
+            assert_eq!(act(full(render)), Act::Skip, "step {step}: full-size class");
+            assert_eq!(act(full(stale.0)), Act::Zero, "step {step}: the other render size's class");
+            assert_eq!(act(radiance(render)), Act::Zero, "step {step}: half-resolution radiance");
+            assert_eq!(act(class(99, render, 1, 0x3)), Act::Zero, "step {step}: unknown class");
+        }
+        let unusable = [
+            ("forgotten", (0, 0), (0, 0)),
+            ("no output", (2560, 1440), (0, 0)),
+            ("render wider than output", (3840, 1440), (2560, 1440)),
+            ("render taller than output", (2560, 2160), (3840, 1440)),
+            ("past 16 bits", (2560, 1440), (0x1_0000, 2160)),
+        ];
+        for (name, render, output) in unusable {
+            extents.publish(QUALITY.0, QUALITY.1);
+            assert_eq!(act(full(QUALITY.0)), Act::Skip, "{name}: known before");
+            extents.publish(render, output);
+            assert!(extents.resolved().is_empty(), "{name} names no class");
+        }
+    }
+
+    #[test]
     fn unknown_sizes_name_no_class() {
         for sizes in [((0, 0), (0, 0)), ((2560, 1440), (0, 0)), ((0, 1440), (3840, 2160))] {
             assert!(resolve(built_in(), sizes.0, sizes.1).is_empty(), "{sizes:?}");
@@ -690,7 +745,9 @@ mod tests {
     fn merged_joins_spans_that_touch_or_overlap() {
         let any = |_: u64, _: u64| true;
         let small = |start: u64, end: u64| end - start <= 15;
-        let cases: [(&str, Vec<(u64, u64)>, &dyn Fn(u64, u64) -> bool, Vec<(u64, u64)>); 5] = [
+        type Spans = Vec<(u64, u64)>;
+        type SpanCase<'a> = (&'a str, Spans, &'a dyn Fn(u64, u64) -> bool, Spans);
+        let cases: [SpanCase<'_>; 5] = [
             ("touching, out of order", vec![(30, 40), (10, 20), (20, 30)], &any, vec![(10, 40)]),
             ("a gap of one byte", vec![(10, 20), (21, 30)], &any, vec![(10, 20), (21, 30)]),
             ("the same span twice", vec![(10, 20), (10, 20)], &any, vec![(10, 20)]),

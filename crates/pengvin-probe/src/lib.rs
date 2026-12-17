@@ -1,4 +1,3 @@
-#![allow(clippy::missing_safety_doc)]
 
 pub const ON: bool = cfg!(feature = "profiling");
 

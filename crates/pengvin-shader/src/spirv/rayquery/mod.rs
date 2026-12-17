@@ -208,13 +208,17 @@ pub(crate) struct Plan {
     dead_sites: HashMap<(usize, usize), u32>,
     pub(super) attr_loads: HashMap<(usize, usize), AttrLoad>,
     merged_queries: Vec<MergedQuery>,
-    merged_by_block: HashMap<usize, Vec<usize>>,
+    pub(super) merged_by_block: HashMap<usize, Vec<usize>>,
     pub(crate) unrewritten_hit_loads: Vec<(usize, usize, String)>,
 }
 
 impl Plan {
     pub(crate) fn is_active(&self) -> bool {
         !self.query_list.is_empty()
+    }
+
+    pub(crate) fn is_query_header(&self, block_id: usize) -> bool {
+        self.by_header.contains_key(&block_id)
     }
 
     pub(crate) fn lifted_bvh_offsets(&self, cfg: &Cfg) -> HashSet<usize> {
@@ -452,6 +456,100 @@ impl Plan {
             for &midx in midxs {
                 let r = self.merged_queries[midx].inst_reg;
                 vgpr[r as usize] = true;
+            }
+        }
+    }
+
+    pub(crate) fn collect_block_sgpr_writes(
+        &self,
+        block_id: usize,
+        wave64: bool,
+        written: &mut [bool; 128],
+    ) {
+        let Some(&qidx) = self.by_header.get(&block_id) else {
+            return;
+        };
+        let q = &self.query_list[qidx];
+        let mark_reg = |r: Reg, written: &mut [bool; 128]| {
+            if let Reg::S(c) = r
+                && usize::from(c) < 106
+            {
+                written[usize::from(c)] = true;
+            }
+        };
+        let mark_mask = |sr: u8, written: &mut [bool; 128]| {
+            if usize::from(sr) < 106 {
+                written[usize::from(sr)] = true;
+            }
+            if wave64 && usize::from(sr.saturating_add(1)) < 106 {
+                written[usize::from(sr.saturating_add(1))] = true;
+            }
+        };
+        for &(r, _) in &q.live_outs {
+            mark_reg(r, written);
+        }
+        for acc in &q.accumulators {
+            mark_reg(acc.header_reg, written);
+            for &r in acc.in_loop_regs.iter().chain(acc.out_regs.iter()) {
+                mark_reg(r, written);
+            }
+        }
+        if let Some(cb) = &q.callback {
+            for &(sr, _) in &cb.prebound_sgpr_masks {
+                mark_mask(sr, written);
+            }
+            for &(dst_r, _) in &cb.forwarded_regs {
+                mark_reg(dst_r, written);
+            }
+            mark_reg(cb.cand_t_reg, written);
+            mark_reg(cb.committed_t_old_reg, written);
+            for r in [
+                cb.cand_inv_d_reg,
+                cb.cand_u_reg,
+                cb.cand_v_reg,
+                cb.cand_ff_reg,
+                cb.committed_tri_old_reg,
+                cb.committed_inst_old_reg,
+                cb.committed_u_old_reg,
+                cb.committed_v_old_reg,
+                cb.committed_ff_old_reg,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                mark_reg(r, written);
+            }
+            for &r in cb
+                .cand_tri_regs
+                .iter()
+                .chain(cb.cand_inst_regs.iter())
+                .chain(cb.cand_flag_regs.iter())
+            {
+                mark_reg(r, written);
+            }
+            let scan_inst = |inst: &Instruction, written: &mut [bool; 128]| {
+                let name = inst.name().unwrap_or("");
+                let fields = inst.fields(wave64);
+                let mut sr = [false; 128];
+                let mut sw = [false; 128];
+                super::cfg::collect_sgpr_rw(&fields, name, &mut sr, &mut sw);
+                for c in 0..106 {
+                    written[c] |= sw[c];
+                }
+            };
+            match &cb.body {
+                CallbackBody::Inline { insts, .. } => {
+                    for inst in insts {
+                        scan_inst(inst, written);
+                    }
+                }
+                CallbackBody::Blocks { sub_cfg } => {
+                    for blk in &sub_cfg.cfg.blocks {
+                        for inst in &blk.insts {
+                            scan_inst(inst, written);
+                        }
+                    }
+                }
             }
         }
     }

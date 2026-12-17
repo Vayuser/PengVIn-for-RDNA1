@@ -60,12 +60,16 @@ pub(crate) struct Submitting(());
 
 impl Drop for Submitting {
     fn drop(&mut self) {
-        SUBMITTING.with(|s| s.set(s.get().saturating_sub(1)));
+        if pengvin_probe::ON {
+            SUBMITTING.with(|s| s.set(s.get().saturating_sub(1)));
+        }
     }
 }
 
 pub(crate) fn submitting() -> Submitting {
-    SUBMITTING.with(|s| s.set(s.get() + 1));
+    if pengvin_probe::ON {
+        SUBMITTING.with(|s| s.set(s.get() + 1));
+    }
     Submitting(())
 }
 

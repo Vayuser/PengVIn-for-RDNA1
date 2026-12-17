@@ -1,0 +1,127 @@
+--- a/translator/ptxc.py
++++ b/translator/ptxc.py
+@@ -1760,4 +1760,6 @@
+     # ---------------------------------------------------------------- tensor cores
+     def mma(self, ins, mods):
++        if self.opts.get('scalar_mma'):
++            return self.mma_scalar(ins, mods)
+         pm = self.pair_m1.get(id(ins))
+         if pm is True:
+@@ -1931,4 +1933,41 @@
+         self.line('}')
+
++    def mma_scalar(self, ins, mods):
++        """mma.sync.aligned.m16n8k{8,16}.row.col.f16.f16.f16.f16 without cooperative matrices. NVIDIA's fragments
++        (g = lane >> 2, t = lane & 3): A a0 row g K 2t..2t+1, a1 row g+8, a2/a3 the same at K+8; B b0 K 2t..2t+1
++        column g, b1 K+8; C/D c0 row g columns 2t..2t+1, c1 row g+8. Lane (g, t) gathers row g and g+8 of A from lanes
++        4g+q and columns 2t, 2t+1 of B from lanes 8t+q and 8t+4+q (q = 0..3), sums in f32 and rounds D to fp16 once,
++        as the WMMA path does."""
++        shape = next((m for m in mods if m.startswith('m16n8k')), None)
++        if mods[-6:] != ['row', 'col', 'f16', 'f16', 'f16', 'f16'] or shape not in ('m16n8k16', 'm16n8k8'):
++            raise Err('mma form ' + ins.text)
++        k16 = shape == 'm16n8k16'
++        D, A, B, C = self.mma_regs(ins)
++        u = lambda r: self.val(r, 'u32')
++        h = lambda x: 'vec2(unpackFloat2x16(%s))' % x
++        self.line('{ // %s  (scalar)' % ins.text)
++        self.ind += 1
++        self.line('uint g_ = gl_SubgroupInvocationID >> 2, t_ = gl_SubgroupInvocationID & 3u;')
++        self.line('vec2 c0_ = %s, c1_ = %s;' % (h(u(C[0])), h(u(C[1]))))
++        self.line('float s00_ = c0_.x, s01_ = c0_.y, s10_ = c1_.x, s11_ = c1_.y;')
++        for q in range(4):
++            la, lb0, lb1 = '4u * g_ + %du' % q, '8u * t_ + %du' % q, '8u * t_ + %du' % (4 + q)
++            self.line('{ vec2 a0_ = %s, a1_ = %s;' % (h('subgroupShuffle(%s, %s)' % (u(A[0]), la)), h('subgroupShuffle(%s, %s)' % (u(A[1]), la))))
++            self.line('  vec2 bl0_ = %s, bh0_ = %s;' % (h('subgroupShuffle(%s, %s)' % (u(B[0]), lb0)), h('subgroupShuffle(%s, %s)' % (u(B[0]), lb1))))
++            self.line('  s00_ = fma(a0_.x, bl0_.x, fma(a0_.y, bl0_.y, s00_)); s01_ = fma(a0_.x, bh0_.x, fma(a0_.y, bh0_.y, s01_));')
++            self.line('  s10_ = fma(a1_.x, bl0_.x, fma(a1_.y, bl0_.y, s10_)); s11_ = fma(a1_.x, bh0_.x, fma(a1_.y, bh0_.y, s11_));')
++            if k16:
++                self.line('  vec2 a2_ = %s, a3_ = %s;' % (h('subgroupShuffle(%s, %s)' % (u(A[2]), la)), h('subgroupShuffle(%s, %s)' % (u(A[3]), la))))
++                self.line('  vec2 bl1_ = %s, bh1_ = %s;' % (h('subgroupShuffle(%s, %s)' % (u(B[1]), lb0)), h('subgroupShuffle(%s, %s)' % (u(B[1]), lb1))))
++                self.line('  s00_ = fma(a2_.x, bl1_.x, fma(a2_.y, bl1_.y, s00_)); s01_ = fma(a2_.x, bh1_.x, fma(a2_.y, bh1_.y, s01_));')
++                self.line('  s10_ = fma(a3_.x, bl1_.x, fma(a3_.y, bl1_.y, s10_)); s11_ = fma(a3_.x, bh1_.x, fma(a3_.y, bh1_.y, s11_));')
++            self.line('}')
++        self.line('uint d0_ = packFloat2x16(f16vec2(float16_t(s00_), float16_t(s01_)));')
++        self.line('uint d1_ = packFloat2x16(f16vec2(float16_t(s10_), float16_t(s11_)));')
++        self.assign(D[0], 'd0_', 'u32')
++        self.assign(D[1], 'd1_', 'u32')
++        self.ind -= 1
++        self.line('}')
++
+     def ldmatrix(self, ins, mods):
+         ms = set(mods)
+@@ -2229,4 +2268,8 @@
+     if _os.environ.get('PTXC_NO_GATHER'):
+         opts['no_gather'] = True
++    if _os.environ.get('PTXC_SCALAR_MMA'):
++        opts['scalar_mma'] = True
++        opts['no_chain'] = True
++        opts['no_fuse'] = True
+     e = parse_entry(ptx, entry)
+     # f32 arithmetic must be .ftz everywhere (the shader flushes fp32 denormals)
+--- a/nvxrt/nvxrt.cpp
++++ b/nvxrt/nvxrt.cpp
+@@ -470,4 +470,5 @@
+
+ struct Device {
++    std::string cache_dir;
+     VkDevice handle;
+     VkPhysicalDevice pd;
+@@ -809,5 +810,5 @@
+
+     std::vector<uint8_t> cache;
+-    read_file(g_cache_dir + "/pipeline-cache.bin", cache);
++    read_file(dev.cache_dir + "/pipeline-cache.bin", cache);
+     VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+     pcci.initialDataSize = cache.size();
+@@ -926,5 +927,5 @@
+     if (!g_groups_on)
+         return;
+-    std::string dir = g_cache_dir + "/groups";
++    std::string dir = dev.cache_dir + "/groups";
+     DIR *d = opendir(dir.c_str());
+     if (!d)
+@@ -1697,5 +1698,5 @@
+     if (m.hash.empty())
+         return false;
+-    std::string base = g_cache_dir + "/kernels/" + m.hash + "/" + fn.name;
++    std::string base = dev.cache_dir + "/kernels/" + m.hash + "/" + fn.name;
+     std::vector<uint8_t> spv, meta;
+     // NVXRT_TEX=hw: fast mode, linear-filtered tex.2d through the texture unit (ENTRY.hw.spv, built by dlssg-setup
+@@ -1824,6 +1825,6 @@
+     if (dev.d.GetPipelineCacheData(dev.handle, dev.pcache, &n, buf.data()) != VK_SUCCESS)
+         return;
+-    mkdirs(g_cache_dir);
+-    std::string path = g_cache_dir + "/pipeline-cache.bin";
++    mkdirs(dev.cache_dir);
++    std::string path = dev.cache_dir + "/pipeline-cache.bin";
+     std::string tmp = path + ".tmp" + std::to_string(getpid());
+     FILE *f = fopen(tmp.c_str(), "wb");
+@@ -1866,5 +1867,5 @@
+         mod->hash = sha256_hex(norm.data(), norm.size());
+         mod->entries = ptx_entries(mod->ptx);
+-        std::string dir = g_cache_dir + "/kernels/" + mod->hash;
++        std::string dir = dev->cache_dir + "/kernels/" + mod->hash;
+         mkdirs(dir);
+         write_file_if_absent(dir + "/module.ptx", mod->ptx.data(), mod->ptx.size());
+@@ -1876,5 +1877,5 @@
+                 mod->sass_names.insert(mod->sass_names.end(), n.begin(), n.end());
+                 std::string h = sha256_hex(e.data.data(), e.data.size());
+-                std::string dir = g_cache_dir + "/sass";
++                std::string dir = dev->cache_dir + "/sass";
+                 mkdirs(dir);
+                 write_file_if_absent(dir + "/" + h + ".cubin", e.data.data(), e.data.size());
+@@ -3163,4 +3164,7 @@
+     dev->inst = inst;
+     dev->props = props;
++    dev->cache_dir = g_cache_dir;
++    if (props.vendorID == 0x1002 && access((g_cache_dir + "/scalar/" + std::to_string(props.deviceID)).c_str(), F_OK) == 0)
++        dev->cache_dir += "/scalar";
+     inst->d.GetPhysicalDeviceMemoryProperties(pd, &dev->memprops);
+ #define X(n) dev->d.n = (PFN_vk##n)gdpa(*out, "vk" #n);
+@@ -3185,5 +3189,5 @@
+             init_groups(*dev);
+         logf("device %s: NVX emulation %s (cache %s, exec %d, trace %d)", props.deviceName,
+-             dev->bindless_ok ? "ready" : "FAILED", g_cache_dir.c_str(), g_exec, g_trace);
++             dev->bindless_ok ? "ready" : "FAILED", dev->cache_dir.c_str(), g_exec, g_trace);
+     }
+     std::lock_guard<std::mutex> lk(g_map_mutex);

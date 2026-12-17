@@ -1,6 +1,7 @@
 mod clock;
 mod drain;
 mod kernel;
+mod opcode;
 mod lines;
 mod mapped;
 mod modules;
@@ -135,8 +136,11 @@ pub struct Finished {
     pub bytes: u64,
     pub events: u64,
     pub lost: u64,
+    pub lost_perf: u64,
+    pub lost_switches: u64,
     pub samples: u64,
     pub frames: u64,
+    pub gpu_stamps: bool,
     pub sampler: String,
 }
 
@@ -169,6 +173,12 @@ impl Recorder {
         let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         rows.row(&[], &["started_unix_ns", &wall.as_nanos().to_string()]);
         rows.row(&[], &["sample_hz", &knobs.sample_hz.to_string()]);
+        rows.row(&[], &["stack_bytes", &knobs.stack_bytes.to_string()]);
+        let topology: Vec<_> = perf::cpus().into_iter().filter_map(|cpu| {
+            let read = |key| std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/{key}")).ok()?.trim().parse::<u32>().ok();
+            Some((cpu, read("physical_package_id")?, read("core_id")?))
+        }).collect();
+        rows.row(&[], &["machine.topology", &serde_json::to_string(&topology).unwrap_or_default()]);
         region.control().bare_every.store(knobs.bare_every, Relaxed);
         let sites = sites();
         let wrote = writer.rows(&rows, 0, 0, 0).and_then(|()| writer.rows(&sites, 0, 0, 0));
@@ -359,14 +369,20 @@ impl Recorder {
         drop(shared);
         drop(Arc::try_unwrap(self.shared).map_err(|_| "the recorder's threads did not end".to_owned())?);
         let writer = self.writing.take().and_then(|thread| thread.join().ok()).ok_or("the recorder's writer did not end")?;
-        let bytes = writer.and_then(Writer::finish).map_err(|error| format!("{}: {error}", self.path.display()))?;
+        let failed = |error: std::io::Error| format!("{}: {error}", self.path.display());
+        let writer = writer.map_err(failed)?;
+        let gpu_stamps = writer.has_rows(schema::FACT_KINDS + pengvin_probe::facts::Stamps::CODE);
+        let bytes = writer.finish().map_err(failed)?;
         Ok(Finished {
             path: self.path,
             bytes,
             events: drained.events,
             lost: drained.lost,
+            lost_perf: sampled.lost,
+            lost_switches: sampled.lost_switches,
             samples: sampled.samples,
             frames: drained.frames,
+            gpu_stamps,
             sampler,
         })
     }
@@ -428,7 +444,7 @@ fn counted(shared: &Shared, counting: &Counting, tid: u32, stream: u32, t: u64, 
         }
     }
     if thread.samples >= COUNTED_SAMPLES || (counts.is_none() && thread.samples > 0) {
-        let [instructions, cycles, misses, tlb] = thread.sum;
+        let [instructions, cycles, misses, tlb, _] = thread.sum;
         shared.fact(pengvin_probe::facts::Counters::CODE, t, stream, &[instructions, cycles, misses, thread.samples * counting.period, tlb], None);
         thread.sum = [0; perf::COUNTERS];
         thread.samples = 0;
@@ -441,17 +457,20 @@ fn unwind(shared: &Shared, modules: &modules::Modules, mut sampler: perf::Sample
     let mut ops = 0;
     let mut walker = modules::Walker::new();
     let mut known: HashMap<u32, (u32, Arc<streams::Totals>)> = HashMap::new();
-    let mut samples: Vec<[u64; 8]> = Vec::new();
+    let mut samples: Vec<[u64; 12]> = Vec::new();
     let mut faults: Vec<[u64; 4]> = Vec::new();
+    let mut losses = Vec::new();
     let mut flushed = std::time::Instant::now();
     let (mut sampled, mut faulted) = (0, 0);
     let mut busy = Duration::ZERO;
-    loop {
-        let stopping = shared.stop.load(Acquire);
-        let before = sampled;
+    while sampler.receive() {
         let began = std::time::Instant::now();
         sampler.drain(|record| {
             let (tid, time) = match &record {
+                perf::Record::Lost { time, cpu, count } => {
+                    losses.push([time.saturating_sub(start), *cpu as u64, *count, 0]);
+                    return;
+                }
                 perf::Record::Sample { tid, time, .. } | perf::Record::Fault { tid, time, .. } => (*tid, *time),
                 perf::Record::Op { pid, tid, time, .. } if *pid == counting.pid => (*tid, *time),
                 _ => return,
@@ -463,17 +482,19 @@ fn unwind(shared: &Shared, modules: &modules::Modules, mut sampler: perf::Sample
                 .clone();
             totals.ran.store(true, Relaxed);
             match record {
-                perf::Record::Sample { cpu, gpr, rip, sp, stack, kernel, counts, .. } => {
+                perf::Record::Sample { cpu, gpr, rip, sp, stack, kernel, pmu, counts, .. } => {
                     let read = |at: u64| {
                         let from = usize::try_from(at.checked_sub(sp)?).ok()?;
                         Some(u64::from_le_bytes(stack.get(from..from.checked_add(8)?)?.try_into().ok()?))
                     };
-                    let [instructions, cycles, misses, tlb] = match counts {
+                    let [instructions, cycles, misses, tlb, branch] = match counts {
                         Some(counts) => counted(shared, counting, tid, stream, t, cpu, Some(counts)),
                         None => [0; perf::COUNTERS],
                     };
-                    let stack = modules.walk(&mut walker, unwind::Registers { gpr, rip }, &read, kernel);
-                    samples.push([t, u64::from(stream), u64::from(stack), u64::from(cpu), instructions, cycles, misses, tlb]);
+                    let empty = stack.is_empty();
+                    let (stack, stop, needed) = modules.walk(&mut walker, unwind::Registers { gpr, rip }, &read, kernel);
+                    let stop = if empty && stop == 1 { 6 } else { stop };
+                    samples.push([t, u64::from(stream), u64::from(stack), u64::from(cpu), instructions, cycles, misses, tlb, branch, u64::from(pmu), stop, needed]);
                     totals.samples.fetch_add(1, Relaxed);
                     sampled += 1;
                 }
@@ -485,7 +506,7 @@ fn unwind(shared: &Shared, modules: &modules::Modules, mut sampler: perf::Sample
                 perf::Record::Op { ip, regs, .. } => {
                     let [_, _, data, data2, data3, linear, _] = regs;
                     let address = if data3 & OP_ADDRESS_VALID != 0 { linear } else { 0 };
-                    let fields = [u64::from(modules.frame(ip)), (data >> 16) & 0xffff, (data3 >> 32) & 0xffff, data3 & OP_FLAGS, data2 & 0xff, address, data & 0xffff];
+                    let fields = [u64::from(modules.instruction(ip)), (data >> 16) & 0xffff, (data3 >> 32) & 0xffff, data3 & OP_FLAGS, data2 & 0xff, address, data & 0xffff];
                     shared.fact(pengvin_probe::facts::Op::CODE, t, stream, &fields, None);
                     ops += 1;
                 }
@@ -493,18 +514,17 @@ fn unwind(shared: &Shared, modules: &modules::Modules, mut sampler: perf::Sample
             }
         });
         busy += began.elapsed();
-        if stopping || flushed.elapsed() >= Duration::from_millis(500) {
+        if flushed.elapsed() >= Duration::from_millis(500) {
             flush_rows(shared, &schema::SAMPLES, &mut samples);
             flush_rows(shared, &schema::FAULTS, &mut faults);
+            flush_rows(shared, &schema::PERF_LOSS, &mut losses);
             flushed = std::time::Instant::now();
         }
-        if stopping {
-            return (sampled, faulted, sampler.lost, busy.as_nanos() as u64, ops);
-        }
-        if sampled - before < 64 {
-            std::thread::sleep(Duration::from_millis(1));
-        }
     }
+    flush_rows(shared, &schema::SAMPLES, &mut samples);
+    flush_rows(shared, &schema::FAULTS, &mut faults);
+    flush_rows(shared, &schema::PERF_LOSS, &mut losses);
+    (sampled, faulted, sampler.lost, busy.as_nanos() as u64, ops)
 }
 
 fn sample(shared: &Arc<Shared>, opened: Result<perf::Opened, String>, pid: i32, start: u64, symbols: Vec<(u64, String)>) -> Sampled {
@@ -525,22 +545,40 @@ fn sample(shared: &Arc<Shared>, opened: Result<perf::Opened, String>, pid: i32, 
     let mut running: HashMap<u32, (u64, u32)> = HashMap::new();
     let mut on_cpu: HashMap<u32, u32> = HashMap::new();
     let mut switches: Vec<[u64; 4]> = Vec::new();
+    let mut losses = Vec::new();
     let mut unsettled: Vec<(u64, u32, u32, bool, bool)> = Vec::new();
     let mut settled = 0;
     let mut flushed = std::time::Instant::now();
     std::thread::scope(|scope| {
-        let unwinders: Vec<_> = opened
-            .samples
-            .into_iter()
+        let mut samplers = opened.samples;
+        let pumps: Vec<_> = std::iter::once(scheduling.pump())
+            .chain(samplers.iter_mut().map(perf::Sampler::pump))
+            .collect();
+        scope.spawn(move || {
+            pin();
+            loop {
+                let last = shared.stop.load(Acquire);
+                for pump in &pumps {
+                    pump.collect(last);
+                }
+                if last {
+                    break;
+                }
+                std::thread::park_timeout(Duration::from_millis(1));
+            }
+        });
+        let unwinders: Vec<_> = samplers.into_iter()
             .map(|sampler| {
                 let counting = &counting;
                 scope.spawn(move || unwind(shared, modules, sampler, start, counting))
             })
             .collect();
+        let mut images = Vec::new();
         loop {
-            let stopping = shared.stop.load(Acquire);
             let read_at = pengvin_probe::raw_ns();
-            for image in shared.images.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            let stopping = !scheduling.receive();
+            std::mem::swap(&mut *shared.images.lock().unwrap_or_else(|e| e.into_inner()), &mut images);
+            for image in images.drain(..) {
                 match image {
                     Image::Title(base, path) => modules.title(base, &path),
                     Image::Thunks(base, len) => modules.thunks(base, len),
@@ -548,6 +586,7 @@ fn sample(shared: &Arc<Shared>, opened: Result<perf::Opened, String>, pid: i32, 
                 }
             }
             scheduling.drain(|record| match record {
+                perf::Record::Lost { time, cpu, count } => losses.push([time.saturating_sub(start), cpu as u64, count, 1]),
                 perf::Record::Named { tid, name } => {
                     let at = pengvin_probe::raw_ns().saturating_sub(start);
                     shared.streams.lock().unwrap_or_else(|e| e.into_inner()).of(tid, Some((name, 1)), at);
@@ -596,6 +635,7 @@ fn sample(shared: &Arc<Shared>, opened: Result<perf::Opened, String>, pid: i32, 
             }
             if stopping || flushed.elapsed() >= Duration::from_millis(500) {
                 modules.flush(false, |rows, first| shared.write(rows, first, 0, 0));
+                flush_rows(shared, &schema::PERF_LOSS, &mut losses);
                 flush_rows(shared, &schema::SWITCHES, &mut switches);
                 flushed = std::time::Instant::now();
             } else if switches.len() >= SWITCHES_A_BLOCK {
@@ -604,7 +644,6 @@ fn sample(shared: &Arc<Shared>, opened: Result<perf::Opened, String>, pid: i32, 
             if stopping {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1));
         }
         for unwinder in unwinders {
             if let Ok((samples, faults, lost, busy, ops)) = unwinder.join() {

@@ -157,7 +157,7 @@ fn jump(code: &mut Vec<u8>, from: usize, to: usize) {
     }
 }
 
-fn make(pool: &mut Pool, kind: Boundary, name: &str, target: usize, slot: u32, timed: bool) -> Option<usize> {
+fn make(pool: &mut Pool, kind: Boundary, target: usize, slot: u32, timed: bool) -> Option<usize> {
     if pool.used + THUNK > POOL {
         return None;
     }
@@ -197,12 +197,6 @@ fn make(pool: &mut Pool, kind: Boundary, name: &str, target: usize, slot: u32, t
     }
     unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), pool.write.add(pool.used), code.len()) };
     pool.used += THUNK;
-    let mut head = [0u8; 16];
-    head[..4].copy_from_slice(&slot.to_le_bytes());
-    head[4] = kind as u8;
-    head[5] = u8::from(timed);
-    head[8..].copy_from_slice(&(target as u64).to_le_bytes());
-    meta(META_BOUNDARY, &[&head, name.as_bytes()]);
     Some(at)
 }
 
@@ -230,9 +224,15 @@ pub fn wrap(kind: Boundary, name: &str, target: usize) -> usize {
     let lower = name.to_ascii_lowercase();
     let timed = pool.expand.iter().any(|pattern| glob(pattern.as_bytes(), lower.as_bytes()))
         && !NEVER_TIMED.iter().any(|never| lower.contains(never));
-    let Some(thunk) = make(&mut pool, kind, name, target, slot, timed) else {
+    let Some(thunk) = make(&mut pool, kind, target, slot, timed) else {
         return target;
     };
+    let mut head = [0u8; 16];
+    head[..4].copy_from_slice(&slot.to_le_bytes());
+    head[4] = kind as u8;
+    head[5] = u8::from(timed);
+    head[8..].copy_from_slice(&(target as u64).to_le_bytes());
+    meta(META_BOUNDARY, &[&head, name.as_bytes()]);
     pool.made.insert(key, thunk);
     pool.targets.insert(thunk, target);
     thunk
@@ -246,6 +246,11 @@ pub fn target(address: usize) -> usize {
     pool.targets.get(&address).copied().unwrap_or(address)
 }
 
+/// # Safety
+///
+/// `table` is valid to read and write for `len` slots for the whole process, each slot the
+/// address of a function of the title-facing ABI, and nothing else reads or writes the slots or
+/// changes their pages' protection during the call.
 pub unsafe fn wrap_table(
     kind: Boundary,
     label: &str,
@@ -341,7 +346,13 @@ pub(crate) fn calibrate(rounds: u64, rewind: &dyn Fn()) -> u64 {
     };
     let thunk = {
         let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
-        make(&mut pool, Boundary::Vulkan, "probe.calibration", nothing as *const () as usize, 0, true)
+        make(
+            &mut pool,
+            Boundary::Vulkan,
+            nothing as *const () as usize,
+            0,
+            true,
+        )
     };
     let Some(thunk) = thunk else {
         return 0;
