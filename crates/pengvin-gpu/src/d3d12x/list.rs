@@ -2614,7 +2614,7 @@ impl CommandList {
         if call.indexed() && !self.bind_index_buffer() {
             return;
         }
-        deferred::emit(vk, self.cmd, call, programs, None);
+        deferred::emit(self.cmd, call);
     }
 
     fn bound_work(&mut self, stage: bound::Stage, pso: &pipeline::PipelineState, indexed: bool) {
@@ -2692,7 +2692,7 @@ impl CommandList {
         let draw_state = if self.graphics.draw_for == (pso_addr, resolved_key) {
             self.graphics.draw
         } else {
-            pso.draw_state(&resolved_key)
+            Some(pso.draw)
         };
         let cull = self.graphics.cull;
         let depth_bounds = self.graphics.depth_bounds;
@@ -3744,7 +3744,10 @@ impl CommandList {
             readback: ReadbackListState::default(),
         graphics_pipe_cache: std::array::from_fn(|_| (0, pipeline::Targets::default(), None)),
             binds: super::last_binds::Binds::kept(),
-        })
+                bounds: Default::default(),
+        mesh_batch: Vec::new(),
+        compute_pipe_cache: std::array::from_fn(|_| (0, false, None)),
+})
     }
 }
 

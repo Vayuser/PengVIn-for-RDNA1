@@ -650,7 +650,7 @@ impl Bound {
             }
             (shaders[slot], serials[slot]) = (object.compiled.shader, object.compiled.serial);
         }
-        Ok(Self { bits, shaders, len: set.len(), id: BoundId(serials), _objects: objects.into(), mesh_fallback: None })
+        Ok(Self { bits, shaders, len: set.len(), id: BoundId(serials), variant: None, programs: [0; 4], _objects: objects.into(), mesh_fallback: None })
     }
 
     pub(crate) fn stages(&self) -> &[u32] {
