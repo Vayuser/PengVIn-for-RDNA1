@@ -451,4 +451,49 @@ mod tests {
         let vs = emit_mesh_fallback_vs(compiled.mesh_fallback.as_ref().unwrap());
         validate_spirv("mesh_cs_vs", &vs);
     }
+
+    #[test]
+    fn emulate_mesh_preserves_param_exports_without_a_pixel_link() {
+        // exp pos0, v0..v3; exp prim0, v0; exp param0..param3, v0..v3
+        let exp = |target: u32, en: u32, done: bool| -> [u32; 2] {
+            [0xF800_0000 | (u32::from(done) << 11) | (target << 4) | en, 0x0302_0100]
+        };
+        let words: Vec<u32> = [
+            exp(12, 0xF, false), // pos0
+            exp(20, 0x1, false), // prim0
+            exp(32, 0xF, false), // param0
+            exp(33, 0xF, false), // param1
+            exp(34, 0xF, false), // param2
+            exp(35, 0xF, true),  // param3, done
+        ]
+        .into_iter()
+        .flatten()
+        .chain([0xBF81_0000])    // s_endpgm
+        .collect();
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let expected = vec![(0, false, false), (1, false, false), (2, false, false), (3, false, false)];
+
+        // The native mesh path supplies VS_OUT_CONFIG. Streaming mesh paths can leave it zero,
+        // so the emitted parameter exports must size the fallback layout in both cases.
+        for vs_out_config in [0u32, 3 << 1] {
+            let opts = ShaderOptions {
+                stage: ShaderStage::Mesh,
+                wave64: false,
+                vgprs: 8,
+                workgroup_size: [32, 1, 1],
+                mesh_max_vertices: 64,
+                mesh_max_primitives: 64,
+                vs_out_config,
+                target: Target { emulate_mesh: true, ..Target::default() },
+                ..ShaderOptions::default()
+            };
+            let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
+            let layout = compiled.mesh_fallback.as_ref().expect("mesh fallback layout");
+            assert_eq!(layout.param_slots, 4, "vs_out_config={vs_out_config:#x}");
+            assert_eq!(layout.outputs, expected, "param1..param3 were dropped for vs_out_config={vs_out_config:#x}");
+            validate_spirv("mesh_params_cs", &compiled.words);
+            let vs = emit_mesh_fallback_vs(layout);
+            validate_spirv("mesh_params_vs", &vs);
+        }
+    }
 }

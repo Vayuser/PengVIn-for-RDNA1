@@ -2982,7 +2982,7 @@ fn use_graphics_mesh_fallback(
         }
     };
     let mut cs_key_hasher = blake3::Hasher::new();
-    cs_key_hasher.update(b"pengvin-mesh-fallback-cs-v1");
+    cs_key_hasher.update(b"pengvin-mesh-fallback-cs-v2");
     cs_key_hasher.update(&keys[ms_idx]);
     let cs_key = *cs_key_hasher.finalize().as_bytes();
     let cs_input = StageInput {
@@ -3002,7 +3002,7 @@ fn use_graphics_mesh_fallback(
 
     let vs_words = pengvin_shader::spirv::mesh_fallback::emit_mesh_fallback_vs(&layout);
     let mut vs_key_hasher = blake3::Hasher::new();
-    vs_key_hasher.update(b"pengvin-mesh-fallback-vs-v1");
+    vs_key_hasher.update(b"pengvin-mesh-fallback-vs-v2");
     vs_key_hasher.update(&keys[ms_idx]);
     if let Some(pi) = ps_idx {
         vs_key_hasher.update(&keys[pi]);
@@ -4065,9 +4065,14 @@ fn build_native_graphics_from_slices(
                 return None;
             }
         };
-        let (ps_input_cntl, ps_in_control, vs_out_config, ps_input_splits) = match &read_by_pixel {
-            Some((cntl, control, splits)) => (cntl.clone(), *control, h(ph::VS_OUT_CONFIG), splits.clone()),
-            None => (Vec::new(), 0, 0, Vec::new()),
+        // The native NGG primitive stage still writes its exported vertex parameters even
+        // when the pixel shader does not need a cross-stage link.  On RDNA1 the mesh fallback
+        // needs that packed output configuration to size its parameter buffer and emit the
+        // matching synthetic vertex shader.
+        let vs_out_config = h(ph::VS_OUT_CONFIG);
+        let (ps_input_cntl, ps_in_control, ps_input_splits) = match &read_by_pixel {
+            Some((cntl, control, splits)) => (cntl.clone(), *control, splits.clone()),
+            None => (Vec::new(), 0, Vec::new()),
         };
         stages.push((
             HwStage::Ms,

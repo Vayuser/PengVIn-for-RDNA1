@@ -701,6 +701,13 @@ pub(crate) fn lower_program<'a>(
             let (clip, cull) = ctx.mesh_distances();
             let link = ctx.pixel_link();
             let mut param_slots = ((opts.vs_out_config >> 1 & 0x1f) + 1 + (opts.vs_out_config >> 8 & 0x1f)).clamp(1, 32);
+            for inst in cfg.blocks.iter().flat_map(|b| &b.insts) {
+                if inst.encoding == Encoding::Exp
+                    && let Fields::Exp { target: t @ 32..=63, .. } = inst.fields(opts.wave64)
+                {
+                    param_slots = param_slots.max((u32::from(t - 32) + 1).min(32));
+                }
+            }
             if let Some(ref l) = link {
                 param_slots = param_slots.max((l.prim_at + l.prims).min(32));
                 for &[lo, hi] in l.halves.values() {
