@@ -965,7 +965,7 @@ pub(crate) fn lower_program<'a>(
     } else {
         if opts.stage == ShaderStage::Mesh && opts.target.emulate_mesh {
             let (clip, cull) = ctx.mesh_distances();
-            let link = ctx.pixel_link();
+            let link = pixel_link(opts);
             let mut param_slots = ((opts.vs_out_config >> 1 & 0x1f) + 1 + (opts.vs_out_config >> 8 & 0x1f)).clamp(1, 32);
             for inst in cfg.blocks.iter().flat_map(|b| &b.insts) {
                 if inst.encoding == Encoding::Exp
@@ -1139,6 +1139,16 @@ pub(crate) fn lower_program<'a>(
     } else {
         ctx.b.finish(entry_label)
     };
+    // the value word of each spec constant, found in the finished module: the passes in `finish`
+    // drop words ahead of the types, so no offset taken while emitting would still hold
+    let mut value_at = std::collections::HashMap::new();
+    let mut at = 5;
+    while value_at.len() < indexed_lit_raw.len() && at < words.len() {
+        if words[at] & 0xffff == OP_SPEC_CONSTANT {
+            value_at.insert(words[at + 2], at + 3);
+        }
+        at += (words[at] >> 16) as usize;
+    }
     let mesh_fallback = ctx.mesh_fallback;
     let literal_samplers = indexed_lit_raw
         .into_iter()
@@ -1150,7 +1160,7 @@ pub(crate) fn lower_program<'a>(
             words_bytes.extend_from_slice(&w.to_le_bytes());
         }
         let prog_id = super::program_id(&words_bytes);
-        let gcn_id = super::program_id(&plan.program);
+        let gcn_id = super::program_id(&ctx.plan.program);
         if std::env::var_os("PENGVIN_SPV_DUMP_DIR").is_some_and(|v| !v.is_empty() && v != "0") {
             let only = std::env::var("PENGVIN_SPV_DUMP_ONLY").unwrap_or_default();
             let matches = only.split(',').filter(|s| !s.trim().is_empty()).any(|s| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).map(|w| w == prog_id).unwrap_or(false));
@@ -2778,6 +2788,49 @@ impl<'a> LoweringCtx<'a> {
         self.invalidate_cache();
     }
 
+    fn init_ngg_outputs(&mut self) {
+        let u32_ty = self.b.ty_u32();
+        let bool_ty = self.b.ty_bool();
+        let max_v = self.b.const_u32(self.opts.mesh_max_vertices.clamp(1, 256));
+        let prims = self.opts.mesh_max_primitives.clamp(1, 256);
+        let max_p = self.b.const_u32(prims);
+        self.b.emit(OP_SET_MESH_OUTPUTS_EXT, &[max_v, max_p]);
+        self.mesh_outputs_set = true;
+        self.mesh_vertex_block();
+        let (indices, cull) = self.mesh_prim_vars();
+        let lane = self.load_local_invocation_index();
+        let elem = self.mesh_prim_index_type();
+        let zero = self.b.const_null(elem);
+        let elem_ptr = self.b.ty_ptr(SC_OUTPUT, elem);
+        let yes = self.b.const_bool(true);
+        let bool_ptr = self.b.ty_ptr(SC_OUTPUT, bool_ty);
+        let lanes = if self.harness.is_some() {
+            if self.wave64 { 64 } else { 32 }
+        } else {
+            self.opts.workgroup_size.iter().map(|&n| n.max(1)).product::<u32>()
+        };
+        let last = self.b.const_u32(prims - 1);
+        let mut base = 0;
+        while base < prims {
+            let slot = if base == 0 {
+                lane
+            } else {
+                let off = self.b.const_u32(base);
+                self.b.emit_res(OP_I_ADD, u32_ty, &[lane, off])
+            };
+            let at = if base + lanes <= prims {
+                slot
+            } else {
+                let inside = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[slot, max_p]);
+                self.b.select(u32_ty, inside, slot, last)
+            };
+            let index = self.b.access_chain(elem_ptr, indices, &[at]);
+            self.b.store(index, zero);
+            let culled = self.b.access_chain(bool_ptr, cull, &[at]);
+            self.b.store(culled, yes);
+            base += lanes;
+        }
+    }
     fn init_exec(&mut self) {
         if self.opts.stage == ShaderStage::Pixel && self.opts.target.quad_mask_word {
             self.demote_hidden_quad_pixels();
@@ -4175,6 +4228,7 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn init_ngg_mesh(&mut self) {
+        let bool_ty = self.b.ty_bool();
         let u32_ty = self.b.ty_u32();
         if self.cfg.live_in_sgprs[3] {
             let wave = self.subgroup_id();
@@ -6945,7 +6999,8 @@ impl<'a> LoweringCtx<'a> {
                 } else {
                     raw_val
                 };
-                let var = if let Some(&v) = self.ps_color_outputs.get(&slot) {
+                let index = if dual { target } else { 0 };
+                let var = if let Some(&v) = self.ps_color_outputs.get(&(slot, index)) {
                     v
                 } else {
                     let ptr_ty = self.b.ty_ptr(SC_OUTPUT, ty);

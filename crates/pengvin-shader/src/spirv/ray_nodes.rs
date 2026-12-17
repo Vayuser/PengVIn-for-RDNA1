@@ -85,7 +85,7 @@ impl LoweringCtx<'_> {
                 }
                 let (interrupted, params) =
                     self.b
-                        .begin_helper_function(uvec4_ty, &params, FUNC_CONTROL_NONE);
+                        .begin_helper_function("ray node", uvec4_ty, &params, FUNC_CONTROL_NONE);
                 let found = self.lowered_node(
                     params[..6].try_into().expect("six parameters"),
                     params.get(6).copied().unwrap_or(0),
@@ -293,10 +293,13 @@ impl LoweringCtx<'_> {
 
     fn ray_diag_nan(&mut self, ray: &Ray) -> u32 {
         let bool_ty = self.b.ty_bool();
+        let f32_ty = self.b.ty_f32();
         let mut any_nan = self.b.emit_res(OP_IS_NAN, bool_ty, &[ray.tmax]);
         for c in 0..3 {
-            let no = self.b.emit_res(OP_IS_NAN, bool_ty, &[ray.origin[c]]);
-            let nd = self.b.emit_res(OP_IS_NAN, bool_ty, &[ray.dir[c]]);
+            let o = self.b.composite_extract(f32_ty, ray.origin, c);
+            let d = self.b.composite_extract(f32_ty, ray.dir, c);
+            let no = self.b.emit_res(OP_IS_NAN, bool_ty, &[o]);
+            let nd = self.b.emit_res(OP_IS_NAN, bool_ty, &[d]);
             any_nan = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[any_nan, no]);
             any_nan = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[any_nan, nd]);
         }

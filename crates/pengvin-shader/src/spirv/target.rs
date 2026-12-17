@@ -118,6 +118,9 @@ pub struct Target {
     pub split_utof: bool,
     /// RADV's saturating f32 to integer conversions (`RADV.alu`), defined for every source so no NIR pass folds them to poison.
     pub f2i_sat: bool,
+    /// The card has no per-pixel sample mask a draw can set (patched RADV's `vkCmdSetQuadMaskPENGVIN` writes the
+    /// console's `PA_SC_AA_MASK`), so every pixel stage demotes the pixels of its quad that push word `QUAD_HIDDEN` hides.
+    pub quad_mask_word: bool,
     /// Emulate mesh shaders as compute + synthetic vertex shader on GPUs without `VK_EXT_mesh_shader`.
     pub emulate_mesh: bool,
 }
@@ -152,6 +155,7 @@ impl Default for Target {
             keeps_nan_payloads: true,
             split_utof: false,
             f2i_sat: false,
+            quad_mask_word: false,
             emulate_mesh: false,
         }
     }

@@ -137,6 +137,37 @@ impl HostGfx {
 pub const DISPATCH_THREADS: u32 = 32;
 
 pub const QUAD_HIDDEN: u32 = 63;
+pub const MESH_ROW_WORDS: std::ops::Range<usize> = 9..15;
+pub const MESH_ROW_COUNT: u32 = 7;
+
+pub const fn mesh_row(index: u32) -> std::ops::Range<usize> {
+    let offset = 8 * index as usize;
+    MESH_ROW_WORDS.start + offset..MESH_ROW_WORDS.end + offset
+}
+
+pub const MESH_ROW_PREFIX: std::ops::Range<usize> = mesh_row(1).end..mesh_row(1).end + 2;
+
+const _: () = {
+    assert!(mesh_row(1).start >= 17);
+    assert!(MESH_ROW_PREFIX.end <= mesh_row(2).start);
+    assert!(mesh_row(MESH_ROW_COUNT - 1).end <= QUAD_HIDDEN as usize);
+};
+
+/// The push-constant word that names which program of a merged compute program runs.
+pub const VARIANT: u32 = 35;
+
+/// The programs merged into one compute program: per console offset, the bit mask of the
+/// programs an instruction belongs to. Unlisted instructions belong to all of them. Bit `n` is
+/// the program that runs when push-constant word [`VARIANT`] holds `n`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Variants(pub std::sync::Arc<[(u32, u32)]>);
+
+impl Variants {
+    pub fn mask(&self, offset: usize) -> Option<u32> {
+        let at = u32::try_from(offset).ok()?;
+        self.0.binary_search_by_key(&at, |&(o, _)| o).ok().map(|k| self.0[k].1)
+    }
+}
 pub const MESH_OUT_CS_DWORD: u32 = 60;
 pub const MESH_OUT_VS_DWORD: u32 = 0;
 
@@ -337,6 +368,8 @@ pub struct ShaderOptions {
     pub vertex_buffer_extents: HashedVertexExtents,
     pub table_cbvs: HashedTableCbvs,
     pub rq_null_tlas_counter: Option<u64>,
+    pub variants: Option<Variants>,
+    pub pixel_reads: HashedPixelReads,
     /// The runtime's counters of the lowered BVH walk (`PENGVIN_RAY_DIAG`), at one address in
     /// every process; a shader with them in it is another key, and meets no process without them.
     pub ray_diag_counter: Option<u64>,
@@ -349,6 +382,8 @@ impl std::hash::Hash for ShaderOptions {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         let Self {
             stage,
+            variants,
+            pixel_reads,
             target,
             wave64,
             vgprs,
@@ -429,6 +464,7 @@ impl std::hash::Hash for ShaderOptions {
             keeps_nan_payloads: _,
             split_utof: _,
             f2i_sat: _,
+            quad_mask_word,
             emulate_mesh: _,
         } = target;
         std::hash::Hash::hash(stage, state);
@@ -492,11 +528,18 @@ impl std::hash::Hash for ShaderOptions {
         std::hash::Hash::hash(vertex_buffer_extents, state);
         std::hash::Hash::hash(table_cbvs, state);
         std::hash::Hash::hash(pixel_reads, state);
+        if let Some(v) = variants {
+            state.write(b"pengvin-variants-v1");
+            std::hash::Hash::hash(&format!("{v:?}"), state);
+        }
         target.hash_seams(state);
         target.hash_extra_facts(state);
         target.hash_nvidia_shapes(state);
         target.hash_top_level(state);
         target.hash_f2i_sat(state);
+        if *quad_mask_word && *stage == ShaderStage::Pixel {
+            state.write(b"pengvin-quad-mask-word-v1");
+        }
         target.hash_emulate_mesh(state);
         if let Some(va) = rq_null_tlas_counter {
             state.write(b"pengvin-rq-null-tlas-v1");
@@ -564,6 +607,8 @@ impl Default for ShaderOptions {
             card_check_takes: false,
             table_cbvs: HashedTableCbvs::default(),
             rq_null_tlas_counter: None,
+            variants: None,
+            pixel_reads: HashedPixelReads::default(),
             ray_diag_counter: None,
             fwd_mask: 0,
             lz_normal: false,

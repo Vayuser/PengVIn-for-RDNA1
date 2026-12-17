@@ -679,7 +679,7 @@ struct Analysis<'a> {
     names: HashMap<u32, &'static str>,
     swaps: HashMap<usize, Swap>,
     swapped: HashMap<usize, Vec<Val>>,
-    counters: HashMap<usize, Bounds>,
+    counters: HashMap<usize, Vec<(u8, u32)>>,
     first_lanes: HashMap<usize, u32>,
 }
 
@@ -930,7 +930,7 @@ fn counter_bounds(cfg: &Cfg, code: &[u8], wave64: bool) -> HashMap<usize, Vec<(u
             }
         }
     }
-    let mut out: HashMap<usize, Bounds> = HashMap::new();
+    let mut out: HashMap<usize, Vec<(u8, u32)>> = HashMap::new();
     for latch in 0..n {
         let Terminator::Branch { cond_op: "s_cbranch_scc0", taken: head, not_taken } = cfg.blocks[latch].term else {
             continue;
@@ -1460,6 +1460,7 @@ pub(crate) fn track(
         code,
         wave64,
         shared_from,
+        first_lanes: HashMap::new(),
         roots: roots.to_vec(),
         record: false,
         sites: HashMap::new(),
