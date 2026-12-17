@@ -121,7 +121,7 @@ fn texture_of(
     first: u32,
 ) -> Arc<HostTexture> {
     let texture = host.create(full, first).expect("a host texture");
-    let image = texture.image().expect("the card makes the image");
+    let image = texture.image();
     ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
         cmd_transition_image(
             ctx,

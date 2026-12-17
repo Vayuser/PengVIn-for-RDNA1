@@ -1,5 +1,6 @@
 
 #![allow(non_snake_case)]
+#![allow(clippy::missing_safety_doc)]
 
 use std::collections::HashSet;
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -226,7 +227,7 @@ fn ensure_isolated() -> Result<(), ()> {
     }
 }
 
-pub(crate) unsafe extern "win64" fn WSAStartup(version: u16, data: *mut u8) -> c_int {
+pub unsafe extern "win64" fn WSAStartup(version: u16, data: *mut u8) -> c_int {
     if data.is_null() {
         return WSAEFAULT as c_int;
     }
@@ -244,20 +245,20 @@ pub(crate) unsafe extern "win64" fn WSAStartup(version: u16, data: *mut u8) -> c
     0
 }
 
-pub(crate) unsafe extern "win64" fn WSACleanup() -> c_int {
+pub unsafe extern "win64" fn WSACleanup() -> c_int {
     0
 }
 
-pub(crate) unsafe extern "win64" fn WSAGetLastError() -> c_int {
+pub unsafe extern "win64" fn WSAGetLastError() -> c_int {
     last_error() as c_int
 }
 
-pub(crate) unsafe extern "win64" fn WSASetLastError(err: c_int) {
+pub unsafe extern "win64" fn WSASetLastError(err: c_int) {
     set_last_error(err as u32);
 }
 
 /// An IPv6 socket is IPv6 only until `IPV6_V6ONLY` says otherwise, as Windows makes it.
-pub(crate) unsafe extern "win64" fn socket(af: c_int, kind: c_int, protocol: c_int) -> usize {
+pub unsafe extern "win64" fn socket(af: c_int, kind: c_int, protocol: c_int) -> usize {
     let family = match u16::try_from(af) {
         Ok(WIN_AF_INET) => libc::AF_INET,
         Ok(WIN_AF_INET6) => libc::AF_INET6,
@@ -284,7 +285,7 @@ pub(crate) unsafe extern "win64" fn socket(af: c_int, kind: c_int, protocol: c_i
     fd as usize
 }
 
-pub(crate) unsafe extern "win64" fn closesocket(s: usize) -> c_int {
+pub unsafe extern "win64" fn closesocket(s: usize) -> c_int {
     let Some(fd) = c_int::try_from(s).ok().filter(|fd| sockets().remove(fd)) else {
         set_last_error(WSAENOTSOCK);
         return SOCKET_ERROR;
@@ -296,7 +297,7 @@ pub(crate) unsafe extern "win64" fn closesocket(s: usize) -> c_int {
     0
 }
 
-pub(crate) unsafe extern "win64" fn bind(s: usize, addr: *const u8, len: c_int) -> c_int {
+pub unsafe extern "win64" fn bind(s: usize, addr: *const u8, len: c_int) -> c_int {
     let Some(fd) = fd(s) else {
         return SOCKET_ERROR;
     };
@@ -326,7 +327,7 @@ fn local(fd: c_int) -> Result<Option<SocketAddr>, c_int> {
     Ok(from_host(&storage))
 }
 
-pub(crate) unsafe extern "win64" fn listen(s: usize, backlog: c_int) -> c_int {
+pub unsafe extern "win64" fn listen(s: usize, backlog: c_int) -> c_int {
     let Some(fd) = fd(s) else {
         return SOCKET_ERROR;
     };
@@ -347,7 +348,7 @@ pub(crate) unsafe extern "win64" fn listen(s: usize, backlog: c_int) -> c_int {
     0
 }
 
-pub(crate) unsafe extern "win64" fn accept(s: usize, addr: *mut u8, len: *mut c_int) -> usize {
+pub unsafe extern "win64" fn accept(s: usize, addr: *mut u8, len: *mut c_int) -> usize {
     let Some(fd) = fd(s) else {
         return INVALID_SOCKET;
     };
@@ -369,7 +370,7 @@ pub(crate) unsafe extern "win64" fn accept(s: usize, addr: *mut u8, len: *mut c_
     new as usize
 }
 
-pub(crate) unsafe extern "win64" fn connect(s: usize, addr: *const u8, len: c_int) -> c_int {
+pub unsafe extern "win64" fn connect(s: usize, addr: *const u8, len: c_int) -> c_int {
     let Some(fd) = fd(s) else {
         return SOCKET_ERROR;
     };
@@ -428,12 +429,12 @@ unsafe fn local_or_peer(s: usize, addr: *mut u8, len: *mut c_int, peer: bool) ->
     if unsafe { write_addr(from_host(&storage), addr, len) } { 0 } else { SOCKET_ERROR }
 }
 
-pub(crate) unsafe extern "win64" fn getsockname(s: usize, addr: *mut u8, len: *mut c_int) -> c_int {
+pub unsafe extern "win64" fn getsockname(s: usize, addr: *mut u8, len: *mut c_int) -> c_int {
     // SAFETY: the caller's buffer.
     unsafe { local_or_peer(s, addr, len, false) }
 }
 
-pub(crate) unsafe extern "win64" fn getpeername(s: usize, addr: *mut u8, len: *mut c_int) -> c_int {
+pub unsafe extern "win64" fn getpeername(s: usize, addr: *mut u8, len: *mut c_int) -> c_int {
     // SAFETY: the caller's buffer.
     unsafe { local_or_peer(s, addr, len, true) }
 }
@@ -513,7 +514,7 @@ fn sent(fd: c_int, n: isize) -> c_int {
     SOCKET_ERROR
 }
 
-pub(crate) unsafe extern "win64" fn send(s: usize, buf: *const c_char, len: c_int, flags: c_int) -> c_int {
+pub unsafe extern "win64" fn send(s: usize, buf: *const c_char, len: c_int, flags: c_int) -> c_int {
     let (Some(fd), Some(flags)) = (fd(s), msg_flags(flags)) else {
         return SOCKET_ERROR;
     };
@@ -521,7 +522,7 @@ pub(crate) unsafe extern "win64" fn send(s: usize, buf: *const c_char, len: c_in
     sent(fd, through_signals(fd, true, || unsafe { libc::send(fd, buf.cast(), len.max(0) as usize, flags | libc::MSG_NOSIGNAL) }))
 }
 
-pub(crate) unsafe extern "win64" fn recv(s: usize, buf: *mut c_char, len: c_int, flags: c_int) -> c_int {
+pub unsafe extern "win64" fn recv(s: usize, buf: *mut c_char, len: c_int, flags: c_int) -> c_int {
     let (Some(fd), Some(flags)) = (fd(s), msg_flags(flags)) else {
         return SOCKET_ERROR;
     };
@@ -531,7 +532,7 @@ pub(crate) unsafe extern "win64" fn recv(s: usize, buf: *mut c_char, len: c_int,
     sent(fd, through_signals(fd, false, || unsafe { libc::recv(fd, buf.cast(), len.max(0) as usize, flags) }))
 }
 
-pub(crate) unsafe extern "win64" fn sendto(
+pub unsafe extern "win64" fn sendto(
     s: usize,
     buf: *const c_char,
     len: c_int,
@@ -559,7 +560,7 @@ pub(crate) unsafe extern "win64" fn sendto(
     sent(fd, through_signals(fd, true, || unsafe { libc::sendto(fd, buf.cast(), len.max(0) as usize, flags, (&raw const storage).cast(), size) }))
 }
 
-pub(crate) unsafe extern "win64" fn recvfrom(
+pub unsafe extern "win64" fn recvfrom(
     s: usize,
     buf: *mut c_char,
     len: c_int,
@@ -588,7 +589,7 @@ pub(crate) unsafe extern "win64" fn recvfrom(
     if unsafe { write_addr(from_host(&storage), from, from_len) } { n as c_int } else { SOCKET_ERROR }
 }
 
-pub(crate) unsafe extern "win64" fn shutdown(s: usize, how: c_int) -> c_int {
+pub unsafe extern "win64" fn shutdown(s: usize, how: c_int) -> c_int {
     let Some(fd) = fd(s) else {
         return SOCKET_ERROR;
     };
@@ -678,7 +679,7 @@ unsafe fn host_option<T>(fd: c_int, level: c_int, name: c_int) -> Result<T, c_in
     Ok(value)
 }
 
-pub(crate) unsafe extern "win64" fn setsockopt(
+pub unsafe extern "win64" fn setsockopt(
     s: usize,
     level: c_int,
     name: c_int,
@@ -742,7 +743,7 @@ fn fault() -> c_int {
     SOCKET_ERROR
 }
 
-pub(crate) unsafe extern "win64" fn getsockopt(
+pub unsafe extern "win64" fn getsockopt(
     s: usize,
     level: c_int,
     name: c_int,
@@ -793,7 +794,7 @@ pub(crate) unsafe extern "win64" fn getsockopt(
     0
 }
 
-pub(crate) unsafe extern "win64" fn ioctlsocket(s: usize, cmd: c_int, arg: *mut u32) -> c_int {
+pub unsafe extern "win64" fn ioctlsocket(s: usize, cmd: c_int, arg: *mut u32) -> c_int {
     const FIONBIO: c_int = 0x8004_667E_u32 as c_int;
     const FIONREAD: c_int = 0x4004_667F;
     let Some(fd) = fd(s) else {
@@ -857,7 +858,7 @@ fn set_sockets<'a>(set: *const FdSet) -> &'a [usize] {
     }
 }
 
-pub(crate) unsafe extern "win64" fn select(
+pub unsafe extern "win64" fn select(
     _nfds: c_int,
     read: *mut FdSet,
     write: *mut FdSet,
@@ -924,15 +925,15 @@ pub(crate) unsafe extern "win64" fn select(
     total
 }
 
-pub(crate) unsafe extern "win64" fn __WSAFDIsSet(s: usize, set: *const FdSet) -> c_int {
+pub unsafe extern "win64" fn __WSAFDIsSet(s: usize, set: *const FdSet) -> c_int {
     set_sockets(set).contains(&s).into()
 }
 
-pub(crate) unsafe extern "win64" fn htons(value: u16) -> u16 {
+pub unsafe extern "win64" fn htons(value: u16) -> u16 {
     value.to_be()
 }
 
-pub(crate) unsafe extern "win64" fn inet_addr(text: *const c_char) -> u32 {
+pub unsafe extern "win64" fn inet_addr(text: *const c_char) -> u32 {
     if text.is_null() {
         return u32::MAX;
     }
@@ -943,7 +944,7 @@ pub(crate) unsafe extern "win64" fn inet_addr(text: *const c_char) -> u32 {
         .map_or(u32::MAX, |a| u32::from_ne_bytes(a.octets()))
 }
 
-pub(crate) unsafe extern "win64" fn gethostname(name: *mut c_char, len: c_int) -> c_int {
+pub unsafe extern "win64" fn gethostname(name: *mut c_char, len: c_int) -> c_int {
     const NAME: &[u8] = b"localhost\0";
     if name.is_null() || (len as usize) < NAME.len() {
         return fault();
@@ -982,7 +983,7 @@ thread_local! {
     static HOSTENT: std::cell::RefCell<Option<Box<HostEnt>>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) unsafe extern "win64" fn gethostbyname(name: *const c_char) -> *mut c_void {
+pub unsafe extern "win64" fn gethostbyname(name: *const c_char) -> *mut c_void {
     let name = if name.is_null() {
         "localhost".to_owned()
     } else {
@@ -1043,7 +1044,7 @@ fn port(service: &str) -> Option<u16> {
     })
 }
 
-pub(crate) unsafe extern "win64" fn getaddrinfo(
+pub unsafe extern "win64" fn getaddrinfo(
     node: *const c_char,
     service: *const c_char,
     hints: *const AddrInfo,
@@ -1123,7 +1124,7 @@ pub(crate) unsafe extern "win64" fn getaddrinfo(
     0
 }
 
-pub(crate) unsafe extern "win64" fn freeaddrinfo(mut info: *mut AddrInfo) {
+pub unsafe extern "win64" fn freeaddrinfo(mut info: *mut AddrInfo) {
     while !info.is_null() {
         // SAFETY: an entry `getaddrinfo` boxed, its address a boxed slice of `addrlen` bytes.
         let entry = unsafe { Box::from_raw(info) };

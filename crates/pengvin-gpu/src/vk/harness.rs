@@ -448,12 +448,10 @@ impl Runner {
         })
     }
 
-    /// Runs `pipeline` once; its writes are visible to the host when this returns.
     pub fn dispatch_title(&self, pipeline: VkPipeline, push: &[u32; 64], groups: [u32; 3]) -> Result<(), VkError> {
         let ctx = self.ctx;
         ctx.submit_one_shot(ctx.compute_queue(), |cmd| {
             self.record_title(cmd, pipeline, push, groups);
-            compute_to_host(ctx, cmd);
             Ok(())
         })
     }

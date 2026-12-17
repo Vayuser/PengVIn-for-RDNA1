@@ -1,6 +1,4 @@
-use std::fs::File;
 use std::io::Write;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -95,8 +93,6 @@ static KEEPING_STOPPED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ObjectStoreIdentity {
-    // A single RADV build can report the same shader binary UUID on incompatible GPUs.
-    pub device: (u32, u32),
     pub shader_binary_uuid: [u8; 16],
     pub shader_binary_version: u32,
     pub translator: [u8; 32],
@@ -104,14 +100,8 @@ pub(crate) struct ObjectStoreIdentity {
 }
 
 impl ObjectStoreIdentity {
-    pub(crate) fn of(
-        device: (u32, u32),
-        shader_binary_uuid: [u8; 16],
-        shader_binary_version: u32,
-        layout: &[u8],
-    ) -> Self {
+    pub(crate) fn of(shader_binary_uuid: [u8; 16], shader_binary_version: u32, layout: &[u8]) -> Self {
         Self {
-            device,
             shader_binary_uuid,
             shader_binary_version,
             translator: *blake3::hash(pengvin_shader::SOURCE_HASH.as_bytes()).as_bytes(),
@@ -119,18 +109,11 @@ impl ObjectStoreIdentity {
         }
     }
 
-    fn hash_device(&self, h: &mut blake3::Hasher) {
-        let (vendor, device) = self.device;
-        h.update(&vendor.to_le_bytes());
-        h.update(&device.to_le_bytes());
-        h.update(&self.shader_binary_uuid);
-        h.update(&self.shader_binary_version.to_le_bytes());
-    }
-
     pub(crate) fn dir_name(&self) -> String {
         let mut h = blake3::Hasher::new();
         h.update(b"pengvin-shader-objects-v2");
-        self.hash_device(&mut h);
+        h.update(&self.shader_binary_uuid);
+        h.update(&self.shader_binary_version.to_le_bytes());
         h.update(&self.translator);
         h.update(&self.layout);
         let digest = h.finalize();
@@ -144,7 +127,8 @@ impl ObjectStoreIdentity {
     pub(crate) fn spirv_dir_name(&self) -> String {
         let mut h = blake3::Hasher::new();
         h.update(b"pengvin-shader-objects-spirv-v1");
-        self.hash_device(&mut h);
+        h.update(&self.shader_binary_uuid);
+        h.update(&self.shader_binary_version.to_le_bytes());
         h.update(&self.layout);
         let digest = h.finalize();
         let hex: String = digest.as_bytes()[..8]
@@ -196,34 +180,9 @@ impl ObjectStoreStats {
     }
 }
 
-use pengvin_core::bench_stats::ShaderObjectCache;
-
-static CACHE_OPENED: std::sync::OnceLock<fn(ShaderObjectCache)> = std::sync::OnceLock::new();
-
-pub(super) fn on_cache_opened(report: fn(ShaderObjectCache)) {
-    let _ = CACHE_OPENED.set(report);
-}
-
-fn report_cache_opened(root: &Path, listed: impl FnOnce() -> usize) {
-    if let Some(report) = CACHE_OPENED.get()
-        && let Some(cache) = cache_observation(root, listed())
-    {
-        report(cache);
-    }
-}
-
-fn cache_observation(root: &Path, listed: usize) -> Option<ShaderObjectCache> {
-    Some(ShaderObjectCache {
-        key: root.file_name()?.to_str()?.to_owned(),
-        listed,
-    })
-}
-
 pub(crate) struct ObjectStore {
     root: PathBuf,
     spirv_root: PathBuf,
-    merged_root: PathBuf,
-    leases: [Option<File>; 3],
     hits: AtomicU64,
     delta_hits: AtomicU64,
     misses: AtomicU64,
@@ -237,24 +196,12 @@ impl ObjectStore {
     pub(crate) fn open(base_dir: PathBuf, identity: ObjectStoreIdentity) -> Self {
         let root = base_dir.join(identity.dir_name());
         let spirv_root = base_dir.join(identity.spirv_dir_name());
-        let merged_root = base_dir.join(format!("{}-merged", identity.dir_name()));
-        let leases = [&root, &spirv_root, &merged_root].map(|dir| match hold_directory(dir) {
-            Ok(file) => Some(file),
-            Err(err) => {
-                tracing::warn!(%err, path = %dir.display(), "could not protect shader cache from pruning");
-                None
-            }
-        });
         if preload::on() {
             preload::start(&root);
-        } else {
-            report_cache_opened(&root, || preload::listed_count(&root));
         }
         Self {
             root,
             spirv_root,
-            merged_root,
-            leases,
             hits: AtomicU64::new(0),
             delta_hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -265,37 +212,8 @@ impl ObjectStore {
         }
     }
 
-    /// Removes, on a thread of its own, the directories other identities left beside this store's.
-    pub(crate) fn prune_other_identities(&self) {
-        if self.leases.iter().any(Option::is_none) {
-            return;
-        }
-        let Some(base) = self.root.parent().map(Path::to_path_buf) else {
-            return;
-        };
-        let open = self.dir_names();
-        let pruned = std::thread::Builder::new()
-            .name("shader-objects-prune".into())
-            .spawn(move || prune_other_identities(&base, &open));
-        if let Err(err) = pruned {
-            tracing::warn!(%err, "shader objects of other identities left on disk");
-        }
-    }
-
-    /// The names of this store's own directories under the store base.
-    fn dir_names(&self) -> Vec<String> {
-        [&self.root, &self.spirv_root, &self.merged_root]
-            .iter()
-            .filter_map(|dir| dir.file_name()?.to_str().map(str::to_owned))
-            .collect()
-    }
-
     pub(crate) fn root(&self) -> &Path {
         &self.root
-    }
-
-    pub(super) fn cache_observation(&self) -> Option<ShaderObjectCache> {
-        cache_observation(&self.root, preload::listed_count(&self.root))
     }
 
     fn entry_path_in(dir: &Path, key: &[u8; 32]) -> PathBuf {
@@ -312,7 +230,7 @@ impl ObjectStore {
             return None;
         }
         let path = Self::entry_path_in(&self.spirv_root, spirv_key);
-        let start = pengvin_probe::ON.then(std::time::Instant::now);
+        let start = std::time::Instant::now();
         let mut raw = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
@@ -323,9 +241,7 @@ impl ObjectStore {
             }
         };
         let checked = check_entry(&raw);
-        if let Some(start) = start {
-            OBJECT_IO.note_disk(!super::compiler::on_worker(), start.elapsed().as_micros() as u64);
-        }
+        OBJECT_IO.note_disk(!super::compiler::on_worker(), start.elapsed().as_micros() as u64);
         if let Err(why) = checked {
             self.corrupt.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(path = %path.display(), %why, "ignoring corrupt spirv-keyed shader object entry");
@@ -349,27 +265,6 @@ impl ObjectStore {
         self.save_in(&self.spirv_root, spirv_key, binary)
     }
 
-    /// Records that the object `key` is the merged object of translation `merged` run as
-    /// program `variant` ([`pengvin_shader::merge`]).
-    pub(crate) fn save_merged(&self, key: &[u8; 32], merged: &[u8; 32], variant: u32) -> std::io::Result<usize> {
-        let mut record = merged.to_vec();
-        record.extend_from_slice(&variant.to_le_bytes());
-        self.save_in(&self.merged_root, key, &record)
-    }
-
-    /// The merged translation and the variant the object `key` runs as, when one was recorded.
-    pub(crate) fn load_merged(&self, key: &[u8; 32]) -> Option<([u8; 32], u32)> {
-        if SET_ASIDE.load(Ordering::Relaxed) {
-            return None;
-        }
-        let raw = std::fs::read(Self::entry_path_in(&self.merged_root, key)).ok()?;
-        check_entry(&raw).ok()?;
-        let record = raw.get(HEADER_LEN..).filter(|r| r.len() == 36)?;
-        let merged: [u8; 32] = record[..32].try_into().ok()?;
-        let variant = u32::from_le_bytes(record[32..].try_into().ok()?);
-        (variant < pengvin_shader::merge::MAX_PROGRAMS as u32).then_some((merged, variant))
-    }
-
     pub(crate) fn load(&self, key: &[u8; 32]) -> Option<Vec<u8>> {
         if SET_ASIDE.load(Ordering::Relaxed) {
             return None;
@@ -378,16 +273,14 @@ impl ObjectStore {
             preload::start(&self.root);
             preload::used(key);
             if let Some(binary) = preload::take(key) {
-                if pengvin_probe::ON {
-                    OBJECT_IO.note_preload_hit();
-                }
+                OBJECT_IO.note_preload_hit();
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 self.bytes_loaded.fetch_add(binary.len() as u64, Ordering::Relaxed);
                 return Some(binary);
             }
         }
         let path = self.entry_path(key);
-        let start = pengvin_probe::ON.then(std::time::Instant::now);
+        let start = std::time::Instant::now();
         let mut raw = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -402,9 +295,7 @@ impl ObjectStore {
             }
         };
         let checked = check_entry(&raw);
-        if let Some(start) = start {
-            OBJECT_IO.note_disk(!super::compiler::on_worker(), start.elapsed().as_micros() as u64);
-        }
+        OBJECT_IO.note_disk(!super::compiler::on_worker(), start.elapsed().as_micros() as u64);
         if let Err(why) = checked {
             self.corrupt.fetch_add(1, Ordering::Relaxed);
             self.misses.fetch_add(1, Ordering::Relaxed);
@@ -540,97 +431,8 @@ fn check_entry(raw: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn hold_directory(path: &Path) -> std::io::Result<File> {
-    loop {
-        std::fs::create_dir_all(path)?;
-        let file = match File::open(path) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            result => result?,
-        };
-        file.lock_shared()?;
-        if file.metadata()?.nlink() != 0 {
-            return Ok(file);
-        }
-    }
-}
-
-fn idle_directory(dir: &Path) -> Option<File> {
-    let file = File::open(dir).ok()?;
-    file.try_lock().ok()?;
-    (file.metadata().ok()?.nlink() != 0).then_some(file)
-}
-
-/// The directory name prefixes of each store layout, with how many identities other than the open one keep their
-/// directories on disk. Two installed versions, or two cards in one machine, alternate identities, so the most
-/// recently used other one of each kind is kept; `v1-` is a layout no build reads any more.
-const IDENTITY_KINDS: [(&str, usize); 3] = [("v2-", 1), ("spirv-v1-", 1), ("v1-", 0)];
-
-/// A `v2-<hex>` store keeps its merged records beside it in `v2-<hex>-merged`: the two are one identity.
-const MERGED_SUFFIX: &str = "-merged";
-
-/// Removes the directories of other identities under `base`, past the most recently used few of each kind, after
-/// marking the open ones used. Every update that changes the translator or RADV starts new ones, at ~0.7 GB each.
-fn prune_other_identities(base: &Path, open: &[String]) {
-    let identity = |name: &str| name.strip_suffix(MERGED_SUFFIX).unwrap_or(name).to_owned();
-    let now = std::time::SystemTime::now();
-    for name in open {
-        let _ = std::fs::File::open(base.join(name)).and_then(|dir| dir.set_modified(now));
-    }
-    let open: Vec<String> = open.iter().map(|name| identity(name)).collect();
-    let Ok(entries) = std::fs::read_dir(base) else {
-        return;
-    };
-    // Each other identity with its kind, its most recent use over its directories, and the directories.
-    let mut others: Vec<(String, usize, std::time::SystemTime, Vec<PathBuf>)> = Vec::new();
-    for entry in entries.flatten().filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())) {
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        let id = identity(&name);
-        let Some(kind) = IDENTITY_KINDS.iter().position(|(prefix, _)| {
-            id.strip_prefix(prefix).is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-        }) else {
-            continue;
-        };
-        if open.contains(&id) || (id != name && !id.starts_with("v2-")) {
-            continue;
-        }
-        let Ok(used) = entry.metadata().and_then(|meta| meta.modified()) else {
-            return;
-        };
-        match others.iter_mut().find(|other| other.0 == id) {
-            Some(other) => {
-                other.2 = other.2.max(used);
-                other.3.push(entry.path());
-            }
-            None => others.push((id, kind, used, vec![entry.path()])),
-        }
-    }
-    others.sort_by(|a, b| b.2.cmp(&a.2));
-    for (kind, (_, kept)) in IDENTITY_KINDS.iter().enumerate() {
-        for (_, _, _, dirs) in others.iter().filter(|other| other.1 == kind).skip(*kept) {
-            let Some(_leases) = dirs.iter().map(|dir| idle_directory(dir)).collect::<Option<Vec<_>>>() else {
-                continue;
-            };
-            for dir in dirs {
-                match std::fs::remove_dir_all(dir) {
-                    Ok(()) => tracing::info!(dir = %dir.display(), "shader objects of another identity removed"),
-                    Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                        tracing::warn!(%err, dir = %dir.display(), "shader objects of another identity not removed");
-                    }
-                    Err(_) => {}
-                }
-            }
-        }
-    }
-}
-
 pub(crate) fn resolve_object_store_dir() -> PathBuf {
-    objects_in(&crate::settings::settings().cache)
-}
-
-pub(super) fn objects_in(cache: &Path) -> PathBuf {
-    cache.join("shader-objects")
+    crate::settings::settings().cache.join("shader-objects")
 }
 
 /// Warm Manifest v2 lives beside the identity-sharded object store root, never
@@ -680,7 +482,7 @@ mod preload {
     use std::collections::{HashMap, HashSet};
     use std::io::Write as _;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::OnceLock;
     use pengvin_probe::Mutex;
 
@@ -710,6 +512,8 @@ mod preload {
     static KEPT: Mutex<Option<HashMap<[u8; 32], Vec<u8>>>> = Mutex::new(None);
     static USED: OnceLock<Mutex<UsedKeys>> = OnceLock::new();
     static STARTED: OnceLock<()> = OnceLock::new();
+    static TAKEN: AtomicU64 = AtomicU64::new(0);
+    static MISSED: AtomicU64 = AtomicU64::new(0);
 
     fn used_keys() -> &'static Mutex<UsedKeys> {
         USED.get_or_init(|| Mutex::new(UsedKeys::default()))
@@ -731,22 +535,27 @@ mod preload {
     }
 
     pub(super) fn take(key: &[u8; 32]) -> Option<Vec<u8>> {
-        KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|k| k.remove(key))
+        let got = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|k| k.remove(key));
+        if got.is_some() {
+            TAKEN.fetch_add(1, Ordering::Relaxed);
+        } else {
+            MISSED.fetch_add(1, Ordering::Relaxed);
+        }
+        got
     }
 
     pub(super) fn start(root: &Path) {
         if STARTED.set(()).is_err() {
             return;
         }
-        let worker_root = root.to_path_buf();
-        if let Err(why) = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "pengvin-objects-preload", 0, move || run(worker_root)) {
+        let root = root.to_path_buf();
+        if let Err(why) = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "pengvin-objects-preload", 0, move || run(root)) {
             tracing::warn!(%why, "shader objects: no thread to preload with");
-            super::report_cache_opened(root, || listed_count(root));
         }
     }
 
     fn keys_of(bytes: &[u8]) -> Vec<[u8; 32]> {
-        bytes.as_chunks::<32>().0.to_vec()
+        bytes.chunks_exact(32).map(|c| c.try_into().expect("32 bytes")).collect()
     }
 
     fn dedup_and_cap_slice(raw: &[[u8; 32]], max_keys: usize) -> Vec<[u8; 32]> {
@@ -774,16 +583,6 @@ mod preload {
         (unique, changed)
     }
 
-    fn listed_keys(root: &Path, max_keys: usize) -> (Vec<[u8; 32]>, bool) {
-        std::fs::read(root.join(FILE))
-            .map(|bytes| dedup_and_cap_keys(&bytes, max_keys))
-            .unwrap_or_default()
-    }
-
-    pub(super) fn listed_count(root: &Path) -> usize {
-        listed_keys(root, MAX_KEYS).0.len()
-    }
-
     fn rewrite_keys(root: &Path, keys: &[[u8; 32]]) {
         let _ = std::fs::create_dir_all(root);
         let final_path = root.join(FILE);
@@ -808,7 +607,9 @@ mod preload {
 
     impl KeyLog {
         fn open(root: PathBuf, max_keys: usize) -> (Self, Vec<[u8; 32]>) {
-            let (listed, needs_rewrite) = listed_keys(&root, max_keys);
+            let (listed, needs_rewrite) = std::fs::read(root.join(FILE))
+                .map(|b| dedup_and_cap_keys(&b, max_keys))
+                .unwrap_or_default();
             if needs_rewrite {
                 rewrite_keys(&root, &listed);
             }
@@ -857,7 +658,6 @@ mod preload {
 
     fn run(root: PathBuf) {
         let (mut key_log, listed) = KeyLog::open(root.clone(), MAX_KEYS);
-        super::report_cache_opened(&root, || listed.len());
         *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(HashMap::new());
         let started = std::time::Instant::now();
         let (mut read, mut bytes) = (0u64, 0u64);
@@ -897,6 +697,8 @@ mod preload {
             if !batch.is_empty() {
                 key_log.record(&batch);
             }
+            let left = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len);
+            tracing::debug!(taken = TAKEN.load(Ordering::Relaxed), missed = MISSED.load(Ordering::Relaxed), left, "shader objects: preload");
         }
     }
 }
@@ -907,7 +709,6 @@ mod tests {
 
     fn test_identity() -> ObjectStoreIdentity {
         ObjectStoreIdentity {
-            device: (0x1002, 0x7550),
             shader_binary_uuid: [0x11; 16],
             shader_binary_version: 3,
             translator: [0x22; 32],
@@ -960,100 +761,6 @@ mod tests {
     }
 
     #[test]
-    fn pruning_removes_other_identities_past_the_most_recent_of_each_kind() {
-        let scratch = Scratch::new("prune");
-        let hours_ago = |hours: u64| std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600);
-        let age = |dir: &Path, hours: u64| std::fs::File::open(dir).unwrap().set_modified(hours_ago(hours)).unwrap();
-        let store = scratch.store();
-        let (k, merged) = (key(0x5a, 0x01), key(0x77, 0x01));
-        store.save(&k, b"radv-shader-binary-bytes").unwrap();
-        store.save_spirv(&k, b"spirv-bytes").unwrap();
-        store.save_merged(&k, &merged, 3).unwrap();
-        let open = store.dir_names();
-        for name in &open {
-            age(&scratch.0.join(name), 5);
-        }
-        // An identity's `-merged` directory goes with its store, and its most recent use counts for both.
-        let others = [
-            ("v2-aaaaaaaaaaaaaaaa", 1, true),
-            ("v2-aaaaaaaaaaaaaaaa-merged", 6, true),
-            ("spirv-v1-aaaaaaaaaaaaaaaa", 1, true),
-            ("v2-bbbbbbbbbbbbbbbb", 2, false),
-            ("v2-bbbbbbbbbbbbbbbb-merged", 2, false),
-            ("spirv-v1-bbbbbbbbbbbbbbbb", 2, false),
-            ("v1-cccccccccccccccc", 0, false),
-            ("unrelated", 9, true),
-        ];
-        for (name, hours, _) in others {
-            let dir = scratch.0.join(name);
-            std::fs::create_dir_all(dir.join("ab")).unwrap();
-            std::fs::write(dir.join("ab").join("entry.sobj"), b"x").unwrap();
-            age(&dir, hours);
-        }
-        std::fs::write(scratch.0.join("v2-a-file"), b"x").unwrap();
-
-        prune_other_identities(&scratch.0, &open);
-
-        for name in &open {
-            assert!(scratch.0.join(name).is_dir(), "the open store's {name}");
-        }
-        assert_eq!(store.load_merged(&k), Some((merged, 3)));
-        for (name, _, kept) in others {
-            assert_eq!(scratch.0.join(name).is_dir(), kept, "{name}");
-        }
-        assert!(scratch.0.join("v2-a-file").is_file());
-        let open_used = std::fs::metadata(store.root()).unwrap().modified().unwrap();
-        assert!(open_used > hours_ago(1), "the open store is marked used, so another identity's run keeps it");
-    }
-
-    #[test]
-    fn benchmark_lists_distinct_preload_keys_for_the_active_store_only() {
-        let scratch = Scratch::new("benchmark-cache");
-        let store = scratch.store();
-        let other_identity = ObjectStoreIdentity { shader_binary_version: 99, ..test_identity() };
-        let other = ObjectStore::open(scratch.0.clone(), other_identity);
-        std::fs::create_dir_all(other.root()).unwrap();
-        std::fs::write(other.root().join("used.keys"), [1; 32]).unwrap();
-
-        let cold = store.cache_observation().unwrap();
-        assert_eq!(cold.key, test_identity().dir_name());
-        assert_eq!(cold.listed, 0);
-
-        std::fs::create_dir_all(store.root()).unwrap();
-        std::fs::write(store.root().join("used.keys"), [[1; 32], [2; 32], [1; 32]].concat()).unwrap();
-        let warm = store.cache_observation().unwrap();
-        assert_eq!(warm.key, cold.key);
-        assert_eq!(warm.listed, 2);
-    }
-
-    #[test]
-    fn a_merged_record_loads_only_as_it_was_saved() {
-        let scratch = Scratch::new("merged");
-        let store = scratch.store();
-        let merged = key(0x77, 0x01);
-        let cases: [(&str, u32, Option<&[u8]>, Option<([u8; 32], u32)>); 3] = [
-            ("a record as saved", 3, None, Some((merged, 3))),
-            ("a variant past the last program", pengvin_shader::merge::MAX_PROGRAMS as u32, None, None),
-            ("a record with a word more", 3, Some(&[0, 0, 0, 0]), None),
-        ];
-        for (k, (what, variant, extra, want)) in cases.into_iter().enumerate() {
-            // Arrange
-            let member = key(0x10, k as u8);
-            match extra {
-                None => store.save_merged(&member, &merged, variant).map(drop),
-                Some(extra) => store.save_in(&store.merged_root, &member, &[merged.as_slice(), &variant.to_le_bytes(), extra].concat()).map(drop),
-            }
-            .expect("saved");
-
-            // Act
-            let got = store.load_merged(&member);
-
-            // Assert
-            assert_eq!(got, want, "{what}");
-        }
-    }
-
-    #[test]
     fn another_identity_does_not_see_the_entries() {
         let scratch = Scratch::new("identity");
         let k = key(0x01, 0x02);
@@ -1080,8 +787,7 @@ mod tests {
 
     #[test]
     fn a_damaged_entry_file_is_one_corrupt_miss() {
-        type Damage = fn(&mut Vec<u8>);
-        let cases: [(&str, Damage); 7] = [
+        let cases: [(&str, fn(&mut Vec<u8>)); 7] = [
             ("truncated", |raw| raw.truncate(raw.len() - 5)),
             ("truncated-header", |raw| raw.truncate(HEADER_LEN - 1)),
             ("flipped", |raw| raw[HEADER_LEN + 4] ^= 0x01),
@@ -1122,7 +828,6 @@ mod tests {
     fn spirv_delta_store_reuses_binary_across_translator_builds_and_isolates_driver_or_layout() {
         let scratch = Scratch::new("spirv-delta");
         let id_a = ObjectStoreIdentity {
-            device: (0x1002, 0x7550),
             shader_binary_uuid: [0x22; 16],
             shader_binary_version: 1,
             translator: [0xAA; 32],
@@ -1143,11 +848,6 @@ mod tests {
         let binary = b"compiled-driver-binary".to_vec();
         store_a.save(&key, &binary).unwrap();
         store_a.save_spirv(&spirv_key, &binary).unwrap();
-
-        let other_gpu = ObjectStoreIdentity { device: (0x1002, 0x73df), ..id_a };
-        let other = ObjectStore::open(scratch.0.clone(), other_gpu);
-        assert_eq!(other.load(&key), None);
-        assert_eq!(other.load_spirv(&spirv_key), None);
 
         let store_b = ObjectStore::open(scratch.0.clone(), id_b);
         assert_eq!(store_b.load(&key), None);

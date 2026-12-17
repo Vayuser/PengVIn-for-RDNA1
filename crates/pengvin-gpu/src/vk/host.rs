@@ -575,9 +575,6 @@ impl TitleMemory {
 pub struct ProviderFacts {
     pub memory_waits_on_card: bool,
     pub rect_lists_on_card: bool,
-    /// A draw sets the console's per-pixel sample mask on the card (`vkCmdSetQuadMaskPENGVIN`); elsewhere every
-    /// pixel stage reads it as a push word.
-    pub quad_mask_on_card: bool,
     pub shows_device_memory: bool,
 }
 
@@ -592,14 +589,9 @@ impl ProviderFacts {
             Some(f) => f.rect_list == VK_PRIMITIVE_TOPOLOGY_RECT_LIST_RADV,
             None => false,
         };
-        let quad_mask = match unified {
-            Some(f) => f.quad_mask,
-            None => false,
-        };
         Self {
             memory_waits_on_card: memory_wait,
             rect_lists_on_card: rect_lists,
-            quad_mask_on_card: quad_mask,
             shows_device_memory: driver_identity,
         }
     }
@@ -1325,7 +1317,7 @@ impl TargetCaps {
 const NVIDIA_F32_DENORMALS: F32Denormals = F32Denormals { flush_to_zero: false, preserve: false, independence: 1 };
 
 pub fn nvidia_target() -> pengvin_shader::Target {
-    let mut base = pengvin_shader::Target { turns: false, quad_mask_word: true, ..pengvin_shader::Target::default() };
+    let mut base = pengvin_shader::Target { turns: false, ..pengvin_shader::Target::default() };
     ShaderFacts::resolve(VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, false, NVIDIA_F32_DENORMALS, 49_152, 28_672, 32_768)
         .apply(&mut base);
     let caps = TargetCaps::resolve(false, true, true, VK_SHADER_STAGE_COMPUTE_BIT, 32, 32, true, [true, true], true);
@@ -1563,7 +1555,6 @@ impl Host {
             native_mix_f16: self.native_mix_f16,
             turns: self.unified.is_some(),
             f2i_sat: self.native_mix_f16,
-            quad_mask_word: !self.provider.quad_mask_on_card,
             fragment_barycentric: self.target_caps.fragment_barycentric,
             gfx11_native_buffers: self.gfx11_0(),
             gfx11_mix_flushes_denormals: self.gfx11_0(),
@@ -1857,7 +1848,7 @@ mod tests {
 
     fn every_host() -> Vec<(Facts, Host)> {
         let radv = |gfx_version| {
-            Some(UmFeatures { rect_list: VK_PRIMITIVE_TOPOLOGY_RECT_LIST_RADV, memory_wait: true, gfx_version, quad_mask: true })
+            Some(UmFeatures { rect_list: VK_PRIMITIVE_TOPOLOGY_RECT_LIST_RADV, memory_wait: true, gfx_version })
         };
         let mut hosts = Vec::new();
         for driver in [VK_DRIVER_ID_MESA_RADV, VK_DRIVER_ID_NVIDIA_PROPRIETARY] {
@@ -1945,7 +1936,6 @@ mod tests {
                 rect_list: VK_PRIMITIVE_TOPOLOGY_RECT_LIST_RADV,
                 memory_wait: true,
                 gfx_version: 0x0a03,
-                quad_mask: true,
             }),
             arena: false,
             portable: Portable::Off,

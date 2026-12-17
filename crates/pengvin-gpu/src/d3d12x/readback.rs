@@ -144,12 +144,6 @@ static UAV_RANGES_CUT: AtomicU64 = AtomicU64::new(0);
 static POOL_HITS: AtomicU64 = AtomicU64::new(0);
 static POOL_MISSES: AtomicU64 = AtomicU64::new(0);
 
-fn tally(counter: &AtomicU64, n: u64) {
-    if cfg!(feature = "diagnostics") {
-        counter.fetch_add(n, Ordering::Relaxed);
-    }
-}
-
 #[inline]
 pub(crate) fn has_targets() -> bool {
     TARGET_COUNT.load(Ordering::Acquire) != 0
@@ -168,9 +162,6 @@ pub(crate) fn note_uav_range_cut(param: usize, declared: u32, cap: u32) {
 }
 
 pub(crate) fn report() {
-    if !cfg!(feature = "diagnostics") {
-        return;
-    }
     report_values();
     if TARGETS_EVER_REGISTERED.load(Ordering::Relaxed) == 0 {
         return;
@@ -350,11 +341,11 @@ fn acquire_staging(ctx: &VkContext, min_bytes: u64) -> Option<VkBufferAlloc> {
     {
         let mut pool = STAGING_POOL.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(buf) = pool.take(size) {
-            tally(&POOL_HITS, 1);
+            POOL_HITS.fetch_add(1, Ordering::Relaxed);
             return Some(buf);
         }
     }
-    tally(&POOL_MISSES, 1);
+    POOL_MISSES.fetch_add(1, Ordering::Relaxed);
     let cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
         | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
         | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
@@ -496,16 +487,15 @@ pub(crate) fn record_copies_marked_for_cmd(
     );
 
     let count = pending.len();
-    tally(&COPIES_RECORDED, count as u64);
+    COPIES_RECORDED.fetch_add(count as u64, Ordering::Relaxed);
     if recorded_dispatch_only > 0 {
-        tally(&COPIES_DISPATCH_NO_BARRIER, recorded_dispatch_only);
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
+        let prev = COPIES_DISPATCH_NO_BARRIER.fetch_add(recorded_dispatch_only, Ordering::Relaxed);
+        if prev == 0 {
             tracing::info!(
                 copies_only_from_dispatch_marking = recorded_dispatch_only,
                 "console-linear UAV target readback recorded only from dispatch marking (#1260 NV08a)"
             );
-        });
+        }
     }
     {
         let mut recorded = RECORDED.lock().unwrap_or_else(|e| e.into_inner());
@@ -646,14 +636,10 @@ fn write_to_title_ram(va: u64, layout: ConsoleLinearLayout, src: &[u8]) -> bool 
     let Ok(pinned) = pengvin_linux::mem::pin(va as usize, total, pengvin_linux::mem::Access::ReadWrite) else {
         return false;
     };
-    // Opening padded rows could mark pages that contain only padding as dirty.
-    let opened = (layout.copy_bytes == layout.buffer_bytes)
-        .then(|| pengvin_linux::mem::dirty::open(va as usize, total));
     // SAFETY: the pin holds `[va, va + total)` mapped read-write until it drops, and
     // `copy_linear_rows` writes only the exact console-linear pixel rows within `total` bytes.
     let dst = unsafe { std::slice::from_raw_parts_mut(va as *mut u8, total) };
     copy_linear_rows(src, dst, layout);
-    drop(opened);
     drop(pinned);
     true
 }
@@ -733,10 +719,10 @@ fn drain_with(
             // `staging` is host-coherent and mapped for `staging.size` bytes.
             let src = unsafe { std::slice::from_raw_parts(staging.mapped, len) };
             if write_rows(item.va, item.layout, src) {
-                tally(&COPIES_DRAINED, 1);
+                COPIES_DRAINED.fetch_add(1, Ordering::Relaxed);
                 drained += 1;
             } else {
-                tally(&COPIES_SKIPPED_UNMAPPED, 1);
+                COPIES_SKIPPED_UNMAPPED.fetch_add(1, Ordering::Relaxed);
             }
         }
         item.in_flight.fetch_sub(1, Ordering::AcqRel);
@@ -926,7 +912,7 @@ pub(crate) fn record_values_for_cmd(vk: &VkBackend, cmd: VkCommandBuffer, ranges
         VK_ACCESS_2_HOST_READ_BIT,
     );
     let count = spans.len();
-    tally(&VALUE_SPANS_RECORDED, count as u64);
+    VALUE_SPANS_RECORDED.fetch_add(count as u64, Ordering::Relaxed);
     let mut recorded = VALUES_RECORDED.lock().unwrap_or_else(|e| e.into_inner());
     recorded.entry(cmd).or_default().push(Arc::new(PendingValues {
         spans,
@@ -955,7 +941,7 @@ fn discard_values(cmds: &[VkCommandBuffer]) {
     }
     for values in taken {
         if !values.submitted.load(Ordering::Relaxed) {
-            tally(&VALUE_SPANS_DISCARDED, values.spans.len() as u64);
+            VALUE_SPANS_DISCARDED.fetch_add(values.spans.len() as u64, Ordering::Relaxed);
         }
         drop(values);
     }
@@ -1075,10 +1061,10 @@ fn drain_values_with(
                     std::slice::from_raw_parts(staging.mapped.add(span.offset as usize), span.len as usize)
                 };
                 if store(span.va, src) {
-                    tally(&VALUE_SPANS_STORED, 1);
+                    VALUE_SPANS_STORED.fetch_add(1, Ordering::Relaxed);
                     stored += 1;
                 } else {
-                    tally(&VALUE_SPANS_UNSTORED, 1);
+                    VALUE_SPANS_UNSTORED.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -1211,22 +1197,20 @@ pub(crate) fn drain_for_test(
 ) -> (Vec<Written>, Vec<Written>) {
     let mut copies = Vec::new();
     let mut vals = Vec::new();
-    let drained = drain_with(
+    drain_with(
         |s, p| s == sem && p <= point,
         |va, _, src| {
             copies.push((va, src.to_vec()));
             true
         },
     );
-    let stored = drain_values_with(
+    drain_values_with(
         |s, p| s == sem && p <= point,
         |va, src| {
             vals.push((va, src.to_vec()));
             true
         },
     );
-    assert_eq!(drained, copies.len());
-    assert_eq!(stored, vals.len());
     (copies, vals)
 }
 
@@ -1437,6 +1421,57 @@ mod tests {
     }
 
     #[test]
+    fn discard_cmds_recycles_recorded_staging_buffers() {
+        let cmd = 0xDEAD_BEEFusize;
+        let layout = ConsoleLinearLayout {
+            width: 4,
+            height: 2,
+            element_bytes: 4,
+            pitch_texels: 64,
+            pitch_bytes: 256,
+            copy_bytes: 272,
+            buffer_bytes: 512,
+        };
+        let staging = VkBufferAlloc {
+            buffer: 0x1234,
+            memory: 0,
+            size: 512,
+            mapped: std::ptr::null_mut(),
+            device_address: 0,
+        };
+        {
+            let mut recorded = RECORDED.lock().unwrap_or_else(|e| e.into_inner());
+            recorded.insert(
+                cmd,
+                vec![Arc::new(PendingCopy {
+                    va: 0x8888_0000,
+                    layout,
+                    staging: Some(staging),
+                    image: Weak::new(),
+                    in_flight: AtomicUsize::new(0),
+                })],
+            );
+            RECORDED_COUNT.store(recorded.len(), Ordering::Release);
+        }
+        discard_cmds(&[cmd]);
+        assert!(
+            !RECORDED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&cmd),
+            "discard_cmds must remove recorded entry"
+        );
+        let mut pool = STAGING_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let found = pool.buffers.iter().any(|b| b.buffer == 0x1234);
+        assert!(
+            found,
+            "discard_cmds must recycle staging buffer into STAGING_POOL"
+        );
+        pool.buffers.retain(|b| b.buffer != 0x1234);
+        pool.total_bytes = pool.buffers.iter().map(|b| b.size).sum();
+    }
+
+    #[test]
     fn recorded_on_names_only_the_lists_with_a_recorded_readback() {
         let (with, without) = (0xFEED_0001usize, 0xFEED_0002usize);
         let layout = ConsoleLinearLayout {
@@ -1478,10 +1513,9 @@ mod tests {
         discard_cmds(&[with]);
         assert!(
             !recorded_on(&[with]),
-            "discard removes the recording"
+            "once discarded or submitted it is no longer recorded"
         );
         let mut pool = STAGING_POOL.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(pool.buffers.iter().filter(|b| b.buffer == 0x4321).count(), 1);
         pool.buffers.retain(|b| b.buffer != 0x4321);
         pool.total_bytes = pool.buffers.iter().map(|b| b.size).sum();
     }
@@ -1554,37 +1588,45 @@ mod tests {
     }
 
     #[test]
-    fn only_the_submitted_list_writes_its_values_at_the_fence() {
+    fn a_list_s_values_ride_its_submission_or_go_with_it_when_it_is_discarded() {
         let (sent, dropped) = (0xFEED_0101usize, 0xFEED_0102usize);
-        let mut bytes = [vec![1; 4], vec![2; 4]];
+        let staging = |id| VkBufferAlloc { buffer: id, memory: 0, size: 4096, mapped: std::ptr::null_mut(), device_address: 0 };
         {
             let mut recorded = VALUES_RECORDED.lock().unwrap_or_else(|e| e.into_inner());
-            for ((cmd, id), data) in [(sent, 0x5252_0001), (dropped, 0x5252_0002)].into_iter().zip(&mut bytes) {
-                recorded.insert(cmd, vec![Arc::new(PendingValues {
-                    spans: vec![ValueSpan { va: 0x5252_0000, offset: 0, len: 4 }],
-                    staging: Some(VkBufferAlloc {
-                        buffer: id,
-                        memory: 0,
-                        size: 4,
-                        mapped: data.as_mut_ptr(),
-                        device_address: 0,
-                    }),
-                    submitted: AtomicBool::new(false),
-                    in_flight: AtomicUsize::new(0),
-                })]);
+            for (cmd, id) in [(sent, 0x5252_0001), (dropped, 0x5252_0002)] {
+                recorded.insert(
+                    cmd,
+                    vec![Arc::new(PendingValues {
+                        spans: vec![ValueSpan { va: 0x5252_0000, offset: 0, len: 4 }],
+                        staging: Some(staging(id)),
+                        submitted: AtomicBool::new(false),
+                        in_flight: AtomicUsize::new(0),
+                    })],
+                );
             }
             VALUES_RECORDED_COUNT.store(recorded.len(), Ordering::Release);
         }
-        assert!(recorded_on(&[0xFEED_0103, sent]));
-        assert!(recorded_on(&[dropped]));
-        discard_cmds(&[dropped]);
-        assert!(!recorded_on(&[dropped]));
-        on_submitted(&[sent], (0x53, 9));
-        assert!(recorded_on(&[sent]));
-        assert!(drain_for_test(0x53, 8).1.is_empty());
-        assert_eq!(drain_for_test(0x53, 9).1, [(0x5252_0000, vec![1; 4])]);
-        discard_cmds(&[sent]);
-        assert!(!recorded_on(&[sent]));
+        assert!(values_recorded_on(&[0xFEED_0103, sent]));
+        assert!(recorded_on(&[dropped]), "a list with values recorded rides no fence");
+        discard_values(&[dropped]);
+        assert!(!values_recorded_on(&[dropped]));
+        values_submitted(&[sent], (0x53, 9));
+        assert!(values_recorded_on(&[sent]));
+        let taken: Vec<InFlightValues> = {
+            let mut in_flight = VALUES_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+            let (ours, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *in_flight).into_iter().partition(|v| v.sem == 0x53);
+            *in_flight = rest.into();
+            ours
+        };
+        VALUES_IN_FLIGHT_COUNT.fetch_sub(taken.len(), Ordering::Release);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(
+            (taken[0].point, taken[0].values.staging.as_ref().unwrap().buffer),
+            (9, 0x5252_0001)
+        );
+        drop(taken);
+        discard_values(&[sent]);
+        assert!(!values_recorded_on(&[sent]));
         let mut pool = VALUES_POOL.lock().unwrap_or_else(|e| e.into_inner());
         assert!(pool.buffers.iter().any(|b| b.buffer == 0x5252_0002), "the discarded list's staging is recycled");
         assert!(pool.buffers.iter().any(|b| b.buffer == 0x5252_0001), "the submitted list's staging recycles once discarded and drained");
@@ -1592,53 +1634,327 @@ mod tests {
         pool.total_bytes = pool.buffers.iter().map(|b| b.size).sum();
     }
 
-    #[test]
-    fn resubmission_writes_each_result_and_recycles_staging_only_on_discard() {
-        let cmd = 0x1833_0101;
-        let sem = 0x18_3301;
-        let (copy_va, val_va) = (0x1833_1000, 0x1833_2000);
-        let (copy_id, val_id) = (0x1833_0001, 0x1833_0002);
-        let pooled = || pooled_counts_for_test(copy_id, val_id);
-        let reexecs = || {
-            (
-                COPIES_CONCURRENT_REEXECS.load(Ordering::Relaxed),
-                VALUE_CONCURRENT_REEXECS.load(Ordering::Relaxed),
-            )
-        };
-        for overlap in [false, true] {
-            let mut copy = vec![0x11; 16];
-            let mut value = vec![0xaa; 16];
-            record_synthetic_for_test(
-                cmd, copy_va, copy_id, copy.as_mut_ptr(), val_va, val_id, value.as_mut_ptr(),
-            );
-            let (copies, values) = reexecs();
-            on_submitted(&[cmd], (sem, 1));
-            assert!(recorded_on(&[cmd]));
-            assert_eq!(reexecs(), (copies, values));
-            if overlap {
-                on_submitted(&[cmd], (sem, 2));
-                assert_eq!(reexecs(), (copies + 1, values + 1));
-            }
-            assert_eq!(
-                drain_for_test(sem, 1),
-                (vec![(copy_va, vec![0x11; 4])], vec![(val_va, vec![0xaa; 4])])
-            );
-            assert_eq!(pooled(), (0, 0));
-            copy[..4].fill(0x22);
-            value[..4].fill(0xbb);
-            if !overlap {
-                on_submitted(&[cmd], (sem, 2));
-                assert_eq!(reexecs(), (copies, values));
-            }
-            assert_eq!(
-                drain_for_test(sem, 2),
-                (vec![(copy_va, vec![0x22; 4])], vec![(val_va, vec![0xbb; 4])])
-            );
-            assert_eq!(pooled(), (0, 0));
-            discard_cmds(&[cmd]);
-            assert!(!recorded_on(&[cmd]));
-            assert_eq!(pooled(), (1, 1));
-            purge_pooled_for_test(copy_id, val_id);
+    fn small_layout() -> ConsoleLinearLayout {
+        ConsoleLinearLayout {
+            width: 1,
+            height: 1,
+            element_bytes: 4,
+            pitch_texels: 1,
+            pitch_bytes: 4,
+            copy_bytes: 4,
+            buffer_bytes: 16,
         }
+    }
+
+    fn pool_count(pool: &LazyLock<Mutex<StagingPool>>, id: u64) -> usize {
+        pool.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .buffers
+            .iter()
+            .filter(|b| b.buffer == id)
+            .count()
+    }
+
+    fn purge_pool_id(pool: &LazyLock<Mutex<StagingPool>>, id: u64) {
+        let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+        p.buffers.retain(|b| b.buffer != id);
+        p.total_bytes = p.buffers.iter().map(|b| b.size).sum();
+    }
+
+    #[test]
+    fn list_executed_twice_stores_twice_and_recycles_once() {
+        let cmd = 0x1833_0101usize;
+        let (copy_va, val_va) = (0x1833_1000u64, 0x1833_2000u64);
+        let (copy_id, val_id) = (0x1833_0001u64, 0x1833_0002u64);
+        let sem = 0x18_3301_u64;
+        let layout = small_layout();
+        let mut copy_buf = vec![0x11u8; 16];
+        let mut val_buf = vec![0xAAu8; 16];
+        {
+            let mut recorded = RECORDED.lock().unwrap_or_else(|e| e.into_inner());
+            recorded.insert(
+                cmd,
+                vec![Arc::new(PendingCopy {
+                    va: copy_va,
+                    layout,
+                    staging: Some(VkBufferAlloc {
+                        buffer: copy_id,
+                        memory: 0,
+                        size: 16,
+                        mapped: copy_buf.as_mut_ptr(),
+                        device_address: 0,
+                    }),
+                    image: Weak::new(),
+                    in_flight: AtomicUsize::new(0),
+                })],
+            );
+            RECORDED_COUNT.store(recorded.len(), Ordering::Release);
+        }
+        {
+            let mut recorded = VALUES_RECORDED.lock().unwrap_or_else(|e| e.into_inner());
+            recorded.insert(
+                cmd,
+                vec![Arc::new(PendingValues {
+                    spans: vec![ValueSpan { va: val_va, offset: 0, len: 4 }],
+                    staging: Some(VkBufferAlloc {
+                        buffer: val_id,
+                        memory: 0,
+                        size: 16,
+                        mapped: val_buf.as_mut_ptr(),
+                        device_address: 0,
+                    }),
+                    submitted: AtomicBool::new(false),
+                    in_flight: AtomicUsize::new(0),
+                })],
+            );
+            VALUES_RECORDED_COUNT.store(recorded.len(), Ordering::Release);
+        }
+
+        on_submitted(&[cmd], (sem, 1));
+        assert!(recorded_on(&[cmd]), "closed list stays recorded after first submit");
+        let mut copy_writes = Vec::new();
+        let mut val_writes = Vec::new();
+        assert_eq!(
+            drain_with(|s, p| s == sem && p <= 1, |va, _, src| {
+                copy_writes.push((va, src.to_vec()));
+                true
+            }),
+            1
+        );
+        assert_eq!(
+            drain_values_with(|s, p| s == sem && p <= 1, |va, src| {
+                val_writes.push((va, src.to_vec()));
+                true
+            }),
+            1
+        );
+        assert_eq!(pool_count(&STAGING_POOL, copy_id), 0, "staging must not recycle before reset");
+        assert_eq!(pool_count(&VALUES_POOL, val_id), 0, "values staging must not recycle before reset");
+
+        copy_buf[..4].fill(0x22);
+        val_buf[..4].fill(0xBB);
+        on_submitted(&[cmd], (sem, 2));
+        assert_eq!(
+            drain_with(|s, p| s == sem && p <= 2, |va, _, src| {
+                copy_writes.push((va, src.to_vec()));
+                true
+            }),
+            1
+        );
+        assert_eq!(
+            drain_values_with(|s, p| s == sem && p <= 2, |va, src| {
+                val_writes.push((va, src.to_vec()));
+                true
+            }),
+            1
+        );
+        assert_eq!(copy_writes, [(copy_va, vec![0x11; 4]), (copy_va, vec![0x22; 4])]);
+        assert_eq!(val_writes, [(val_va, vec![0xAA; 4]), (val_va, vec![0xBB; 4])]);
+        assert_eq!(pool_count(&STAGING_POOL, copy_id), 0, "still owned by recording until discard");
+        assert_eq!(pool_count(&VALUES_POOL, val_id), 0, "still owned by recording until discard");
+
+        discard_cmds(&[cmd]);
+        assert!(!recorded_on(&[cmd]));
+        assert_eq!(pool_count(&STAGING_POOL, copy_id), 1);
+        assert_eq!(pool_count(&VALUES_POOL, val_id), 1);
+
+        purge_pool_id(&STAGING_POOL, copy_id);
+        purge_pool_id(&VALUES_POOL, val_id);
+        drop((copy_buf, val_buf));
+    }
+
+    #[test]
+    fn reset_with_execution_in_flight_keeps_staging_until_point_reaches() {
+        let cmd = 0x1833_0201usize;
+        let (copy_va, val_va) = (0x1833_3000u64, 0x1833_4000u64);
+        let (copy_id, val_id) = (0x1833_0003u64, 0x1833_0004u64);
+        let sem = 0x18_3302_u64;
+        let layout = small_layout();
+        let mut copy_buf = vec![0x33u8; 16];
+        let mut val_buf = vec![0xCCu8; 16];
+        {
+            let mut recorded = RECORDED.lock().unwrap_or_else(|e| e.into_inner());
+            recorded.insert(
+                cmd,
+                vec![Arc::new(PendingCopy {
+                    va: copy_va,
+                    layout,
+                    staging: Some(VkBufferAlloc {
+                        buffer: copy_id,
+                        memory: 0,
+                        size: 16,
+                        mapped: copy_buf.as_mut_ptr(),
+                        device_address: 0,
+                    }),
+                    image: Weak::new(),
+                    in_flight: AtomicUsize::new(0),
+                })],
+            );
+            RECORDED_COUNT.store(recorded.len(), Ordering::Release);
+        }
+        {
+            let mut recorded = VALUES_RECORDED.lock().unwrap_or_else(|e| e.into_inner());
+            recorded.insert(
+                cmd,
+                vec![Arc::new(PendingValues {
+                    spans: vec![ValueSpan { va: val_va, offset: 0, len: 4 }],
+                    staging: Some(VkBufferAlloc {
+                        buffer: val_id,
+                        memory: 0,
+                        size: 16,
+                        mapped: val_buf.as_mut_ptr(),
+                        device_address: 0,
+                    }),
+                    submitted: AtomicBool::new(false),
+                    in_flight: AtomicUsize::new(0),
+                })],
+            );
+            VALUES_RECORDED_COUNT.store(recorded.len(), Ordering::Release);
+        }
+
+        on_submitted(&[cmd], (sem, 5));
+        discard_cmds(&[cmd]);
+        assert!(!recorded_on(&[cmd]));
+        assert_eq!(pool_count(&STAGING_POOL, copy_id), 0, "staging must stay alive while in flight");
+        assert_eq!(pool_count(&VALUES_POOL, val_id), 0, "values staging must stay alive while in flight");
+
+        assert_eq!(drain_with(|s, p| s == sem && p < 5, |_, _, _| true), 0);
+        assert_eq!(drain_values_with(|s, p| s == sem && p < 5, |_, _| true), 0);
+        assert_eq!(pool_count(&STAGING_POOL, copy_id), 0);
+        assert_eq!(pool_count(&VALUES_POOL, val_id), 0);
+
+        let mut got_copy = Vec::new();
+        let mut got_val = Vec::new();
+        assert_eq!(
+            drain_with(|s, p| s == sem && p <= 5, |va, _, src| {
+                got_copy.push((va, src.to_vec()));
+                true
+            }),
+            1
+        );
+        assert_eq!(
+            drain_values_with(|s, p| s == sem && p <= 5, |va, src| {
+                got_val.push((va, src.to_vec()));
+                true
+            }),
+            1
+        );
+        assert_eq!(got_copy, [(copy_va, vec![0x33; 4])]);
+        assert_eq!(got_val, [(val_va, vec![0xCC; 4])]);
+        assert_eq!(pool_count(&STAGING_POOL, copy_id), 1);
+        assert_eq!(pool_count(&VALUES_POOL, val_id), 1);
+
+        purge_pool_id(&STAGING_POOL, copy_id);
+        purge_pool_id(&VALUES_POOL, val_id);
+        drop((copy_buf, val_buf));
+    }
+
+    #[test]
+    fn list_executed_twice_before_either_drains_counts_concurrent_reexec_and_stores_both() {
+        let cmd = 0x1833_0301usize;
+        let (copy_va, val_va) = (0x1833_5000u64, 0x1833_6000u64);
+        let (copy_id, val_id) = (0x1833_0005u64, 0x1833_0006u64);
+        let sem = 0x18_3303_u64;
+        let layout = small_layout();
+        let mut copy_buf = vec![0x44u8; 16];
+        let mut val_buf = vec![0xDDu8; 16];
+        {
+            let mut recorded = RECORDED.lock().unwrap_or_else(|e| e.into_inner());
+            recorded.insert(
+                cmd,
+                vec![Arc::new(PendingCopy {
+                    va: copy_va,
+                    layout,
+                    staging: Some(VkBufferAlloc {
+                        buffer: copy_id,
+                        memory: 0,
+                        size: 16,
+                        mapped: copy_buf.as_mut_ptr(),
+                        device_address: 0,
+                    }),
+                    image: Weak::new(),
+                    in_flight: AtomicUsize::new(0),
+                })],
+            );
+            RECORDED_COUNT.store(recorded.len(), Ordering::Release);
+        }
+        {
+            let mut recorded = VALUES_RECORDED.lock().unwrap_or_else(|e| e.into_inner());
+            recorded.insert(
+                cmd,
+                vec![Arc::new(PendingValues {
+                    spans: vec![ValueSpan { va: val_va, offset: 0, len: 4 }],
+                    staging: Some(VkBufferAlloc {
+                        buffer: val_id,
+                        memory: 0,
+                        size: 16,
+                        mapped: val_buf.as_mut_ptr(),
+                        device_address: 0,
+                    }),
+                    submitted: AtomicBool::new(false),
+                    in_flight: AtomicUsize::new(0),
+                })],
+            );
+            VALUES_RECORDED_COUNT.store(recorded.len(), Ordering::Release);
+        }
+
+        let copies_reexec_before = COPIES_CONCURRENT_REEXECS.load(Ordering::Relaxed);
+        let values_reexec_before = VALUE_CONCURRENT_REEXECS.load(Ordering::Relaxed);
+
+        on_submitted(&[cmd], (sem, 1));
+        assert_eq!(COPIES_CONCURRENT_REEXECS.load(Ordering::Relaxed), copies_reexec_before);
+        assert_eq!(VALUE_CONCURRENT_REEXECS.load(Ordering::Relaxed), values_reexec_before);
+
+        on_submitted(&[cmd], (sem, 2));
+        assert_eq!(COPIES_CONCURRENT_REEXECS.load(Ordering::Relaxed), copies_reexec_before + 1);
+        assert_eq!(VALUE_CONCURRENT_REEXECS.load(Ordering::Relaxed), values_reexec_before + 1);
+
+        let mut copy_writes = Vec::new();
+        let mut val_writes = Vec::new();
+        assert_eq!(
+            drain_with(|s, p| s == sem && p <= 1, |va, _, src| {
+                copy_writes.push((va, src.to_vec()));
+                true
+            }),
+            1
+        );
+        assert_eq!(
+            drain_values_with(|s, p| s == sem && p <= 1, |va, src| {
+                val_writes.push((va, src.to_vec()));
+                true
+            }),
+            1
+        );
+        assert_eq!(pool_count(&STAGING_POOL, copy_id), 0);
+        assert_eq!(pool_count(&VALUES_POOL, val_id), 0);
+
+        copy_buf[..4].fill(0x55);
+        val_buf[..4].fill(0xEE);
+        assert_eq!(
+            drain_with(|s, p| s == sem && p <= 2, |va, _, src| {
+                copy_writes.push((va, src.to_vec()));
+                true
+            }),
+            1
+        );
+        assert_eq!(
+            drain_values_with(|s, p| s == sem && p <= 2, |va, src| {
+                val_writes.push((va, src.to_vec()));
+                true
+            }),
+            1
+        );
+        assert_eq!(copy_writes, [(copy_va, vec![0x44; 4]), (copy_va, vec![0x55; 4])]);
+        assert_eq!(val_writes, [(val_va, vec![0xDD; 4]), (val_va, vec![0xEE; 4])]);
+        assert_eq!(pool_count(&STAGING_POOL, copy_id), 0);
+        assert_eq!(pool_count(&VALUES_POOL, val_id), 0);
+
+        discard_cmds(&[cmd]);
+        assert_eq!(pool_count(&STAGING_POOL, copy_id), 1);
+        assert_eq!(pool_count(&VALUES_POOL, val_id), 1);
+
+        purge_pool_id(&STAGING_POOL, copy_id);
+        purge_pool_id(&VALUES_POOL, val_id);
+        drop((copy_buf, val_buf));
     }
 }

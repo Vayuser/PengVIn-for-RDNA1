@@ -1,5 +1,6 @@
 //! Console-only flags (bits 24..31) are serialized as given: they decide where a stage finds its
 //! root arguments (`d3d12x::root_layout`).
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
@@ -592,23 +593,23 @@ unsafe fn serialize_versioned_bytes(desc: &VersionedDesc) -> Result<Vec<u8>, &'s
 }
 
 #[derive(Clone)]
-pub(crate) enum ParsedParam {
+enum ParsedParam {
     Table(Vec<DescriptorRange1>),
     Constants(RootConstants),
     Descriptor { kind: u32, desc: RootDescriptor1 },
 }
 
 #[derive(Clone)]
-pub(crate) struct ParsedParameter {
+struct ParsedParameter {
     visibility: u32,
-    pub(crate) body: ParsedParam,
+    body: ParsedParam,
 }
 
 #[derive(Clone)]
-pub(crate) struct ParsedRootSignature {
+struct ParsedRootSignature {
     version: u32,
-    pub(crate) parameters: Vec<ParsedParameter>,
-    pub(crate) samplers: Vec<StaticSamplerDesc1>,
+    parameters: Vec<ParsedParameter>,
+    samplers: Vec<StaticSamplerDesc1>,
     flags: u32,
 }
 
@@ -647,7 +648,7 @@ fn extract_rts0_strict(data: &[u8]) -> Option<&[u8]> {
     None
 }
 
-pub(crate) fn parse_dxbc_rts0(blob: &[u8]) -> Option<ParsedRootSignature> {
+fn parse_dxbc_rts0(blob: &[u8]) -> Option<ParsedRootSignature> {
     let r = extract_rts0_strict(blob)?;
     if r.len() < 24 {
         return None;
@@ -1114,13 +1115,7 @@ fn write_error_blob(error: *mut *mut c_void, message: &str) {
     }
 }
 
-/// # Safety
-///
-/// `desc` is null or a readable [`Desc`] whose parameter and sampler arrays, and every range
-/// array they name, hold the counts it states. `blob` and `error` are each null or valid to write
-/// a pointer.
-/// Each parameter's `payload` must have the initialized union variant selected by `param_type`.
-pub unsafe extern "win64" fn serialize(
+pub extern "win64" fn serialize(
     desc: *const Desc,
     version: u32,
     blob: *mut *mut c_void,
@@ -1156,12 +1151,7 @@ pub unsafe extern "win64" fn serialize(
     }
 }
 
-/// # Safety
-///
-/// `desc` is null or a readable [`VersionedDesc`] whose arrays, of the layout its version
-/// names, hold the counts it states. `blob` and `error` are each null or valid to write a pointer.
-/// Each parameter's `payload` must have the initialized union variant selected by `param_type`.
-pub unsafe extern "win64" fn serialize_versioned(
+pub extern "win64" fn serialize_versioned(
     desc: *const VersionedDesc,
     blob: *mut *mut c_void,
     error: *mut *mut c_void,
@@ -1192,11 +1182,7 @@ pub unsafe extern "win64" fn serialize_versioned(
     }
 }
 
-/// # Safety
-///
-/// `blob` is null or valid to read `size` bytes; `iid` is null or readable; `out` is null or
-/// valid to write a pointer.
-pub unsafe extern "win64" fn create_deserializer(
+pub extern "win64" fn create_deserializer(
     blob: *const u8,
     size: usize,
     iid: *const Iid,
@@ -1240,11 +1226,7 @@ pub unsafe extern "win64" fn create_deserializer(
     E_NOINTERFACE
 }
 
-/// # Safety
-///
-/// `blob` is null or valid to read `size` bytes; `iid` is null or readable; `out` is null or
-/// valid to write a pointer.
-pub unsafe extern "win64" fn create_versioned_deserializer(
+pub extern "win64" fn create_versioned_deserializer(
     blob: *const u8,
     size: usize,
     iid: *const Iid,
@@ -1514,8 +1496,7 @@ mod tests {
             flags: 0x0100_0c01,
         };
         let (mut blob_ptr, mut err) = (std::ptr::null_mut(), std::ptr::null_mut());
-        // SAFETY: local inputs and out slots, with the lengths they state.
-        assert_eq!(unsafe { serialize(&desc, VERSION_1_0, &mut blob_ptr, &mut err) }, S_OK);
+        assert_eq!(serialize(&desc, VERSION_1_0, &mut blob_ptr, &mut err), S_OK);
         assert!(err.is_null());
         let blob_obj = blob_ptr.cast_const().cast::<Object>();
 
@@ -1557,11 +1538,8 @@ mod tests {
         assert_eq!(blob_flags(blob(root_obj).unwrap()), Some((0x0100_0c01, 5)));
 
         let mut deser_ptr = std::ptr::null_mut();
-        // SAFETY: local inputs and out slots, with the lengths they state.
         assert_eq!(
-            unsafe {
-                create_deserializer(bytes.as_ptr(), bytes.len(), &DESERIALIZER_IID, &mut deser_ptr)
-            },
+            create_deserializer(bytes.as_ptr(), bytes.len(), &DESERIALIZER_IID, &mut deser_ptr),
             S_OK
         );
         let deser = deser_ptr.cast_const().cast::<Object>();
@@ -1620,16 +1598,13 @@ mod tests {
         assert_eq!(read_samplers[0], samplers[0]);
 
         let mut vdeser_ptr = std::ptr::null_mut();
-        // SAFETY: local inputs and out slots, with the lengths they state.
         assert_eq!(
-            unsafe {
-                create_versioned_deserializer(
-                    bytes.as_ptr(),
-                    bytes.len(),
-                    &VERSIONED_DESERIALIZER_IID,
-                    &mut vdeser_ptr
-                )
-            },
+            create_versioned_deserializer(
+                bytes.as_ptr(),
+                bytes.len(),
+                &VERSIONED_DESERIALIZER_IID,
+                &mut vdeser_ptr
+            ),
             S_OK
         );
         let vdeser = vdeser_ptr.cast_const().cast::<Object>();
@@ -1707,8 +1682,7 @@ mod tests {
             },
         };
         let (mut blob_ptr, mut err) = (std::ptr::null_mut(), std::ptr::null_mut());
-        // SAFETY: local inputs and out slots, with the lengths they state.
-        assert_eq!(unsafe { serialize_versioned(&vdesc, &mut blob_ptr, &mut err) }, S_OK);
+        assert_eq!(serialize_versioned(&vdesc, &mut blob_ptr, &mut err), S_OK);
         assert!(err.is_null());
         let blob_obj = blob_ptr.cast_const().cast::<Object>();
         let bytes = blob_slice(blob_obj);
@@ -1737,16 +1711,13 @@ mod tests {
         }));
 
         let mut vdeser_ptr = std::ptr::null_mut();
-        // SAFETY: local inputs and out slots, with the lengths they state.
         assert_eq!(
-            unsafe {
-                create_deserializer(
-                    bytes.as_ptr(),
-                    bytes.len(),
-                    &VERSIONED_DESERIALIZER_IID,
-                    &mut vdeser_ptr
-                )
-            },
+            create_deserializer(
+                bytes.as_ptr(),
+                bytes.len(),
+                &VERSIONED_DESERIALIZER_IID,
+                &mut vdeser_ptr
+            ),
             S_OK
         );
         let vdeser = vdeser_ptr.cast_const().cast::<Object>();
@@ -1792,11 +1763,8 @@ mod tests {
         assert_eq!(unsafe { &*v12_ptr }.version, VERSION_1_2);
 
         let mut deser_ptr = std::ptr::null_mut();
-        // SAFETY: local inputs and out slots, with the lengths they state.
         assert_eq!(
-            unsafe {
-                create_deserializer(bytes.as_ptr(), bytes.len(), &DESERIALIZER_IID, &mut deser_ptr)
-            },
+            create_deserializer(bytes.as_ptr(), bytes.len(), &DESERIALIZER_IID, &mut deser_ptr),
             S_OK
         );
         let deser = deser_ptr.cast_const().cast::<Object>();

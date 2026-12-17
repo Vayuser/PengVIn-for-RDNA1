@@ -669,30 +669,6 @@ mod tests {
         write_u32(buf, off, v.to_bits());
     }
 
-    #[test]
-    fn leaf_table_ends_at_the_first_internal_node() {
-        for (count, first, last_unit, end, total) in [
-            (1, 0x80, 5, 0x100, 0x180),
-            (3, 0x80, 9, 0x200, 0x280),
-            (7, 0x100, 19, 0x480, 0x500),
-        ] {
-            let mut bytes = [0; 64];
-            write_u32(&mut bytes, 0x00, 6);
-            write_u32(&mut bytes, 0x04, last_unit);
-            write_u32(&mut bytes, 0x0c, count);
-            write_u32(&mut bytes, 0x34, first);
-            let header = ConsoleTlasHeader::parse(&bytes).unwrap();
-            assert_eq!(header.total_bytes(), total);
-            assert_eq!(header.leaf_table_range(), Ok(first as usize..end));
-        }
-        let mut blas = [0; 64];
-        write_u32(&mut blas, 0, 0x8004_0006);
-        assert!(matches!(
-            ConsoleTlasHeader::parse(&blas),
-            Err(ConsoleTlasError::NotATlas { .. })
-        ));
-    }
-
     fn encode_header(hdr: &ConsoleTlasHeader) -> [u8; CONSOLE_BVH_HEADER_SIZE] {
         let mut buf = [0u8; CONSOLE_BVH_HEADER_SIZE];
         write_u32(&mut buf, 0x00, hdr.flags_and_version);
@@ -716,21 +692,21 @@ mod tests {
 
     fn encode_leaf(leaf: &ConsoleInstanceLeaf) -> [u8; CONSOLE_INSTANCE_LEAF_SIZE] {
         let mut buf = [0u8; CONSOLE_INSTANCE_LEAF_SIZE];
-        for (r, row) in leaf.object_to_world.iter().enumerate() {
-            for (c, &value) in row.iter().enumerate() {
-                write_f32(&mut buf, (r * 4 + c) * 4, value);
+        for r in 0..3 {
+            for c in 0..4 {
+                write_f32(&mut buf, (r * 4 + c) * 4, leaf.object_to_world[r][c]);
             }
         }
         write_u32(&mut buf, 0x30, leaf.instance_id_and_mask);
         write_u32(&mut buf, 0x34, leaf.contribution_and_flags);
         write_u32(&mut buf, 0x38, leaf.child_root_and_flags);
         write_u32(&mut buf, 0x3c, leaf.child_blas_va_shr8);
-        for (i, &value) in leaf.inv_translation.iter().enumerate() {
-            write_f32(&mut buf, 0x40 + i * 4, value);
+        for i in 0..3 {
+            write_f32(&mut buf, 0x40 + i * 4, leaf.inv_translation[i]);
         }
-        for (r, row) in leaf.inv_linear_3x3.iter().enumerate() {
-            for (c, &value) in row.iter().enumerate() {
-                write_f32(&mut buf, 0x4c + (r * 3 + c) * 4, value);
+        for r in 0..3 {
+            for c in 0..3 {
+                write_f32(&mut buf, 0x4c + (r * 3 + c) * 4, leaf.inv_linear_3x3[r][c]);
             }
         }
         write_u32(&mut buf, 0x70, leaf.instance_index);

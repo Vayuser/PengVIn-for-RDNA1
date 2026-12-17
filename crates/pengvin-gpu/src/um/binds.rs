@@ -69,6 +69,12 @@ impl Bind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Effect {
+    Now,
+    WithNextSubmit,
+}
+
 /// `VK_ERROR_DEVICE_LOST`.
 const DEVICE_LOST: i32 = -4;
 
@@ -367,7 +373,8 @@ impl Pending {
         &self,
         over: Option<(u64, u64)>,
         which: impl Fn(Order) -> bool,
-        bind: impl FnOnce(&[Bind]) -> Result<(), (usize, i32)>,
+        effect: Effect,
+        bind: impl FnOnce(&[Bind], Effect) -> Result<(), (usize, i32)>,
         applied: impl FnOnce(&[Bind]),
     ) -> Result<usize, BindFailed> {
         if !self.busy() {
@@ -395,7 +402,7 @@ impl Pending {
         let done = if batch.is_empty() {
             Ok(())
         } else {
-            bind(&batch)
+            bind(&batch, effect)
         };
         let gone = {
             let mut queue = self.queue();
@@ -470,7 +477,8 @@ mod tests {
             .flush(
                 None,
                 |order| order == Order::Next,
-                |batch| {
+                Effect::Now,
+                |batch, _| {
                     seen.extend_from_slice(batch);
                     Ok(())
                 },
@@ -564,7 +572,8 @@ mod tests {
         let failed = pending.flush(
             None,
             |_| true,
-            |_| Err((1, -2)),
+            Effect::Now,
+            |_, _| Err((1, -2)),
             |_| applied = true,
         );
         assert_eq!(
@@ -590,7 +599,8 @@ mod tests {
         let failed = pending.flush(
             None,
             |_| true,
-            |_| {
+            Effect::Now,
+            |_, _| {
                 pending.stage(nothing(P, 2 * P), Order::Next, None);
                 Err((0, DEVICE_LOST))
             },
@@ -617,7 +627,8 @@ mod tests {
         let bound = pending.flush(
             Some((0, P)),
             |order| order == Order::Next,
-            |b| {
+            Effect::Now,
+            |b, _| {
                 batch.extend_from_slice(b);
                 Ok(())
             },
@@ -647,7 +658,8 @@ mod tests {
         let listed = pending.flush(
             None,
             |order| order == Order::List(7),
-            |b| {
+            Effect::Now,
+            |b, _| {
                 seen.extend_from_slice(b);
                 Ok(())
             },
@@ -665,7 +677,7 @@ mod tests {
             Order::Next,
             Some(Box::new(Arc::clone(&pool))),
         );
-        let _ = pending.flush(None, |_| true, |_| Err((0, -2)), |_| {});
+        let _ = pending.flush(None, |_| true, Effect::Now, |_, _| Err((0, -2)), |_| {});
         assert_eq!(
             Arc::strong_count(&pool),
             2,
@@ -698,7 +710,8 @@ mod tests {
         let during = pending.flush(
             None,
             |_| true,
-            |_| {
+            Effect::Now,
+            |_, _| {
                 assert!(pending.will_show(0, P, bound_nowhere));
                 assert!(!pending.will_show(P, 2 * P, bound_everywhere));
                 Ok(())
@@ -726,7 +739,8 @@ mod tests {
                 pending.flush(
                     None,
                     |_| true,
-                    |_| {
+                    Effect::Now,
+                    |_, _| {
                         entered.send(()).unwrap();
                         drop(gate.lock());
                         assert_eq!(Arc::strong_count(&pool), 2, "kept while the driver is told");
@@ -743,7 +757,8 @@ mod tests {
                 let again = pending.flush(
                     None,
                     |_| true,
-                    |_| panic!("the entry is bound once"),
+                    Effect::Now,
+                    |_, _| panic!("the entry is bound once"),
                     |_| {},
                 );
                 let after_first = bound.load(Ordering::SeqCst);
@@ -769,7 +784,8 @@ mod tests {
         let _ = pending.flush(
             None,
             |order| order == Order::List(1),
-            |_| Ok(()),
+            Effect::Now,
+            |_, _| Ok(()),
             |_| {},
         );
         assert_eq!(
@@ -794,7 +810,8 @@ mod tests {
         let failed = pending.flush(
             None,
             |o| o == Order::List(3),
-            |_| Err((0, -2)),
+            Effect::Now,
+            |_, _| Err((0, -2)),
             |_| {},
         );
         assert!(failed.is_err());

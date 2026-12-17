@@ -165,10 +165,16 @@ fn an_index_at_its_last_generation_is_retired() {
 }
 
 #[test]
-fn a_read_completes_its_change_when_its_bytes_land() {
+fn a_read_gets_zeroed_memory_and_completes_its_change_when_its_bytes_land() {
     let m = Model::default();
     let h = m.hand_out(&range(Kind::Whole, 0, 3 << 12, 2), tex(1));
     let at = m.read_into(h, 0, 3 << 12) as usize;
+    // SAFETY: the buffer's memory, live until its bytes land.
+    assert!(
+        unsafe { std::slice::from_raw_parts(at as *const u8, 3 << 12) }
+            .iter()
+            .all(|&b| b == 0)
+    );
     m.issued(h);
     assert_eq!(open(&m, h), Some((1, 1)));
     let pieces: Vec<Destination> = (0..3)
@@ -1240,31 +1246,54 @@ fn read_part(m: &Model, handle: u64, size: u64, pieces: &[(u32, u32)], name: u64
 }
 
 #[test]
-fn a_level_change_cannot_be_kept_with_a_partial_source_or_a_missing_new_level() {
-    for (missing, kept) in [(1, 1), (2, 0)] {
-        let m = kept_model(512);
-        let h = m.hand_out(&range(Kind::InPlace, 2, 1 << 16, 1), tex(2));
-        m.named(h, CONTENT);
-        if missing == 2 {
-            read_part(&m, h, 1 << 16, &[(2, 0)], 2);
-            assert_eq!(count(&m, Premise::Place), 1);
-        } else {
-            read_whole(&m, h, 1 << 16);
-        }
-        assert_eq!(m.kept_stats().unwrap().entered, kept, "missing level {missing}");
-        m.take();
-        m.set_levels(h, 1, tex(1));
-        if missing == 1 {
-            read_part(&m, h, 1 << 16, &[], 1);
-            assert_eq!(count(&m, Premise::Place), 1);
-        } else {
-            read_whole(&m, h, 1 << 16);
-        }
-        assert_eq!(names(&m.take()), ["U1:1", "C2>1[(2, 0), (3, 0)]", "S1@1"]);
-        assert_eq!(m.kept_stats().unwrap().entered, kept, "missing level {missing}");
-        m.release(h);
-        assert!(m.hand_out_kept(&range(Kind::InPlace, 1, 1 << 16, 2), CONTENT).is_none());
-    }
+fn a_change_that_keeps_levels_and_misses_one_of_its_own_never_enters() {
+    let m = kept_model(512);
+    let r = range(Kind::InPlace, 2, 1 << 16, 1);
+    let h = m.hand_out(&r, tex(2));
+    m.named(h, CONTENT);
+    read_whole(&m, h, 1 << 16);
+    assert_eq!(m.kept_stats().unwrap().entered, 1, "levels 2.. whole");
+    m.take();
+    m.set_levels(h, 1, tex(1));
+    read_part(&m, h, 1 << 16, &[], 1);
+    assert_eq!(count(&m, Premise::Place), 1, "level 1 missing");
+    assert_eq!(names(&m.take()), ["U1:1", "C2>1[(2, 0), (3, 0)]", "S1@1"]);
+    assert_eq!(
+        m.kept_stats().unwrap().entered,
+        1,
+        "the copy is whole, level 1 is not: (content, 1) not entered"
+    );
+    m.release(h);
+    assert!(
+        m.hand_out_kept(&range(Kind::InPlace, 1, 1 << 16, 2), CONTENT)
+            .is_none(),
+        "nothing of the content at level 1"
+    );
+}
+
+#[test]
+fn a_change_that_copies_from_a_texture_missing_pieces_never_enters() {
+    let m = kept_model(512);
+    let r = range(Kind::InPlace, 2, 1 << 16, 1);
+    let h = m.hand_out(&r, tex(2));
+    m.named(h, CONTENT);
+    read_part(&m, h, 1 << 16, &[(2, 0)], 2);
+    assert_eq!(count(&m, Premise::Place), 1);
+    assert_eq!(m.kept_stats().unwrap().entered, 0);
+    m.take();
+    m.set_levels(h, 1, tex(1));
+    read_whole(&m, h, 1 << 16);
+    assert_eq!(names(&m.take()), ["U1:1", "C2>1[(2, 0), (3, 0)]", "S1@1"]);
+    assert_eq!(
+        m.kept_stats().unwrap().entered,
+        0,
+        "its source was not whole"
+    );
+    m.release(h);
+    assert!(
+        m.hand_out_kept(&range(Kind::InPlace, 1, 1 << 16, 2), CONTENT)
+            .is_none()
+    );
 }
 
 #[test]

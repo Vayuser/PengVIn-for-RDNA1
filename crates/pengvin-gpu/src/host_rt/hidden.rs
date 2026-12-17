@@ -170,10 +170,6 @@ impl Hidden {
         self.said.drain(..).collect()
     }
 
-    pub(crate) fn has_said(&self) -> bool {
-        !self.said.is_empty()
-    }
-
     pub(crate) fn shown(&mut self, at: u64, len: u64, pool: u32, offset: u64, now: Now) {
         let end = at.saturating_add(len);
         let (mut say, mut opened, mut closed) = (Vec::new(), 0, 0);

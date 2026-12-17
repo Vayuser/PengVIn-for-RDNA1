@@ -1,7 +1,7 @@
 
 use std::sync::OnceLock;
 
-use super::swapchain::{Surface, surface_formats};
+use super::swapchain::surface_formats;
 use super::{VkContext, VkError, ffi::*};
 
 pub(crate) fn hdr10_format(formats: &[VkSurfaceFormatKHR]) -> Option<VkSurfaceFormatKHR> {
@@ -62,15 +62,33 @@ pub fn probe_hdr10_surface() -> bool {
     })
 }
 
-fn probe_surface_formats(ctx: &'static VkContext) -> Result<Vec<VkSurfaceFormatKHR>, String> {
-    // Under gamescope (Steam's launch) the window is an X11 one, and its WSI layer offers HDR10 to those too.
-    pengvin_win32::window::with_probe_surface(|window| {
-        let surface = Surface::new(ctx, window)?;
-        presentable(ctx, surface.handle)?;
-        surface_formats(ctx, surface.handle)
+fn probe_surface_formats(ctx: &VkContext) -> Result<Vec<VkSurfaceFormatKHR>, String> {
+    let create = ctx
+        .inst
+        .create_wayland_surface_khr
+        .ok_or("VK_KHR_wayland_surface was not enabled")?;
+    let destroy = ctx
+        .inst
+        .destroy_surface_khr
+        .ok_or("vkDestroySurfaceKHR is missing")?;
+    pengvin_win32::window::with_probe_surface(|display, wl_surface| {
+        let ci = VkWaylandSurfaceCreateInfoKHR {
+            sType: VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+            pNext: std::ptr::null(),
+            flags: 0,
+            display,
+            surface: wl_surface,
+        };
+        let mut surface = VK_NULL_HANDLE;
+        VkError::check("vkCreateWaylandSurfaceKHR(HDR probe)", unsafe {
+            create(ctx.instance, &ci, std::ptr::null(), &mut surface)
+        })
+        .map_err(|e| e.to_string())?;
+        let formats = presentable(ctx, surface).and_then(|()| surface_formats(ctx, surface));
+        unsafe { destroy(ctx.instance, surface, std::ptr::null()) };
+        formats.map_err(|e| e.to_string())
     })
-    .ok_or("no display to make a probe surface on")?
-    .map_err(|e| e.to_string())
+    .ok_or("no Wayland display (X11 offers no HDR10)")?
 }
 
 fn presentable(ctx: &VkContext, surface: VkSurfaceKHR) -> Result<(), VkError> {

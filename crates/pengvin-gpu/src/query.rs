@@ -1,3 +1,4 @@
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use crate::d3d12x::backend::UnifiedArena;
 use crate::object::{self, E_INVALIDARG, E_OUTOFMEMORY, HRESULT, Iid, Object, QUERY_HEAP, Table, This, guid};

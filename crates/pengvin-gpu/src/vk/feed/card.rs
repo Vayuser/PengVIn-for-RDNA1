@@ -116,7 +116,6 @@ struct VkCopiesInner {
     begin_command_buffer: PFN_vkBeginCommandBuffer,
     end_command_buffer: PFN_vkEndCommandBuffer,
     cmd_copy_buffer: PFN_vkCmdCopyBuffer,
-    cmd_fill_buffer: PFN_vkCmdFillBuffer,
     queue_submit2: PFN_vkQueueSubmit2,
     get_semaphore_counter_value: PFN_vkGetSemaphoreCounterValue,
     wait_semaphores: PFN_vkWaitSemaphores,
@@ -366,7 +365,6 @@ impl VkCopies {
             begin_command_buffer: dev.begin_command_buffer,
             end_command_buffer: dev.end_command_buffer,
             cmd_copy_buffer: dev.cmd_copy_buffer,
-            cmd_fill_buffer: dev.cmd_fill_buffer,
             queue_submit2: dev.queue_submit2,
             get_semaphore_counter_value: dev.get_semaphore_counter_value,
             wait_semaphores: dev.wait_semaphores,
@@ -405,7 +403,6 @@ impl VkCopies {
             allocationSize: needs.size,
             memoryTypeIndex: kind,
         };
-        crate::footprint::site(crate::footprint::Site::FeedCopies);
         let made =
             unsafe { (dev.allocate_memory)(device, &info, std::ptr::null(), &mut copies.memory) };
         if made != VK_SUCCESS {
@@ -533,13 +530,7 @@ impl VkCopiesInner {
         }
     }
 
-    fn record(
-        &self,
-        cmd: VkCommandBuffer,
-        at: u64,
-        regions: &[Region],
-        zeros: &[(u64, u64)],
-    ) -> Result<(), VkResult> {
+    fn record(&self, cmd: VkCommandBuffer, at: u64, regions: &[Region]) -> Result<(), VkResult> {
         let begin = VkCommandBufferBeginInfo {
             sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             pNext: std::ptr::null(),
@@ -551,24 +542,16 @@ impl VkCopiesInner {
             return Err(begun);
         }
         crate::vk::probe::began(cmd, 0);
-        for &(dst, len) in zeros {
-            let dst = dst
-                .checked_sub(self.origin)
-                .ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
-            unsafe { (self.cmd_fill_buffer)(cmd, self.arena, dst, len, 0) };
-        }
-        if !regions.is_empty() {
-            let regions = buffer_copies(self.origin, at, regions)?;
-            unsafe {
-                (self.cmd_copy_buffer)(
-                    cmd,
-                    self.staging,
-                    self.arena,
-                    regions.len() as u32,
-                    regions.as_ptr(),
-                )
-            };
-        }
+        let regions = buffer_copies(self.origin, at, regions)?;
+        unsafe {
+            (self.cmd_copy_buffer)(
+                cmd,
+                self.staging,
+                self.arena,
+                regions.len() as u32,
+                regions.as_ptr(),
+            )
+        };
         crate::vk::probe::ending(cmd);
         let ended = unsafe { (self.end_command_buffer)(cmd) };
         if ended == VK_SUCCESS {
@@ -663,7 +646,6 @@ impl Copies for VkCopies {
         &mut self,
         staged: &[u8],
         regions: &[Region],
-        zeros: &[(u64, u64)],
         waits: &[(VkSemaphore, u64)],
         signal: u64,
     ) -> Result<SendResult, VkResult> {
@@ -732,40 +714,30 @@ impl VkCopiesInner {
         regions: &[Region],
         waits: &[(VkSemaphore, u64)],
         signal: u64,
-        zeros: &[(u64, u64)],
     ) -> Result<SendResult, VkResult> {
         if self.clock == VK_NULL_HANDLE {
             return Err(VK_ERROR_DEVICE_LOST);
         }
         let len = staged.len() as u64;
-        let at = if len == 0 {
-            let reached = self.reached()?;
-            self.settle(reached);
-            0
-        } else {
-            let at = match self.room(len)? {
-                Ok(at) => at,
-                Err((sem, val)) => return Ok(SendResult::Wait(sem, val)),
-            };
-            // SAFETY: `[at, at + len)` is inside the mapped ring and read by no copy the card runs.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    staged.as_ptr(),
-                    self.mapped.add(at as usize),
-                    staged.len(),
-                )
-            };
-            at
+        let at = match self.room(len)? {
+            Ok(at) => at,
+            Err((sem, val)) => return Ok(SendResult::Wait(sem, val)),
+        };
+        // SAFETY: `[at, at + len)` is inside the mapped ring and read by no copy the card runs.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                staged.as_ptr(),
+                self.mapped.add(at as usize),
+                staged.len(),
+            )
         };
         let cmd = self.command()?;
         let sent = self
-            .record(cmd, at, regions, zeros)
+            .record(cmd, at, regions)
             .and_then(|()| self.submit(cmd, waits, signal));
         match sent {
             Ok(()) => {
-                if len != 0 {
-                    self.ring.taken(signal, at, len);
-                }
+                self.ring.taken(signal, at, len);
                 self.running.push_back((signal, cmd));
                 Ok(SendResult::Ok)
             }

@@ -19,9 +19,7 @@ pub(super) struct HdrTransfer {
     pq_normalize_scale: u32,
     scene_scale: u32,
     sdr_scale: u32,
-    sdr_unscale: u32,
     bt709_to_2020: [u32; 3],
-    bt2020_to_709: [u32; 3],
 }
 
 impl HdrTransfer {
@@ -53,16 +51,10 @@ impl HdrTransfer {
             pq_normalize_scale: scalar(s, 1.0 / 100.0),
             scene_scale: scalar(s, settings.scene_scale()),
             sdr_scale: scalar(s, settings.ui_white / 100.0),
-            sdr_unscale: scalar(s, 100.0 / settings.ui_white),
             bt709_to_2020: [
                 vector(s, [0.6274, 0.3293, 0.0433]),
                 vector(s, [0.0691, 0.9195, 0.0114]),
                 vector(s, [0.0164, 0.0880, 0.8956]),
-            ],
-            bt2020_to_709: [
-                vector(s, [1.6605, -0.5876, -0.0728]),
-                vector(s, [-0.1246, 1.1329, -0.0083]),
-                vector(s, [-0.0182, -0.1006, 1.1187]),
             ],
         }
     }
@@ -143,29 +135,10 @@ impl HdrTransfer {
         )
     }
 
-    /// Linear BT.2020 light (as `decode_pq` and `sdr_to_linear` give it) as the linear BT.709 an SDR plane holds:
-    /// SDR white at `ui_white`, brighter clipped.
-    pub(super) fn linear_to_sdr(&self, s: &mut Spirv, rgb: u32) -> u32 {
-        let converted = self
-            .bt2020_to_709
-            .map(|row| s.val(op::DOT, self.float, &[row, rgb]));
-        let linear_709 = s.val(op::COMPOSITE_CONSTRUCT, self.vec3, &converted);
-        let sdr = s.val(
-            op::VECTOR_TIMES_SCALAR,
-            self.vec3,
-            &[linear_709, self.sdr_unscale],
-        );
-        s.val(
-            op::EXT_INST,
-            self.vec3,
-            &[self.glsl, super::spv::FCLAMP, sdr, self.pq_min, self.pq_max],
-        )
-    }
-
     pub(super) fn sdr_to_linear(&self, s: &mut Spirv, rgb: u32) -> u32 {
         let converted = self
             .bt709_to_2020
-            .map(|row| s.val(op::DOT, self.float, &[row, rgb]));
+            .map(|row| s.val(OP_DOT, self.float, &[row, rgb]));
         let linear_2020 = s.val(op::COMPOSITE_CONSTRUCT, self.vec3, &converted);
         s.val(
             op::VECTOR_TIMES_SCALAR,
@@ -174,3 +147,5 @@ impl HdrTransfer {
         )
     }
 }
+
+const OP_DOT: u16 = 148;

@@ -48,107 +48,26 @@ fn served_late(device_kept: Option<bool>) -> Option<&'static str> {
     (device_kept == Some(false)).then_some("the device was made before frame generation was asked for, or has no compute queue 3")
 }
 
-static KEPT: AtomicBool = AtomicBool::new(false);
+static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub fn keep() {
-    KEPT.store(true, Ordering::Release);
+pub fn want() {
+    ASKED.store(true, Ordering::Release);
 }
 
 pub(crate) fn wanted() -> bool {
-    KEPT.load(Ordering::Acquire) || FNS.get().is_some()
+    ASKED.load(Ordering::Acquire) || FNS.get().is_some()
 }
 
-static ON: AtomicBool = AtomicBool::new(false);
-
-pub fn switch(on: bool) {
-    if ON.swap(on, Ordering::AcqRel) != on {
-        tracing::info!(on, "frame generation: switched");
-    }
-}
-
-pub(crate) fn switched_on() -> bool {
-    ON.load(Ordering::Acquire)
-}
-
-static GAVE_UP: AtomicBool = AtomicBool::new(false);
-
-pub fn can_stand() -> bool {
-    !super::dlssg::wanted() && KEPT.load(Ordering::Acquire) && FNS.get().is_some() && DEVICE_KEPT.get() == Some(&true) && !GAVE_UP.load(Ordering::Acquire)
-}
-
-pub(crate) fn stands() -> bool {
-    switched_on() && can_stand() && !crate::frame::samples_presents()
-}
-
-static TAKEN: AtomicBool = AtomicBool::new(false);
-static QUEUE: Mutex<()> = Mutex::new(());
+static GAVE_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn holds_queue() -> bool {
-    TAKEN.load(Ordering::Acquire)
-}
-
-pub(crate) fn lending() -> pengvin_probe::MutexGuard<'static, ()> {
-    QUEUE.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-pub(crate) fn take_queue() {
-    let _lent = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    TAKEN.store(true, Ordering::Release);
-}
-
-pub(crate) fn release_queue() {
-    TAKEN.store(false, Ordering::Release);
+    wanted() && !GAVE_UP.load(Ordering::Acquire)
 }
 
 pub fn give_up(why: &str) {
     if wanted() && !GAVE_UP.swap(true, Ordering::AcqRel) {
         tracing::warn!(%why, "frame generation: PengVIn's own swapchain stands from now on, frames are not generated; compute queue 3 goes back to urgent work");
     }
-    release_queue();
-}
-
-struct FrameCounts {
-    prepared: AtomicU64,
-    generated: AtomicU64,
-}
-
-impl FrameCounts {
-    const fn new() -> Self {
-        Self { prepared: AtomicU64::new(0), generated: AtomicU64::new(0) }
-    }
-
-    fn record_generated(&self, result: u32) {
-        if result == OK {
-            self.generated.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
-
-static COUNTS: FrameCounts = FrameCounts::new();
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum FrameGen {
-    Off,
-    Wanted,
-    Paused,
-    Served,
-}
-
-fn state_of(on: bool, can_stand: bool, sampled: bool, taken: bool) -> FrameGen {
-    match (on, can_stand, sampled, taken) {
-        (false, ..) => FrameGen::Off,
-        (true, false, ..) => FrameGen::Wanted,
-        (true, true, true, _) => FrameGen::Paused,
-        (true, true, false, true) => FrameGen::Served,
-        (true, true, false, false) => FrameGen::Wanted,
-    }
-}
-
-pub(crate) fn generated() -> u64 { COUNTS.generated.load(Ordering::Relaxed) }
-
-pub(crate) fn state() -> (FrameGen, u64) {
-    let state = state_of(switched_on(), can_stand(), crate::frame::samples_presents(), holds_queue());
-    (state, COUNTS.generated.load(Ordering::Relaxed))
 }
 
 #[repr(C)]
@@ -213,28 +132,11 @@ unsafe extern "win64" fn message(kind: u32, text: *const u16) {
         let len = (0..).take_while(|&i| *text.add(i) != 0).count();
         String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
     };
-    // Which of our calls into the DLL said it, and the frames each was last given.
-    let during = CALL.get();
-    let (prepared, configured, generated) =
-        (COUNTS.prepared.load(Ordering::Relaxed), CONFIGURED.load(Ordering::Relaxed), GENERATED.load(Ordering::Relaxed));
     if kind == 0 {
-        tracing::error!(%text, during, prepared, configured, generated, "AMD's frame generation DLL");
+        tracing::error!(%text, "AMD's frame generation DLL");
     } else {
-        tracing::warn!(%text, during, prepared, configured, generated, "AMD's frame generation DLL");
+        tracing::warn!(%text, "AMD's frame generation DLL");
     }
-}
-
-thread_local! {
-    /// The call into AMD's DLL under way on this thread, for its messages.
-    static CALL: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
-}
-
-/// Runs `f`, a call into AMD's DLL, with its messages saying `name`.
-fn calling<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
-    let was = CALL.replace(name);
-    let r = f();
-    CALL.set(was);
-    r
 }
 const BACKEND_VK: u64 = 0x0100_0003;
 const CREATE_FRAMEGENERATION: u64 = 0x2_0001;
@@ -441,6 +343,7 @@ unsafe extern "system" fn acquire(device: VkDevice, swapchain: VkSwapchainKHR, t
     unsafe { f(device, swapchain, timeout, sem, fence, index) }
 }
 
+static GENERATED: AtomicU64 = AtomicU64::new(0);
 
 fn count_shown() {
     static WINDOW: Mutex<Option<(std::time::Instant, u64, u64, u64)>> = Mutex::new(None);
@@ -643,11 +546,11 @@ unsafe extern "win64" fn show_frame(description: *mut Header, _: *mut c_void) ->
             super::compose::copy_shown(ctx, cmd, source, (image, shown), extent);
         }
     }
-    if let Some(hud) = shown.and_then(|s| s.hud.as_ref()) {
-        let shown_size = (output.description[2], output.description[3]);
-        if let Some(at) = hud.place.at(hud.size, shown_size) {
-            crate::hud::copy(ctx, cmd, hud.buffer, image, layout, at, hud.size, shown_size, hud.regions.as_deref());
-        }
+    if let Some(hud) = shown.and_then(|s| s.hud.as_ref())
+        && hud.margin + hud.size.width <= output.description[2]
+        && hud.margin + hud.size.height <= output.description[3]
+    {
+        crate::hud::copy(ctx, cmd, hud.buffer, image, layout, hud.margin, hud.size);
     }
     OK
 }
@@ -698,13 +601,7 @@ fn submit_locked(
     let Some(submit) = queue_submit(ctx) else {
         return VK_ERROR_INITIALIZATION_FAILED;
     };
-    let queue = queue(ctx);
-    let q = queue.lock();
-    if super::anti_lag::pacer_active() && ctx.is_graphics_queue(queue.family(), queue.index()) {
-        return unsafe {
-            super::frame_pacer::submit1(ctx, *q, count, submits.cast::<VkSubmitInfo>(), fence, submit)
-        };
-    }
+    let q = queue(ctx).lock();
     // SAFETY: the swapchain's submits, on a queue held.
     unsafe { submit(*q, count, submits, fence) }
 }
@@ -721,7 +618,6 @@ struct Display {
 struct Effect {
     context: *mut c_void,
     display: Display,
-    born: u64,
     _chain: (Box<Backend>, Box<Version>),
 }
 
@@ -752,18 +648,8 @@ static UPSCALER: Mutex<Option<([u32; 2], u32)>> = Mutex::new(None);
 /// alone, never `EFFECT`, and nothing waits for an interpolation while holding `DISPATCH`.
 static DISPATCH: Mutex<()> = Mutex::new(());
 static REFUSED: Mutex<Option<Display>> = Mutex::new(None);
-/// The frame the last configuration gave.
-static CONFIGURED: AtomicU64 = AtomicU64::new(0);
-/// The last configuration was taken with `show_frame` as its present callback.
-static CALLED_BACK: AtomicBool = AtomicBool::new(false);
-/// AMD's swapchain, for a preparation's configuration (0: none).
-static SWAPCHAIN: AtomicU64 = AtomicU64::new(0);
-/// That swapchain's `Swapchain::shows_over`: its configurations carry `show_frame`.
-static SHOWS_OVER: AtomicBool = AtomicBool::new(false);
-/// Held from a present's configuration through AMD's present.
-static PRESENTING: Mutex<()> = Mutex::new(());
-/// The frame AMD's swapchain last asked to generate from.
-static GENERATED: AtomicU64 = AtomicU64::new(0);
+static SWAPCHAIN_CONTEXT: AtomicU64 = AtomicU64::new(0);
+static PREPARED: AtomicU64 = AtomicU64::new(0);
 static EFFECT_CONTEXT: AtomicU64 = AtomicU64::new(0);
 
 pub fn upscaler(max_render: [u32; 2], flags: u32) {
@@ -781,8 +667,6 @@ pub struct Prepare {
     pub far: f32,
     pub fov: f32,
     pub metres: f32,
-    /// The camera in world space: position, up, right, forward (unit vectors); zeros when it is not known.
-    pub camera: [[f32; 3]; 4],
 }
 
 pub fn prepare(cmd: VkCommandBuffer, depth: &crate::external::Image, motion: &crate::external::Image, values: Prepare) {
@@ -790,29 +674,21 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::external::Image, motion: &cr
         return;
     };
     let mut effect = EFFECT.lock().unwrap_or_else(|e| e.into_inner());
-    let swapchain = SWAPCHAIN.load(Ordering::Acquire);
-    if swapchain == 0 {
-        return;
+    let screen = *DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(e) = effect.as_ref()
+        && Some(e.display) != screen
+    {
+        tracing::info!(made_for = ?e.display, now = ?screen, "frame generation: the swapchain changed size or format; the effect's context is made again");
+        wait_for_presents(fns);
+        retire_effect(effect.take());
     }
-    if effect.is_none() {
-        let screen = *DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(screen) = screen.filter(|&s| *REFUSED.lock().unwrap_or_else(|e| e.into_inner()) != Some(s)) {
-            *effect = make_effect(fns, screen);
-        }
+    if effect.is_none() && screen.is_some() && *REFUSED.lock().unwrap_or_else(|e| e.into_inner()) != screen {
+        *effect = make_effect(fns);
     }
     let Some(e) = effect.as_mut() else {
         return;
     };
-    let frame = COUNTS.prepared.load(Ordering::Relaxed) + 1;
-    // AMD's order: the frame is configured, then prepared. Not while a present of the frame before is under way,
-    // which takes the frame configured at its start.
-    let configured = {
-        let _presenting = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
-        configure_effect(fns, e, swapchain as VkSwapchainKHR, true, frame)
-    };
-    if !configured {
-        return;
-    }
+    let frame = PREPARED.load(Ordering::Relaxed) + 1;
     let resource = |i: &crate::external::Image| Resource { resource: i.image as usize as *mut c_void, description: i.description, state: STATE_COMMON };
     let mut prepare = PrepareV2 {
         header: Header { kind: PREPARE_V2, next: null_mut() },
@@ -827,57 +703,26 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::external::Image, motion: &cr
         near: values.near,
         far: values.far,
         fov: values.fov,
-        // The title gives its upscaler 0; its world (and view space) is in metres.
-        metres: if values.metres > 0.0 { values.metres } else { 1.0 },
+        metres: values.metres,
         depth: resource(depth),
         motion: resource(motion),
-        camera: values.camera,
+        camera: [[0.0; 3]; 4],
     };
     // SAFETY: a preparation on the effect's context, into the command buffer the title's list records into.
     let code = {
         let _one = DISPATCH.lock().unwrap_or_else(|e| e.into_inner());
-        calling("prepare", || unsafe { (fns.dispatch)(&mut e.context, &mut prepare.header) })
+        unsafe { (fns.dispatch)(&mut e.context, &mut prepare.header) }
     };
     if code != OK {
         once!(warn, code, "frame generation: AMD's DLL refused a preparation; frames are not generated");
         return;
     }
     once!(info, frame, ?values, "frame generation: the first preparation");
-    COUNTS.prepared.store(frame, Ordering::Relaxed);
+    PREPARED.store(frame, Ordering::Relaxed);
 }
 
-/// Configures the effect on `swapchain` for `frame`, on or off; whether AMD took it.
-fn configure_effect(fns: &Fns, e: &mut Effect, swapchain: VkSwapchainKHR, enabled: bool, frame: u64) -> bool {
-    let mut configure = ConfigureFrameGeneration {
-        header: Header { kind: CONFIGURE_FRAMEGENERATION, next: null_mut() },
-        swapchain,
-        present_callback: SHOWS_OVER.load(Ordering::Acquire).then_some(show_frame as PresentCallback),
-        present_context: null_mut(),
-        generation_callback: Some(generate),
-        generation_context: null_mut(),
-        enabled,
-        async_workloads: false,
-        hudless: NO_RESOURCE,
-        flags: 0,
-        only_generated: false,
-        rect: [0; 4],
-        frame,
-    };
-    // SAFETY: a configuration on the effect's context.
-    let code = {
-        let _one = DISPATCH.lock().unwrap_or_else(|e| e.into_inner());
-        calling("configure", || unsafe { (fns.configure)(&mut e.context, &mut configure.header) })
-    };
-    CALLED_BACK.store(code == OK && configure.present_callback.is_some(), Ordering::Relaxed);
-    if code != OK {
-        once!(warn, code, "frame generation: AMD's DLL refused a configuration");
-        return false;
-    }
-    CONFIGURED.store(frame, Ordering::Relaxed);
-    true
-}
-
-fn make_effect(fns: &Fns, screen: Display) -> Option<Effect> {
+fn make_effect(fns: &Fns) -> Option<Effect> {
+    let screen = (*DISPLAY.lock().unwrap_or_else(|e| e.into_inner()))?;
     let (max_render, upscaler_flags) = (*UPSCALER.lock().unwrap_or_else(|e| e.into_inner()))?;
     let ctx = CTX.get()?;
     let mut version = Box::new(Version { header: Header { kind: FRAMEGENERATION_VERSION, next: null_mut() }, version: FRAMEGENERATION_API });
@@ -898,7 +743,6 @@ fn make_effect(fns: &Fns, screen: Display) -> Option<Effect> {
         back_buffer_format: screen.format,
     };
     let mut context = null_mut();
-    let born = crate::d3d12x::sync::now();
     tracing::info!(screen = ?screen, ?max_render, flags = format_args!("{flags:#x}"), "frame generation: making the effect's context");
     // SAFETY: a chain of our own, kept with the context.
     let code = unsafe { (fns.create)(&mut context, &mut create.header, null()) };
@@ -920,19 +764,17 @@ fn make_effect(fns: &Fns, screen: Display) -> Option<Effect> {
     log_memory(fns, &mut context, FRAMEGENERATION_MEMORY, "the effect's context");
     let _one = DISPATCH.lock().unwrap_or_else(|e| e.into_inner());
     EFFECT_CONTEXT.store(context as u64, Ordering::Release);
-    Some(Effect { context, display: screen, born, _chain: (backend, version) })
+    Some(Effect { context, display: screen, _chain: (backend, version) })
 }
 
-fn wait_for_presents(fns: &Fns, mut context: *mut c_void) {
+fn wait_for_presents(fns: &Fns) {
+    let mut context = SWAPCHAIN_CONTEXT.load(Ordering::Acquire) as *mut c_void;
+    if context.is_null() {
+        return;
+    }
     let mut wait = Header { kind: WAIT_FOR_PRESENTS_VK, next: null_mut() };
     // SAFETY: the swapchain's context, made and not destroyed yet.
     unsafe { (fns.dispatch)(&mut context, &mut wait) };
-}
-
-/// Whether AMD's DLL made the effect's context: a served hook whose `make_effect` was refused
-/// generates no frames.
-pub(crate) fn effect_ready() -> bool {
-    EFFECT_CONTEXT.load(Ordering::Acquire) != 0
 }
 
 fn retire_effect(effect: Option<Effect>) {
@@ -943,8 +785,7 @@ fn retire_effect(effect: Option<Effect>) {
         let _one = DISPATCH.lock().unwrap_or_else(|e| e.into_inner());
         EFFECT_CONTEXT.store(0, Ordering::Release);
     }
-    let born = e.born;
-    crate::d3d12x::sync::retire_since(e, born);
+    crate::d3d12x::sync::retire_unrecorded(e);
 }
 
 unsafe extern "win64" fn generate(params: *mut Header, _: *mut c_void) -> u32 {
@@ -956,20 +797,14 @@ unsafe extern "win64" fn generate(params: *mut Header, _: *mut c_void) -> u32 {
     if context.is_null() {
         return 1;
     }
-    // `ffxDispatchDescFrameGeneration.frameID`, after the generation rectangle.
-    // SAFETY: the swapchain's own description, laid out so.
-    GENERATED.store(unsafe { params.cast::<u8>().add(304).cast::<u64>().read_unaligned() }, Ordering::Relaxed);
     // SAFETY: the swapchain's dispatch description, on the effect's context, which is not destroyed while
     // `DISPATCH` is held.
-    let result = calling("generate", || unsafe { (fns.dispatch)(&mut context, params) });
-    COUNTS.record_generated(result);
-    result
+    unsafe { (fns.dispatch)(&mut context, params) }
 }
 
 pub(crate) struct Swapchain {
     context: *mut c_void,
     functions: Functions,
-    extent: VkExtent2D,
     configured: u64,
     shows_over: bool,
     /// The last present's configuration, carrying `show_frame`, was taken.
@@ -1042,8 +877,7 @@ impl Swapchain {
             return Err(format!("AMD's DLL gave no swapchain functions (code {code}); its swapchain is {left}"));
         }
         log_memory(fns, &mut context, SWAPCHAIN_MEMORY_VK, "the swapchain's context");
-        CONFIGURED.store(0, Ordering::Relaxed);
-        CALLED_BACK.store(false, Ordering::Relaxed);
+        SWAPCHAIN_CONTEXT.store(context as u64, Ordering::Release);
         let screen = Display { size: [ci.imageExtent.width, ci.imageExtent.height], format, hdr: ci.imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT };
         *DISPLAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(screen);
         let acquire = acquire_queue(ctx);
@@ -1054,14 +888,7 @@ impl Swapchain {
         for (slot, f) in REPLACED.iter().zip([f.get_images.map(|f| f as usize), f.acquire.map(|f| f as usize), f.present.map(|f| f as usize)]) {
             slot.store(f.unwrap_or(0), Ordering::Release);
         }
-        Ok(Self {
-            context,
-            functions: f,
-            extent: ci.imageExtent,
-            configured: COUNTS.prepared.load(Ordering::Relaxed),
-            shows_over,
-            called_back: false,
-        })
+        Ok(Self { context, functions: f, configured: 0, shows_over, called_back: false })
     }
 
     pub(crate) fn get_images(&self) -> PFN_vkGetSwapchainImagesKHR {
@@ -1083,19 +910,12 @@ impl Swapchain {
         self.shows_over && self.called_back && !SHOWN_ELSEWHERE.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn extent(&self) -> VkExtent2D {
-        self.extent
-    }
-
     pub(crate) fn recreate(&mut self, ctx: &VkContext, ci: &VkSwapchainCreateInfoKHR, swapchain: &mut VkSwapchainKHR) -> VkResult {
         if surface_format(ci.imageFormat).is_none() {
             tracing::warn!(format = ci.imageFormat, "frame generation: AMD's swapchain does not take the new format");
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
         let create = self.functions.create.expect("checked when made");
-        // No preparation configures on it while it is made again; the next present publishes it.
-        SWAPCHAIN.store(0, Ordering::Release);
-        drop(EFFECT.lock().unwrap_or_else(|e| e.into_inner()));
         // AMD destroys its real swapchain first and makes the new one from this description, `oldSwapchain` and
         // all: its own handle there (not a driver swapchain) ended the title at the first resize.
         let ci = VkSwapchainCreateInfoKHR { oldSwapchain: VK_NULL_HANDLE, ..*ci };
@@ -1103,41 +923,59 @@ impl Swapchain {
         let res = unsafe { create(ctx.device, &ci, null(), swapchain, *swapchain as *mut c_void) };
         drop_views(ctx);
         self.called_back = false;
-        // The present after it configures again, whatever a preparation configured before it.
-        CONFIGURED.store(0, Ordering::Relaxed);
         tracing::info!(res, size = ?[ci.imageExtent.width, ci.imageExtent.height], format = ci.imageFormat, "frame generation: AMD's swapchain is made again in place");
+        if res == VK_SUCCESS
+            && let Some(format) = surface_format(ci.imageFormat)
+        {
+            let display = Display { size: [ci.imageExtent.width, ci.imageExtent.height], format, hdr: ci.imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT };
+            *DISPLAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(display);
+        }
         res
     }
 
-    /// Configures the effect for the present about to be made on `swapchain`, when its preparation did not: on,
-    /// with the frame the last preparation numbered, when one came since the last present and the effect was made
-    /// for this swapchain's size and format; off otherwise. The guard is held through the present, as AMD's
-    /// swapchain takes the configured frame at its present: a preparation's configuration waits for it.
-    pub(crate) fn configure(&mut self, swapchain: VkSwapchainKHR) -> pengvin_probe::MutexGuard<'static, ()> {
-        SHOWS_OVER.store(self.shows_over, Ordering::Release);
-        SWAPCHAIN.store(swapchain, Ordering::Release);
+    pub(crate) fn configure(&mut self, swapchain: VkSwapchainKHR) {
+        let Some(fns) = FNS.get() else {
+            return;
+        };
         let mut effect = EFFECT.lock().unwrap_or_else(|e| e.into_inner());
-        let presenting = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
-        let (Some(fns), Some(e)) = (FNS.get(), effect.as_mut()) else {
+        let Some(e) = effect.as_mut() else {
             // No configuration this present: whether AMD still holds `show_frame` is not known.
             self.called_back = false;
-            return presenting;
+            return;
         };
         let screen = *DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
-        let prepared = COUNTS.prepared.load(Ordering::Relaxed);
+        let prepared = PREPARED.load(Ordering::Relaxed);
         let enabled = prepared > self.configured && screen == Some(e.display);
         let skipped = prepared.saturating_sub(self.configured);
         if skipped > 1 {
             once!(info, skipped, "frame generation: more than one preparation between two presents");
         }
         let frame = if enabled { prepared } else { self.configured };
-        // The preparation configured its frame before it was prepared, as AMD asks.
-        if !(enabled && CONFIGURED.load(Ordering::Relaxed) == frame) {
-            configure_effect(fns, e, swapchain, enabled, frame);
+        let mut configure = ConfigureFrameGeneration {
+            header: Header { kind: CONFIGURE_FRAMEGENERATION, next: null_mut() },
+            swapchain,
+            present_callback: self.shows_over.then_some(show_frame as PresentCallback),
+            present_context: null_mut(),
+            generation_callback: Some(generate),
+            generation_context: null_mut(),
+            enabled,
+            async_workloads: false,
+            hudless: NO_RESOURCE,
+            flags: 0,
+            only_generated: false,
+            rect: [0; 4],
+            frame,
+        };
+        // SAFETY: a configuration on the effect's context.
+        let code = {
+            let _one = DISPATCH.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe { (fns.configure)(&mut e.context, &mut configure.header) }
+        };
+        if code != OK {
+            once!(warn, code, "frame generation: AMD's DLL refused a configuration");
         }
-        self.called_back = CALLED_BACK.load(Ordering::Relaxed);
+        self.called_back = code == OK && configure.present_callback.is_some();
         self.configured = frame;
-        presenting
     }
 
     pub(crate) fn set_hdr_metadata(&self, device: VkDevice, swapchain: VkSwapchainKHR, metadata: &VkHdrMetadataEXT) -> bool {
@@ -1152,18 +990,15 @@ impl Swapchain {
         let Some(fns) = FNS.get() else {
             return;
         };
-        // Unpublished first: a preparation that read it holds EFFECT, so it is done before the effect retires.
-        SWAPCHAIN.store(0, Ordering::Release);
-        let effect = EFFECT.lock().unwrap_or_else(|e| e.into_inner()).take();
-        *DISPLAY.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        wait_for_presents(fns, self.context);
+        wait_for_presents(fns);
+        retire_effect(EFFECT.lock().unwrap_or_else(|e| e.into_inner()).take());
+        SWAPCHAIN_CONTEXT.store(0, Ordering::Release);
         let mut context = self.context;
         // SAFETY: the swapchain's context, then the swapchain it made, whose own handle is the destroy's context.
         unsafe {
             (fns.destroy)(&mut context, null());
             (self.functions.destroy.expect("checked when made"))(ctx.device, swapchain, null(), swapchain as *mut c_void);
         }
-        retire_effect(effect);
         drop_views(ctx);
         tracing::info!("frame generation: AMD's swapchain and contexts are destroyed");
     }
@@ -1171,16 +1006,6 @@ impl Swapchain {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn generation_counts_only_successful_callbacks_and_leaves_preparation_intact() {
-        let counts = super::FrameCounts::new();
-        counts.prepared.store(9, super::Ordering::Relaxed);
-        counts.record_generated(super::OK);
-        counts.record_generated(1);
-        assert_eq!(counts.generated.load(super::Ordering::Relaxed), 1);
-        assert_eq!(counts.prepared.load(super::Ordering::Relaxed), 9);
-    }
-
     use super::*;
 
     #[test]

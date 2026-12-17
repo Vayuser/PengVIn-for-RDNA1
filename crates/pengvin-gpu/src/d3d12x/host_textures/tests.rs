@@ -409,7 +409,7 @@ impl Rig {
 
     fn read_back_slice(&self, texture: &HostTexture, slice: u32) -> Vec<Vec<u8>> {
         let ctx = self.ctx;
-        let image = texture.image().expect("the card makes the image");
+        let image = texture.image();
         let levels = image.desc.mip_levels;
         let element = u64::from(image.format_info.element_bytes);
         let mut regions = Vec::new();
@@ -1153,7 +1153,7 @@ fn read_back_card_copied(rig: &mut Rig, case: &Case) {
             false,
         )
         .expect("a buffer");
-    let image = texture.image().expect("the card makes the image");
+    let image = texture.image();
     let mut regions = Vec::new();
     let mut at = 0usize;
     for level in 0..n {
@@ -1399,12 +1399,10 @@ fn streamed_textures_with_no_direct_storage_view_are_uploaded_on_the_card() {
                 mip_levels: 1,
                 ..case.full()
             };
-            let made = rig.host.create(&full, 0);
-            match made.as_ref().map(|t| t.image()) {
+            match rig.host.create(&full, 0) {
                 Err(why) if why.to_string().contains("neither itself nor") => neither.push(dxgi),
                 Err(why) => refused.push(format!("{dxgi} ({why})")),
-                Ok(None) => refused.push(format!("{dxgi}")),
-                Ok(Some(image)) if writes_directly(image) => direct.push(dxgi),
+                Ok(t) if writes_directly(t.image()) => direct.push(dxgi),
                 Ok(_) if writes_staged(&info) => {
                     through.push(dxgi);
                     if !formats_seen.contains(&info.vk_format) {

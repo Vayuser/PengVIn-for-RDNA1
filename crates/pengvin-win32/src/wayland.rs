@@ -160,12 +160,6 @@ const ZWP_IDLE_INHIBIT_MANAGER_V1_DESTROY: u32 = 0;
 const ZWP_IDLE_INHIBIT_MANAGER_V1_CREATE_INHIBITOR: u32 = 1;
 const ZWP_IDLE_INHIBITOR_V1_DESTROY: u32 = 0;
 
-const WP_CONTENT_TYPE_MANAGER_V1_DESTROY: u32 = 0;
-const WP_CONTENT_TYPE_MANAGER_V1_GET_SURFACE_CONTENT_TYPE: u32 = 1;
-const WP_CONTENT_TYPE_V1_DESTROY: u32 = 0;
-const WP_CONTENT_TYPE_V1_SET_CONTENT_TYPE: u32 = 1;
-const WP_CONTENT_TYPE_V1_TYPE_GAME: u32 = 3;
-
 struct Protocols {
     xdg_wm_base: *const WlInterface,
     xdg_surface: *const WlInterface,
@@ -185,8 +179,6 @@ struct Protocols {
     viewport: *const WlInterface,
     fractional_scale_manager: *const WlInterface,
     fractional_scale: *const WlInterface,
-    content_type_manager: *const WlInterface,
-    content_type: *const WlInterface,
 }
 
 struct Wayland {
@@ -291,8 +283,6 @@ fn build_protocols(
     let viewport = alloc_interface();
     let fractional_scale_manager = alloc_interface();
     let fractional_scale = alloc_interface();
-    let content_type_manager = alloc_interface();
-    let content_type = alloc_interface();
 
     let msg = |name: &'static CStr, signature: &'static CStr, types: *const *const WlInterface| {
         WlMessage {
@@ -649,33 +639,6 @@ fn build_protocols(
             event_count: 1,
             events: leak_messages(vec![msg(c"preferred_scale", c"u", nulls)]),
         };
-
-        *content_type_manager = WlInterface {
-            name: c"wp_content_type_manager_v1".as_ptr(),
-            version: 1,
-            method_count: 2,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(
-                    c"get_surface_content_type",
-                    c"no",
-                    leak_types(vec![content_type.cast_const(), wl_surface]),
-                ),
-            ]),
-            event_count: 0,
-            events: ptr::null(),
-        };
-        *content_type = WlInterface {
-            name: c"wp_content_type_v1".as_ptr(),
-            version: 1,
-            method_count: 2,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(c"set_content_type", c"u", nulls),
-            ]),
-            event_count: 0,
-            events: ptr::null(),
-        };
     }
 
     Protocols {
@@ -697,8 +660,6 @@ fn build_protocols(
         viewport: viewport.cast_const(),
         fractional_scale_manager: fractional_scale_manager.cast_const(),
         fractional_scale: fractional_scale.cast_const(),
-        content_type_manager: content_type_manager.cast_const(),
-        content_type: content_type.cast_const(),
     }
 }
 
@@ -795,7 +756,7 @@ fn fixed_to_i32(f: i32) -> i32 {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
     Close,
-    ToggleFullscreen,
+    ToggleFullscreen(bool),
 }
 
 /// Commands queued from other threads and executed on the Wayland event thread
@@ -1176,7 +1137,9 @@ impl WindowState {
         } else if !self.keys_down.contains(&evdev) {
             self.keys_down.push(evdev);
             if evdev == 28 && (self.keys_down.contains(&56) || self.keys_down.contains(&100)) {
-                self.events.push_back(Event::ToggleFullscreen);
+                self.fullscreen = !self.fullscreen;
+                self.events
+                    .push_back(Event::ToggleFullscreen(self.fullscreen));
             }
         }
     }
@@ -1309,7 +1272,6 @@ struct Proxies {
     idle_inhibit_manager: *mut WlProxy,
     viewporter: *mut WlProxy,
     fractional_scale_manager: *mut WlProxy,
-    content_type_manager: *mut WlProxy,
     seat: *mut WlProxy,
     outputs: Vec<*mut WlProxy>,
     keyboard: *mut WlProxy,
@@ -1325,7 +1287,6 @@ struct Proxies {
     decoration: *mut WlProxy,
     viewport: *mut WlProxy,
     fractional_scale: *mut WlProxy,
-    content_type: *mut WlProxy,
 }
 
 impl Proxies {
@@ -1341,7 +1302,6 @@ impl Proxies {
             idle_inhibit_manager: ptr::null_mut(),
             viewporter: ptr::null_mut(),
             fractional_scale_manager: ptr::null_mut(),
-            content_type_manager: ptr::null_mut(),
             seat: ptr::null_mut(),
             outputs: Vec::new(),
             keyboard: ptr::null_mut(),
@@ -1357,7 +1317,6 @@ impl Proxies {
             decoration: ptr::null_mut(),
             viewport: ptr::null_mut(),
             fractional_scale: ptr::null_mut(),
-            content_type: ptr::null_mut(),
         }
     }
 }
@@ -1711,7 +1670,6 @@ impl Inner {
     }
 
     unsafe fn apply_fullscreen(&self, fullscreen: bool) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).fullscreen = fullscreen;
         let toplevel = self
             .proxies
             .lock()
@@ -1945,10 +1903,6 @@ unsafe extern "C" fn dispatch_registry(
             b"wp_fractional_scale_manager_v1" if proxies.fractional_scale_manager.is_null() => {
                 proxies.fractional_scale_manager =
                     bind(wl.protocols.fractional_scale_manager, version.min(1));
-            }
-            b"wp_content_type_manager_v1" if proxies.content_type_manager.is_null() => {
-                proxies.content_type_manager =
-                    bind(wl.protocols.content_type_manager, version.min(1));
             }
             b"wl_seat" if proxies.seat.is_null() => {
                 let p = bind(wl.wl_seat_interface, version.min(5));
@@ -2802,35 +2756,6 @@ impl Display {
                 }
             }
 
-            if !proxies.content_type_manager.is_null() {
-                let mut ct_args = [WlArgument { o: ptr::null_mut() }, WlArgument { o: surface }];
-                let ct = (wl.proxy_marshal_array_flags)(
-                    proxies.content_type_manager,
-                    WP_CONTENT_TYPE_MANAGER_V1_GET_SURFACE_CONTENT_TYPE,
-                    wl.protocols.content_type,
-                    (wl.proxy_get_version)(proxies.content_type_manager),
-                    0,
-                    ct_args.as_mut_ptr(),
-                );
-                if !ct.is_null() {
-                    let mut type_args = [WlArgument {
-                        u: WP_CONTENT_TYPE_V1_TYPE_GAME,
-                    }];
-                    (wl.proxy_marshal_array_flags)(
-                        ct,
-                        WP_CONTENT_TYPE_V1_SET_CONTENT_TYPE,
-                        ptr::null(),
-                        (wl.proxy_get_version)(ct),
-                        0,
-                        type_args.as_mut_ptr(),
-                    );
-                    proxies.content_type = ct;
-                    tracing::info!(
-                        "native Wayland window: content type set to game (wp_content_type_v1)"
-                    );
-                }
-            }
-
             if fullscreen {
                 let mut fs_args = [WlArgument {
                     o: self.inner.fullscreen_output(),
@@ -3244,10 +3169,6 @@ impl Drop for Display {
                 Some((WL_POINTER_RELEASE, WL_POINTER_RELEASE_SINCE_VERSION)),
             );
             self.inner.destroy_proxy(
-                p.content_type,
-                Some((WP_CONTENT_TYPE_V1_DESTROY, 1)),
-            );
-            self.inner.destroy_proxy(
                 p.fractional_scale,
                 Some((WP_FRACTIONAL_SCALE_V1_DESTROY, 1)),
             );
@@ -3276,10 +3197,6 @@ impl Drop for Display {
             self.inner.destroy_proxy(
                 p.fractional_scale_manager,
                 Some((WP_FRACTIONAL_SCALE_MANAGER_V1_DESTROY, 1)),
-            );
-            self.inner.destroy_proxy(
-                p.content_type_manager,
-                Some((WP_CONTENT_TYPE_MANAGER_V1_DESTROY, 1)),
             );
             self.inner.destroy_proxy(
                 p.cursor_shape_manager,
@@ -3375,69 +3292,6 @@ mod tests {
                 CStr::from_ptr((*inhibitor.methods).name).to_bytes(),
                 b"destroy"
             );
-        }
-    }
-
-    /// The content-type tables are `content-type-v1` as `wayland-scanner`
-    /// prints them: the manager's `get_surface_content_type` (opcode 1) takes
-    /// the new `wp_content_type_v1` and the title's surface, the content-type
-    /// proxy exposes `destroy` (0) and `set_content_type(u)` (1) with `game` = 3,
-    /// and neither has events.
-    #[test]
-    fn content_type_tables_match_the_protocol() {
-        let surface = alloc_interface();
-        let protocols = build_protocols(
-            surface.cast_const(),
-            ptr::null(),
-            ptr::null(),
-            ptr::null(),
-            ptr::null(),
-        );
-        // SAFETY: `build_protocols` hands back the tables it allocated, live
-        // for the process, and they reference the surface interface passed in.
-        unsafe {
-            let manager = &*protocols.content_type_manager;
-            assert_eq!(
-                CStr::from_ptr(manager.name).to_bytes(),
-                b"wp_content_type_manager_v1"
-            );
-            assert_eq!(
-                (manager.version, manager.method_count, manager.event_count),
-                (1, 2, 0)
-            );
-            let destroy = &*manager.methods;
-            assert_eq!(CStr::from_ptr(destroy.name).to_bytes(), b"destroy");
-            assert_eq!(CStr::from_ptr(destroy.signature).to_bytes(), b"");
-            let get = &*manager.methods.add(1);
-            assert_eq!(
-                CStr::from_ptr(get.name).to_bytes(),
-                b"get_surface_content_type"
-            );
-            assert_eq!(CStr::from_ptr(get.signature).to_bytes(), b"no");
-            let types = std::slice::from_raw_parts(get.types, 2);
-            assert_eq!((*types[0]).name, (*protocols.content_type).name);
-            assert_eq!(types[1], surface.cast_const());
-
-            let content_type = &*protocols.content_type;
-            assert_eq!(
-                CStr::from_ptr(content_type.name).to_bytes(),
-                b"wp_content_type_v1"
-            );
-            assert_eq!(
-                (
-                    content_type.version,
-                    content_type.method_count,
-                    content_type.event_count
-                ),
-                (1, 2, 0)
-            );
-            let ct_destroy = &*content_type.methods;
-            assert_eq!(CStr::from_ptr(ct_destroy.name).to_bytes(), b"destroy");
-            assert_eq!(CStr::from_ptr(ct_destroy.signature).to_bytes(), b"");
-            let set = &*content_type.methods.add(1);
-            assert_eq!(CStr::from_ptr(set.name).to_bytes(), b"set_content_type");
-            assert_eq!(CStr::from_ptr(set.signature).to_bytes(), b"u");
-            assert_eq!(WP_CONTENT_TYPE_V1_TYPE_GAME, 3);
         }
     }
 }

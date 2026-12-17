@@ -340,8 +340,7 @@ fn root_arguments_dynamic_rendering_and_barriers() {
         flags: 0x0C01, // ALLOW_IA | CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | SAMPLER_HEAP_DIRECTLY_INDEXED
     };
     let (mut blob_ptr, mut err_ptr) = (std::ptr::null_mut(), std::ptr::null_mut());
-    // SAFETY: a local description and local out slots.
-    assert_eq!(unsafe { root::serialize(&rs_desc, 1, &mut blob_ptr, &mut err_ptr) }, S_OK);
+    assert_eq!(root::serialize(&rs_desc, 1, &mut blob_ptr, &mut err_ptr), S_OK);
     let blob_obj = blob_ptr.cast_const().cast();
     let get_ptr = slot::<extern "win64" fn(This) -> *const u8>(blob_obj, 0x18);
     let get_sz = slot::<extern "win64" fn(This) -> usize>(blob_obj, 0x20);

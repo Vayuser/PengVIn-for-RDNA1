@@ -20,12 +20,12 @@ impl Hasher for FastHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
         let mut h = self.0;
-        let (chunks, rest) = bytes.as_chunks::<8>();
-        for &chunk in chunks {
-            let w = u64::from_ne_bytes(chunk);
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in chunks.by_ref() {
+            let w = u64::from_ne_bytes(chunk.try_into().unwrap());
             h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
         }
-        for &b in rest {
+        for &b in chunks.remainder() {
             h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
         }
         self.0 = h;

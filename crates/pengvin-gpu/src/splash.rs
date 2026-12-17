@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 use crate::vk::context::VkContext;
 use crate::vk::ffi::*;
 use crate::splash_layout as lay;
-use crate::vk::compose::Space;
 use crate::vk::{NativeImage, Plane, VkError};
 
 /// One way only. A key during the boot does not close it; one once the first screen is up does, even before a frame of it is drawn.
@@ -20,17 +19,9 @@ static CLOSING_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static ARMED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static STARTED: OnceLock<Instant> = OnceLock::new();
 
-/// The title's empty first screen's colour (red, green, blue, 0..1) as an SDR plane shows it.
+/// The title's empty first screen's colour (red, green, blue, 0..1) and the tolerance around it.
+pub(crate) const KEY: [f32; 4] = [KEY_RGB[0], KEY_RGB[1], KEY_RGB[2], 0.03];
 const KEY_RGB: [f32; 3] = [32.0 / 255.0, 32.0 / 255.0, 44.0 / 255.0];
-/// How far from the key a texel may be and still be keyed out (it fades in up to twice that).
-const KEY_TOLERANCE: f32 = 0.03;
-/// The first screen's colour as this run's title draws it, read back as sRGB: KEY_RGB in SDR, but in HDR at the
-/// title's own UI white, which the read-back may put brighter or dimmer. Learned once, from the probe.
-static SEEN_KEY: OnceLock<[f32; 3]> = OnceLock::new();
-
-fn key() -> [f32; 3] {
-    SEEN_KEY.get().copied().unwrap_or(KEY_RGB)
-}
 
 static BACKGROUND: OnceLock<[u8; 3]> = OnceLock::new();
 static PROMPTS: Mutex<Option<([u32; 2], [i32; 4])>> = Mutex::new(None);
@@ -57,10 +48,6 @@ static PROBE_TICK: AtomicU32 = AtomicU32::new(0);
 const PROBE_BOTTOM: f32 = 0.20;
 const PROBE_EVERY: u32 = 6;
 const VERSION_RGB: [u8; 3] = [78, 78, 84];
-/// The logo's red (`.cls-6` in splash.svg), also the load bar's fill.
-const LOGO_RED: [u8; 3] = [0xd0, 0x1b, 0x33];
-/// What the logo (transparent in splash.svg) is drawn on, and the screen around it.
-const LOGO_BACKGROUND: [u8; 3] = [0x11, 0x11, 0x11];
 pub fn loaded(bytes: u64) {
     LOADED_BYTES.fetch_add(bytes, Ordering::Relaxed);
     LOADED_REQUESTS.fetch_add(1, Ordering::Relaxed);
@@ -140,7 +127,7 @@ fn bar_images(ctx: &'static VkContext) -> Option<(&'static NativeImage, &'static
     static BAR: OnceLock<Option<(NativeImage, NativeImage)>> = OnceLock::new();
     BAR.get_or_init(|| {
         upload(ctx, 1, 1, &[46, 46, 46, 46])
-            .and_then(|t| upload(ctx, 1, 1, &[LOGO_RED[0], LOGO_RED[1], LOGO_RED[2], 255]).map(|f| (t, f)))
+            .and_then(|t| upload(ctx, 1, 1, &[211, 18, 63, 255]).map(|f| (t, f)))
             .inspect_err(|e| tracing::warn!(error = %e, "splash: no load bar"))
             .ok()
     })
@@ -148,10 +135,9 @@ fn bar_images(ctx: &'static VkContext) -> Option<(&'static NativeImage, &'static
     .map(|(t, f)| (t, f))
 }
 
-/// The splash's planes in place of the title's, over `ui`: the title's last plane, its UI, in whatever space it has.
 pub(crate) fn planes<'a>(
     ctx: &'static VkContext,
-    ui: Option<Plane<'a>>,
+    frame: Option<&'a NativeImage>,
 ) -> Vec<Plane<'a>> {
     if STATE.load(Ordering::Relaxed) == CLOSING
         && CLOSING_AT
@@ -185,12 +171,11 @@ pub(crate) fn planes<'a>(
     }
     let whole = |image| Plane {
         image,
-        space: Space::Srgb,
+        color_space: crate::vk::compose::SDR_COLOR_SPACE,
         source: None,
         placement: None,
         key: None,
     };
-    let frame = ui.map(|p| p.image);
     let [tw, th] = frame.map_or([1920, 1080], |f| [f.desc.width, f.desc.height]);
     let (fw, fh) = canvas([tw, th]);
     let lo = lay::layout(fw, fh, picture.desc.width as f32 / picture.desc.height as f32);
@@ -207,23 +192,16 @@ pub(crate) fn planes<'a>(
     let armed = *ARMED_AT.lock().unwrap_or_else(|p| p.into_inner());
     if STATE.load(Ordering::Relaxed) == BOOT
         && SHOWN.lock().unwrap_or_else(|p| p.into_inner()).is_none()
-        && let Some((track, fill)) = bar_images(ctx)
+        && let (Some(total), Some((track, fill))) = (expected_load(), bar_images(ctx))
     {
         let [l, t, r, b] = lo.bar;
-        let (from, to) = match expected_load() {
-            Some(total) => (0.0, load_progress(LOADED_BYTES.load(Ordering::Relaxed), total)),
-            None => {
-                let phase = started.elapsed().as_secs_f32() % 2.0;
-                let start = (1.0 - (phase - 1.0).abs()) * 0.75;
-                (start, start + 0.25)
-            }
-        };
+        let done = load_progress(LOADED_BYTES.load(Ordering::Relaxed), total);
         out.push(Plane {
             placement: Some(lo.bar),
             ..whole(track)
         });
         out.push(Plane {
-            placement: Some([l + (r - l) * from, t, l + (r - l) * to, b]),
+            placement: Some([l, t, l + (r - l) * done, b]),
             ..whole(fill)
         });
     }
@@ -243,7 +221,7 @@ pub(crate) fn planes<'a>(
         });
     }
     if STATE.load(Ordering::Relaxed) != CLOSING
-        && let Some(ui) = ui
+        && let Some(frame) = frame
     {
         if let Some(c) = CROP.lock().unwrap_or_else(|p| p.into_inner()).take() {
             match upload(ctx, c.size[0], c.size[1], &c.rgba) {
@@ -263,19 +241,10 @@ pub(crate) fn planes<'a>(
                 placement: Some(place),
                 ..whole(image)
             }),
-            // Keyed where the title will show it on this canvas, which may be wider than it. A PQ frame only once
-            // its own first screen is seen: the title picks its UI white in HDR, so KEY_RGB may miss and veil the
-            // picture.
-            None if (ui.space == Space::Srgb || SEEN_KEY.get().is_some())
-                && armed.is_some_and(|at| at.elapsed() > Duration::from_secs(1)) =>
-            {
-                let inset = (1.0 - (tw as f32 / th as f32) / (fw / fh)).max(0.0) / 2.0;
-                let [r, g, b] = key();
+            None if armed.is_some_and(|at| at.elapsed() > Duration::from_secs(1)) => {
                 out.push(Plane {
-                    key: Some([r, g, b, KEY_TOLERANCE]),
-                    placement: Some([inset, 0.0, 1.0 - inset, 1.0]),
-                    space: ui.space,
-                    ..whole(ui.image)
+                    key: Some(KEY),
+                    ..whole(frame)
                 })
             }
             _ => {}
@@ -284,9 +253,7 @@ pub(crate) fn planes<'a>(
     out
 }
 
-/// Reads the title's UI plane back (as sRGB, whatever its space) for the prompts and the next screen.
-pub(crate) fn probe(ui: Plane<'_>, waits: &[(VkSemaphore, u64)]) {
-    let frame = ui.image;
+pub(crate) fn probe(frame: &NativeImage, waits: &[(VkSemaphore, u64)]) {
     let state = STATE.load(Ordering::Relaxed);
     if !matches!(state, BOOT | ARMED | CLOSING) || !crate::settings::settings().splash {
         return;
@@ -300,12 +267,12 @@ pub(crate) fn probe(ui: Plane<'_>, waits: &[(VkSemaphore, u64)]) {
     if state == CLOSING {
         let rect = [0, 0, w as i32, (h as f32 * 0.2) as i32];
         let done = Box::new(move |_: u32, _: u32, rgba: &[u8]| {
-            if !lay::is_flat(rgba, key()) {
+            if !lay::is_flat(rgba, [KEY[0], KEY[1], KEY[2]]) {
                 close();
             }
             PROBING.store(false, Ordering::Relaxed);
         });
-        if !crate::d3d12x::capture::read_region(ui, rect, waits, done) {
+        if !crate::d3d12x::capture::read_region(frame, rect, waits, done) {
             PROBING.store(false, Ordering::Relaxed);
         }
         return;
@@ -316,20 +283,8 @@ pub(crate) fn probe(ui: Plane<'_>, waits: &[(VkSemaphore, u64)]) {
         PROBING.store(false, Ordering::Relaxed);
         return;
     };
-    let scale = if ui.space == Space::Pq {
-        let hdr = crate::vk::hdr_settings();
-        hdr.paper_white / hdr.ui_white
-    } else {
-        1.0
-    };
     let done = Box::new(move |sw: u32, sh: u32, rgba: &[u8]| {
-        if SEEN_KEY.get().is_none()
-            && let Some(seen) = lay::scaled_key(lay::corner_colour(rgba, sw, sh), KEY_RGB, scale)
-        {
-            let _ = SEEN_KEY.set(seen);
-            tracing::info!(?seen, "splash: the title's first screen seen, its colour is the key");
-        }
-        let key = key();
+        let key = [KEY[0], KEY[1], KEY[2]];
         let mut found = lay::prompts_box(rgba, sw, sh, top, key);
         let mut kept = PROMPTS.lock().unwrap_or_else(|p| p.into_inner());
         if let (Some(b), Some((size, old))) = (found, *kept)
@@ -372,7 +327,7 @@ pub(crate) fn probe(ui: Plane<'_>, waits: &[(VkSemaphore, u64)]) {
         }
         PROBING.store(false, Ordering::Relaxed);
     });
-    if !crate::d3d12x::capture::read_region(ui, rect, waits, done) {
+    if !crate::d3d12x::capture::read_region(frame, rect, waits, done) {
         PROBING.store(false, Ordering::Relaxed);
     }
 }
@@ -432,10 +387,7 @@ fn picture(ctx: &'static VkContext) -> Option<&'static NativeImage> {
             if !crate::settings::settings().splash {
                 return None;
             }
-            // As tall as the layout draws it on this window, so it is never scaled up.
-            let height = window_size().map_or(1080, |(_, h)| h);
-            let height = (lay::LOGO_HEIGHT * height as f32).round().max(1.0) as u32;
-            let loaded = rasterise(include_bytes!("../../../assets/splash.svg"), height)
+            let loaded = decode(include_bytes!("../../../assets/splash.png"))
                 .and_then(|(w, h, rgba)| {
                     let _ = BACKGROUND.set(lay::corner_colour(&rgba, w, h));
                     let _ = ASPECT.set(w as f32 / h as f32);
@@ -443,7 +395,7 @@ fn picture(ctx: &'static VkContext) -> Option<&'static NativeImage> {
                 });
             match loaded {
                 Ok(image) => {
-                    tracing::info!(width = image.desc.width, height = image.desc.height, "splash: drawn from the first frame, rasterised from splash.svg");
+                    tracing::info!(width = image.desc.width, height = image.desc.height, "splash: drawn from the first frame");
                     Some(image)
                 }
                 Err(why) => {
@@ -455,17 +407,107 @@ fn picture(ctx: &'static VkContext) -> Option<&'static NativeImage> {
         .as_ref()
 }
 
-/// The logo (an SVG) rasterised `height` pixels tall, as RGBA.
-pub(crate) fn rasterise(svg: &[u8], height: u32) -> Result<(u32, u32, Vec<u8>), String> {
-    let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default()).map_err(|e| e.to_string())?;
-    let scale = height as f32 / tree.size().height();
-    let width = (tree.size().width() * scale).round() as u32;
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height).ok_or("empty picture")?;
-    let [r, g, b] = LOGO_BACKGROUND;
-    pixmap.fill(resvg::tiny_skia::Color::from_rgba8(r, g, b, 255));
-    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
-    // Premultiplied alpha, but the background fill makes every pixel opaque.
-    Ok((width, height, pixmap.take()))
+pub(crate) fn decode(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    let mut at = SIGNATURE.len();
+    if bytes.get(..at) != Some(SIGNATURE) {
+        return Err("not a PNG file".into());
+    }
+    let (mut width, mut height, mut channels) = (0u32, 0u32, 0usize);
+    let mut data = Vec::new();
+    while at + 8 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[at + 4..at + 8];
+        let body = bytes
+            .get(at + 8..at + 8 + len)
+            .ok_or("a chunk runs past the file")?;
+        match kind {
+            b"IHDR" => {
+                if body.len() < 13 {
+                    return Err("short IHDR".into());
+                }
+                width = u32::from_be_bytes(body[0..4].try_into().unwrap());
+                height = u32::from_be_bytes(body[4..8].try_into().unwrap());
+                let (depth, color, interlace) = (body[8], body[9], body[12]);
+                channels = match (depth, color) {
+                    (8, 2) => 3,
+                    (8, 6) => 4,
+                    _ => {
+                        return Err(format!(
+                            "{depth}-bit colour type {color}: only 8-bit RGB or RGBA"
+                        ));
+                    }
+                };
+                if interlace != 0 {
+                    return Err("interlaced PNG".into());
+                }
+            }
+            b"IDAT" => data.extend_from_slice(body),
+            b"IEND" => break,
+            _ => {}
+        }
+        at += 12 + len;
+    }
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return Err(format!("unusable size {width}x{height}"));
+    }
+    let stride = width as usize * channels;
+    let mut raw = vec![0u8; height as usize * (stride + 1)];
+    let n = libdeflater::Decompressor::new()
+        .zlib_decompress(&data, &mut raw)
+        .map_err(|e| format!("image data: {e:?}"))?;
+    if n != raw.len() {
+        return Err("image data shorter than its size".into());
+    }
+    let mut rows = vec![0u8; height as usize * stride];
+    for y in 0..height as usize {
+        let filter = raw[y * (stride + 1)];
+        let line = &raw[y * (stride + 1) + 1..(y + 1) * (stride + 1)];
+        for x in 0..stride {
+            let a = if x >= channels {
+                rows[y * stride + x - channels]
+            } else {
+                0
+            };
+            let b = if y > 0 { rows[(y - 1) * stride + x] } else { 0 };
+            let c = if y > 0 && x >= channels {
+                rows[(y - 1) * stride + x - channels]
+            } else {
+                0
+            };
+            let predicted = match filter {
+                0 => 0,
+                1 => a,
+                2 => b,
+                3 => ((u16::from(a) + u16::from(b)) / 2) as u8,
+                4 => {
+                    let p = i16::from(a) + i16::from(b) - i16::from(c);
+                    let (pa, pb, pc) = (
+                        (p - i16::from(a)).abs(),
+                        (p - i16::from(b)).abs(),
+                        (p - i16::from(c)).abs(),
+                    );
+                    if pa <= pb && pa <= pc {
+                        a
+                    } else if pb <= pc {
+                        b
+                    } else {
+                        c
+                    }
+                }
+                other => return Err(format!("row filter {other}")),
+            };
+            rows[y * stride + x] = line[x].wrapping_add(predicted);
+        }
+    }
+    let rgba = if channels == 4 {
+        rows
+    } else {
+        rows.as_chunks::<3>().0.iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect()
+    };
+    Ok((width, height, rgba))
 }
 
 fn upload(
@@ -639,7 +681,11 @@ fn upload(
         };
         queue.submit2(ctx, &[submit], fence)?;
         submitted = true;
-        ctx.wait_fence(fence)
+        // SAFETY: our fence, just submitted.
+        VkError::check("vkWaitForFences(splash)", unsafe {
+            // No time limit: the objects below are destroyed after it, which a submission still running forbids.
+            (ctx.dev.wait_for_fences)(ctx.device, 1, &fence, VK_TRUE, u64::MAX)
+        })
     })();
     // Submitted but the wait ended without the completion known: the fence, pool, staging buffer and image may still be in use, so they are kept (a lost device frees them).
     let lost = matches!(result, Err(VkError::Vulkan(_, VK_ERROR_DEVICE_LOST)));
@@ -662,24 +708,4 @@ fn upload(
     }
     ctx.destroy_buffer_alloc(staging);
     result.map(|()| image)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_logo_rasterises_at_the_asked_height_opaque_on_its_own_background_with_the_load_bars_red() {
-        const LOGO: &[u8] = include_bytes!("../../../assets/splash.svg");
-        // (height, width): the viewBox is 1795 x 1506.
-        let cases = [(803, 957), (1071, 1277), (1606, 1914), (360, 429)];
-        for (height, want_width) in cases {
-            let (w, h, rgba) = rasterise(LOGO, height).unwrap();
-            assert_eq!((w, h), (want_width, height), "size at {height}");
-            assert_eq!(rgba.len(), (w * h * 4) as usize, "bytes at {height}");
-            assert!(rgba.chunks(4).all(|p| p[3] == 255), "opaque at {height}");
-            assert_eq!(lay::corner_colour(&rgba, w, h), LOGO_BACKGROUND, "background at {height}");
-            assert!(rgba.chunks(4).any(|p| p[..3] == LOGO_RED), "red at {height}");
-        }
-    }
 }

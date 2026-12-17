@@ -8,7 +8,17 @@ use pengvin_shader::harness::asm::Arg;
 use pengvin_shader::harness::dispatch::{self, PAGE, Shadow};
 use pengvin_shader::native::ComputeIo;
 
+const MATERIAL_STRIDE_DWORDS: u32 = 0x74 / 4; // 29 dwords = 116 bytes
+const MAT_FLAG_OPAQUE: u32 = 1 << 0;
+const MAT_FLAG_FRONT_ONLY: u32 = 1 << 1;
+
+const VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR: u32 = 0x0000_0002;
+const VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR: u32 = 0x0000_0008;
+
 const RAY_FLAG_OPAQUE: u32 = 0x01;
+const RAY_FLAG_NO_OPAQUE: u32 = 0x02;
+const RAY_FLAG_CULL_BACK_FACING: u32 = 0x10;
+
 const WALK_NODES: u64 = 0x10_1000_0000;
 const WALK_RAYS: u64 = 0x10_1100_0000;
 const WALK_OUT: u64 = 0x10_1200_0000;
@@ -16,6 +26,76 @@ const WALK_IO: ComputeIo = ComputeIo {
     rsrc2: (14 << 1) | (1 << 7) | (32 << 15), // 14 user SGPRs + tgid_x in s14 + 16 KiB LDS
     threads: [64, 1, 1],
 };
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HitOut {
+    prim_id: u32,
+    t_bits: u32,
+    u_bits: u32,
+    v_bits: u32,
+    geom_idx: u32,
+    custom_idx: u32,
+    sbt_offset: u32,
+    flags: u32, // bit 0 = hit, bit 1 = front_face, bits 8..15 = instance_id
+}
+
+impl HitOut {
+    fn miss(tmax: f32) -> Self {
+        Self {
+            prim_id: MISS,
+            t_bits: tmax.to_bits(),
+            u_bits: 0,
+            v_bits: 0,
+            geom_idx: MISS,
+            custom_idx: MISS,
+            sbt_offset: MISS,
+            flags: 0,
+        }
+    }
+
+    fn is_hit(&self) -> bool {
+        (self.flags & 1) != 0 && self.prim_id != MISS
+    }
+
+    fn t(&self) -> f32 {
+        f32::from_bits(self.t_bits)
+    }
+}
+
+#[derive(Clone)]
+struct InstanceSpec {
+    blas_index: usize,
+    transform: [[f32; 4]; 3],
+    custom_index: u32, // 24-bit
+    mask: u8,
+    sbt_offset: u32, // 24-bit
+    flags: u8,       // VK_GEOMETRY_INSTANCE_* bits
+}
+
+#[derive(Clone)]
+struct SceneSpec {
+    blases: Vec<BlasSpec>,
+    instances: Vec<InstanceSpec>,
+    materials: Vec<u32>,
+}
+
+impl SceneSpec {
+    fn build_material_buffer(flags_per_mat: &[u32]) -> Vec<u32> {
+        let count = flags_per_mat.len().max(1);
+        let mut buf = vec![0u32; count * MATERIAL_STRIDE_DWORDS as usize];
+        for (i, &f) in flags_per_mat.iter().enumerate() {
+            buf[i * MATERIAL_STRIDE_DWORDS as usize] = f;
+        }
+        buf
+    }
+
+    fn material_flags(&self, sbt_offset: u32, geom_idx: u32) -> u32 {
+        let idx = sbt_offset.saturating_add(geom_idx) as usize;
+        let word_idx = idx * MATERIAL_STRIDE_DWORDS as usize;
+        self.materials.get(word_idx).copied().unwrap_or(MAT_FLAG_OPAQUE)
+    }
+}
 
 /// Push SGPR layout:
 ///   s[0:1]  = WALK_RAYS (64-byte RayInput records)
@@ -143,7 +223,11 @@ fn assemble_console_bvh64_walk() -> Vec<u8> {
 }
 
 fn walk_push_words(root_ptr: u32, ray_count: u32) -> [u32; 64] {
-    let nodes_addr = WALK_NODES;
+    walk_push_words_at(WALK_NODES, root_ptr, ray_count)
+}
+
+fn walk_push_words_at(nodes_addr: u64, root_ptr: u32, ray_count: u32) -> [u32; 64] {
+    assert_eq!(nodes_addr & 0xff, 0, "BVH node base address {nodes_addr:#x} must be 256-byte aligned");
     let mut push = [0u32; 64];
     push[0] = WALK_RAYS as u32;
     push[1] = (WALK_RAYS >> 32) as u32;
@@ -207,20 +291,73 @@ fn run_console_bvh64_cpu(bvh_bytes: &[u8], root_ptr: u32, rays: &[RayInput]) -> 
     out
 }
 
-fn nearest_hit(tris: &[[[f32; 3]; 3]], ray: &RayInput) -> Option<(u32, f32)> {
-    let origin = ray.origin.map(f64::from);
-    let dir = ray.dir.map(f64::from);
-    tris.iter()
-        .enumerate()
-        .filter_map(|(id, tri)| {
-            let (t, ..) = intersect_tri_f64(origin, dir, tri, ray.tmin.into(), ray.tmax.into())?;
-            Some((id as u32, t))
-        })
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(id, t)| (id, t as f32))
+fn eval_scene_cpu(scene: &SceneSpec, ray: &RayInput, filter_non_opaque: bool) -> HitOut {
+    if !ray.is_vulkan_valid() {
+        return HitOut::miss(ray.tmax);
+    }
+    let mut best_t = f64::from(ray.tmax);
+    let mut best = HitOut::miss(ray.tmax);
+
+    for (inst_id, inst) in scene.instances.iter().enumerate() {
+        if (u32::from(inst.mask) & ray.cull_mask) == 0 {
+            continue;
+        }
+        let inv = invert_affine_3x4(&inst.transform);
+        let orig_obj = transform_point(&inv, ray.origin);
+        let dir_obj = transform_dir(&inv, ray.dir);
+        let flip_flag = (u32::from(inst.flags) & VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR) != 0;
+        let force_no_opaque = (u32::from(inst.flags) & VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR) != 0;
+
+        let blas = &scene.blases[inst.blas_index];
+        for (g_idx, geom) in blas.geoms.iter().enumerate() {
+            let effective_opaque = if (ray.ray_flags & RAY_FLAG_OPAQUE) != 0 {
+                true
+            } else if (ray.ray_flags & RAY_FLAG_NO_OPAQUE) != 0 || force_no_opaque {
+                false
+            } else {
+                geom.opaque
+            };
+
+            for (p_idx, tri) in geom.tris.iter().enumerate() {
+                let Some((t, u, v, front_obj)) =
+                    intersect_tri_f64(orig_obj, dir_obj, tri, f64::from(ray.tmin), best_t)
+                else {
+                    continue;
+                };
+                // Object-space transform already reflects handedness when det(transform) < 0.
+                let front = front_obj ^ flip_flag;
+                if (ray.ray_flags & RAY_FLAG_CULL_BACK_FACING) != 0 && !front {
+                    continue;
+                }
+                if !effective_opaque {
+                    if !filter_non_opaque {
+                        continue;
+                    }
+                    let mf = scene.material_flags(inst.sbt_offset, g_idx as u32);
+                    let accept = (mf & MAT_FLAG_OPAQUE) != 0
+                        || ((mf & MAT_FLAG_FRONT_ONLY) != 0 && front);
+                    if !accept {
+                        continue;
+                    }
+                }
+                best_t = t;
+                best = HitOut {
+                    prim_id: p_idx as u32,
+                    t_bits: (t as f32).to_bits(),
+                    u_bits: (u as f32).to_bits(),
+                    v_bits: (v as f32).to_bits(),
+                    geom_idx: g_idx as u32,
+                    custom_idx: inst.custom_index,
+                    sbt_offset: inst.sbt_offset,
+                    flags: 1 | (u32::from(front) << 1) | ((inst_id as u32 & 0xff) << 8),
+                };
+            }
+        }
+    }
+    best
 }
 
-fn single_blas(tri_count: usize) -> BlasSpec {
+fn build_single_blas_scene(tri_count: usize) -> (SceneSpec, ConsoleBvh4) {
     let mut rng = Rng::new(0x51a7_93c0_0001);
     let mut tris = Vec::with_capacity(tri_count);
     for _ in 0..tri_count {
@@ -233,9 +370,23 @@ fn single_blas(tri_count: usize) -> BlasSpec {
         let v2 = [cx + rng.range(-0.4, 0.4), cy + s, cz + rng.range(-0.3, 0.3)];
         tris.push([v0, v1, v2]);
     }
-    BlasSpec {
+    let blas = BlasSpec {
         geoms: vec![BlasGeomSpec { tris, opaque: true }],
-    }
+    };
+    let console = build_console_blas(&blas);
+    let scene = SceneSpec {
+        blases: vec![blas],
+        instances: vec![InstanceSpec {
+            blas_index: 0,
+            transform: identity_3x4(0.0, 0.0, 0.0),
+            custom_index: 0,
+            mask: 0xff,
+            sbt_offset: 0,
+            flags: 0,
+        }],
+        materials: SceneSpec::build_material_buffer(&[MAT_FLAG_OPAQUE]),
+    };
+    (scene, console)
 }
 
 fn gen_scene_rays(seed: u64, count: usize, cull_mask: u32, ray_flags: u32, tmax: f32) -> Vec<RayInput> {
@@ -252,8 +403,8 @@ fn gen_scene_rays(seed: u64, count: usize, cull_mask: u32, ray_flags: u32, tmax:
 
 #[test]
 fn offline_console_bvh4_decode_and_interpreter_sanity() {
-    let blas = single_blas(48);
-    let console = build_console_blas(&blas);
+    let (scene, console) = build_single_blas_scene(48);
+    assert_eq!(console.leaf_count, 48);
 
     let decoded = extract_triangles(&console.bytes).expect("decode console BLAS");
     assert_eq!(decoded.geometries.len(), 1);
@@ -263,12 +414,13 @@ fn offline_console_bvh4_decode_and_interpreter_sanity() {
     let interp = run_console_bvh64_cpu(&console.bytes, console.root_ptr, &rays);
     let mut hits = 0usize;
     for (i, r) in rays.iter().enumerate() {
-        if let Some((id, t)) = nearest_hit(&blas.geoms[0].tris, r) {
+        let want = eval_scene_cpu(&scene, r, false);
+        let got_hit = interp[i][0] != MISS;
+        assert_eq!(got_hit, want.is_hit(), "offline ray {i}: hit mismatch");
+        if got_hit {
             hits += 1;
-            assert_eq!(interp[i][0], id, "ray {i}");
-            assert!(near(f32::from_bits(interp[i][1]), t, 1e-4), "ray {i}");
-        } else {
-            assert_eq!(interp[i][0], MISS, "ray {i}");
+            assert_eq!(interp[i][0], want.prim_id, "offline ray {i}: prim mismatch");
+            assert!(near(f32::from_bits(interp[i][1]), want.t(), 1e-4));
         }
     }
     assert!(hits > 10, "expected meaningful hit rate, got {hits}/64");

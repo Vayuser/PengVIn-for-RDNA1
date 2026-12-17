@@ -11,7 +11,6 @@ use super::host::{ArenaFacts, ProviderChoice, QueueFacts, Refusal};
 use super::ffi::*;
 use super::feed::{self, Dirty, Feed, VkCopies};
 use super::provider::{ArenaMemory, Driver, Provider};
-use pengvin_linux::mem::dirty::Faults;
 
 fn missing_feature(
     vk13: &VkPhysicalDeviceVulkan13Features,
@@ -59,20 +58,15 @@ struct VkPhysicalDeviceShaderObjectPropertiesEXT {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VkExtensions {
     pub descriptor_buffer: bool,
-    pub mutable_descriptor_type: bool,
     pub extended_dynamic_state3: bool,
     pub shader_object: bool,
     pub mesh_shader: bool,
     pub push_descriptor: bool,
-    pub xefg: Option<[u32; 2]>,
     pub maintenance5: bool,
+    pub device_generated_commands: bool,
     pub swapchain: bool,
     pub present_wait: bool,
     pub present_timing: bool,
-    /// VK_EXT_present_timing's presents at an absolute time: frames carry the refresh they are aimed at.
-    pub present_at_time: bool,
-    pub calibrated_timestamps: bool,
-    /// VK_AMD_anti_lag is enabled: whenever the card offers it, so the menu can switch Anti-Lag 2 while the title runs.
     pub anti_lag: bool,
     pub surface_capabilities2: bool,
     pub surface: bool,
@@ -95,7 +89,6 @@ pub struct VkExtensions {
     pub memory_budget: bool,
     pub conditional_rendering: bool,
     pub fp8_cooperative_matrix: bool,
-    pub dlss_dot2: bool,
     pub acceleration_structure: bool,
     pub ray_query: bool,
     pub ray_tracing_position_fetch: bool,
@@ -129,10 +122,8 @@ impl VkQueueHandle {
         fence: VkFence,
     ) -> Result<(), VkError> {
         let q = self.lock();
-        let res = if ctx.is_graphics_queue(self.family, self.index) && super::anti_lag::pacer_active() {
-            unsafe { super::frame_pacer::submit2(ctx, *q, submits, fence) }
-        } else {
-            unsafe { (ctx.dev.queue_submit2)(*q, submits.len() as u32, submits.as_ptr(), fence) }
+        let res = unsafe {
+            (ctx.dev.queue_submit2)(*q, submits.len() as u32, submits.as_ptr(), fence)
         };
         if res == VK_SUCCESS {
             crate::vk::probe::submitted_batches(*q, self.family, self.index, submits);
@@ -182,8 +173,6 @@ pub struct UmFeatures {
     pub rect_list: u32,
     pub memory_wait: bool,
     pub gfx_version: u32,
-    /// The driver answers `vkCmdSetQuadMaskPENGVIN`.
-    pub quad_mask: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -223,7 +212,6 @@ impl UmCaps {
                     rect_list: f.rectList,
                     memory_wait: f.memoryWait != 0,
                     gfx_version: f.gfxVersion,
-                    quad_mask: false,
                 }),
                 native_mix_f16: f.nativeMixF16 != 0,
                 timestamp: f.timestamp != 0,
@@ -275,8 +263,6 @@ pub struct VkContext {
 
     pub api_version: u32,
     pub device_name: String,
-    /// The selected physical device's `VkPhysicalDeviceProperties::vendorID`.
-    pub vendor_id: u32,
     pub(super) pci_address: Option<[u32; 4]>,
     pub extensions: VkExtensions,
     pub hdr10_colorspace: bool,
@@ -292,18 +278,14 @@ pub struct VkContext {
     pub f32_denormals: super::host::F32Denormals,
     pub max_compute_lds: u32,
     pub max_mesh_lds: u32,
-    pub(crate) mesh_grid_limits: bool,
     pub max_task_lds: u32,
     pub descriptor_buffer_props: VkPhysicalDeviceDescriptorBufferPropertiesEXT,
     pub descriptor_indexing: DescriptorIndexing,
     pub top_levels_update_after_bind: bool,
     pub acceleration_structure_props: VkPhysicalDeviceAccelerationStructurePropertiesKHR,
     pub timestamp_period_ns: f32,
-    pub graphics_timestamp_valid_bits: u32,
     pub compute_timestamp_valid_bits: u32,
-    pub host_query_reset: bool,
     pub max_sampler_lod_bias: f32,
-    pub storage_int16: bool,
     pub geometry_shader: bool,
     pub tessellation_shader: bool,
     pub task_shader: bool,
@@ -335,21 +317,6 @@ pub struct VkContext {
 // are guarded by Mutex / OnceLock. Device/Instance handles are thread-safe per Vulkan spec.
 unsafe impl Send for VkContext {}
 unsafe impl Sync for VkContext {}
-
-pub(crate) fn wait_gpu(timeout_ns: u64, why: &'static str, mut wait: impl FnMut(u64) -> VkResult) -> VkResult {
-    let unbounded = timeout_ns == u64::MAX;
-    let interval = if unbounded { 500_000_000 } else { timeout_ns };
-    loop {
-        let res = wait(interval);
-        if res == VK_TIMEOUT && unbounded {
-            continue;
-        }
-        if res == VK_ERROR_DEVICE_LOST {
-            crate::d3d12x::report_failure(why, true);
-        }
-        return res;
-    }
-}
 
 impl VkContext {
     pub fn global() -> Result<&'static VkContext, VkError> {
@@ -442,27 +409,18 @@ impl VkContext {
             engineVersion: 1,
             apiVersion: requested_api,
         };
-        // NVIDIA's frame generation runs its kernels through the nvxrt layer, taken only when it is asked for.
-        let dlssg_layer = super::dlssg::instance_layer(&lib).map(CStr::as_ptr);
-        let mut inst_info = VkInstanceCreateInfo {
+        let inst_info = VkInstanceCreateInfo {
             sType: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
             pNext: std::ptr::null(),
             flags: 0,
             pApplicationInfo: &app_info,
-            enabledLayerCount: u32::from(dlssg_layer.is_some()),
-            ppEnabledLayerNames: dlssg_layer.as_ref().map_or(std::ptr::null(), |l| l as *const *const c_char),
+            enabledLayerCount: 0,
+            ppEnabledLayerNames: std::ptr::null(),
             enabledExtensionCount: enabled_inst_exts.len() as u32,
             ppEnabledExtensionNames: enabled_inst_exts.as_ptr(),
         };
         let mut instance: VkInstance = 0;
-        let mut res = unsafe { create_instance(&inst_info, std::ptr::null(), &mut instance) };
-        if res != VK_SUCCESS && dlssg_layer.is_some() {
-            super::dlssg::nv_unavailable(&format!("vkCreateInstance with nvxrt failed ({res})"));
-            inst_info.enabledLayerCount = 0;
-            inst_info.ppEnabledLayerNames = std::ptr::null();
-            instance = 0;
-            res = unsafe { create_instance(&inst_info, std::ptr::null(), &mut instance) };
-        }
+        let res = unsafe { create_instance(&inst_info, std::ptr::null(), &mut instance) };
         VkError::check("vkCreateInstance", res)?;
 
         let inst = VkInstanceFns::load(&lib, instance).map_err(VkError::Loader)?;
@@ -476,13 +434,11 @@ impl VkContext {
                 "{device_name}: Vulkan 1.3+ required"
             )));
         }
-        super::report_physical_device(props.vendorID, props.deviceID, &device_name);
 
         let mut memory_properties: VkPhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
         unsafe {
             (inst.get_physical_device_memory_properties)(physical_device, &mut memory_properties)
         };
-        crate::footprint::memory_types(&memory_properties);
 
         let format_support = super::image::FormatSupport::probe(&inst, physical_device);
         super::image::set_format_support(format_support);
@@ -588,12 +544,6 @@ impl VkContext {
         let mut q_vk13: VkPhysicalDeviceVulkan13Features = unsafe { std::mem::zeroed() };
         q_vk13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
 
-        let mut mutable = VkPhysicalDeviceOneFeature {
-            sType: 1_000_351_000,
-            pNext: std::ptr::null_mut(),
-            enabled: 0,
-            second: 0,
-        };
         let mut q_desc_buf: VkPhysicalDeviceDescriptorBufferFeaturesEXT =
             unsafe { std::mem::zeroed() };
         q_desc_buf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT;
@@ -614,6 +564,9 @@ impl VkContext {
         q_mesh.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
         let mut q_maint5: VkPhysicalDeviceMaintenance5FeaturesKHR = unsafe { std::mem::zeroed() };
         q_maint5.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
+        let mut q_dgc: VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT =
+            unsafe { std::mem::zeroed() };
+        q_dgc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT;
 
         let mut q_cond = VkPhysicalDeviceOneFeature {
             sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT,
@@ -745,11 +698,11 @@ impl VkContext {
                 next_ptr = (&raw mut $st).cast();
             };
         }
-        if crate::external::xess::offered() && avail_dev_exts.contains("VK_EXT_mutable_descriptor_type") {
-            chain!(mutable);
-        }
         if avail_dev_exts.contains("VK_EXT_memory_priority") {
             chain!(q_mem_priority);
+        }
+        if avail_dev_exts.contains("VK_EXT_device_generated_commands") {
+            chain!(q_dgc);
         }
         if avail_dev_exts.contains("VK_KHR_device_address_commands") {
             chain!(q_addr_cmds);
@@ -771,15 +724,6 @@ impl VkContext {
         }
         if avail_dev_exts.contains("VK_KHR_compute_shader_derivatives") {
             chain!(q_derivatives);
-        }
-        let mut q_dot2 = VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE,
-            ..Default::default()
-        };
-        if crate::settings::settings().dlss == crate::external::dlss::Dlss::M
-            && avail_dev_exts.contains("VK_VALVE_shader_mixed_float_dot_product")
-        {
-            chain!(q_dot2);
         }
         let fp8_exts = crate::external::fp8_wanted()
             && avail_dev_exts.contains("VK_KHR_cooperative_matrix") && avail_dev_exts.contains("VK_EXT_shader_float8");
@@ -809,34 +753,17 @@ impl VkContext {
             chain!(q_present_id);
             chain!(q_present_wait);
         }
-        let calibrated_timestamps = [
-            (
-                "VK_KHR_calibrated_timestamps",
-                c"VK_KHR_calibrated_timestamps",
-                c"vkGetPhysicalDeviceCalibrateableTimeDomainsKHR",
-            ),
-            (
-                "VK_EXT_calibrated_timestamps",
-                c"VK_EXT_calibrated_timestamps",
-                c"vkGetPhysicalDeviceCalibrateableTimeDomainsEXT",
-            ),
-        ]
-        .into_iter()
-        .find(|&(extension, _, query)| {
-            avail_dev_exts.contains(extension)
-                && supports_device_time_domain(&lib, instance, physical_device, query)
-        })
-        .map(|(_, extension, _)| extension);
         let present_timing_exts = present_wait_exts
             && surface_capabilities2
             && avail_dev_exts.contains("VK_KHR_present_id2")
-            && calibrated_timestamps == Some(c"VK_KHR_calibrated_timestamps")
+            && avail_dev_exts.contains("VK_KHR_calibrated_timestamps")
             && avail_dev_exts.contains("VK_EXT_present_timing");
         if present_timing_exts {
             chain!(q_present_id2);
             chain!(q_present_timing);
         }
-        let anti_lag_exts = avail_dev_exts.contains("VK_AMD_anti_lag");
+        let anti_lag_exts =
+            crate::vk::anti_lag::asked() && avail_dev_exts.contains("VK_AMD_anti_lag");
         if anti_lag_exts {
             chain!(q_anti_lag);
         }
@@ -1029,14 +956,8 @@ impl VkContext {
         en_vk13.pipelineCreationCacheControl = q_vk13.pipelineCreationCacheControl;
         en_vk13.privateData = q_vk13.privateData;
         en_vk13.shaderIntegerDotProduct = q_vk13.shaderIntegerDotProduct;
-        if crate::settings::settings().xefg.is_some() {
-            en_vk13.robustImageAccess = q_vk13.robustImageAccess;
-        }
 
         let mut enabled_dev_exts: Vec<*const c_char> = Vec::new();
-        if pengvin_probe::attached() && avail_dev_exts.contains("VK_KHR_performance_query") {
-            enabled_dev_exts.push(c"VK_KHR_performance_query".as_ptr());
-        }
         let mut exts = VkExtensions {
             surface: has_surface,
             surface_capabilities2,
@@ -1083,6 +1004,7 @@ impl VkContext {
         en_present_id2.second = VK_FALSE;
         let mut en_present_timing = q_present_timing;
         en_present_timing.pNext = std::ptr::null_mut();
+        en_present_timing.presentAtAbsoluteTime = VK_FALSE;
         en_present_timing.presentAtRelativeTime = VK_FALSE;
         let mut en_anti_lag = q_anti_lag;
         en_anti_lag.pNext = std::ptr::null_mut();
@@ -1108,6 +1030,8 @@ impl VkContext {
         en_align.second = VK_FALSE;
         let mut en_maint5 = q_maint5;
         en_maint5.pNext = std::ptr::null_mut();
+        let mut en_dgc = q_dgc;
+        en_dgc.pNext = std::ptr::null_mut();
         let mut en_as: VkPhysicalDeviceAccelerationStructureFeaturesKHR =
             unsafe { std::mem::zeroed() };
         en_as.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
@@ -1138,27 +1062,6 @@ impl VkContext {
             };
         }
 
-        if crate::external::xess::requested() {
-            if mutable.enabled == 0 {
-                return Err(VkError::Unsupported("XeSS requires VK_EXT_mutable_descriptor_type".into()));
-            }
-            for (name, enabled) in [
-                ("shaderInt8", en_vk12.shaderInt8),
-                ("scalarBlockLayout", en_vk12.scalarBlockLayout),
-                ("shaderIntegerDotProduct", en_vk13.shaderIntegerDotProduct),
-            ] {
-                if enabled == 0 {
-                    return Err(VkError::Unsupported(format!("XeSS requires {name}")));
-                }
-            }
-        }
-        if crate::external::xess::offered() && mutable.enabled != 0
-            && en_vk12.shaderInt8 != 0 && en_vk12.scalarBlockLayout != 0 && en_vk13.shaderIntegerDotProduct != 0
-        {
-            exts.mutable_descriptor_type = true;
-            enabled_dev_exts.push(c"VK_EXT_mutable_descriptor_type".as_ptr());
-            chain_en!(mutable);
-        }
         if avail_dev_exts.contains("VK_EXT_descriptor_buffer") && q_desc_buf.descriptorBuffer != 0 {
             enabled_dev_exts.push(c"VK_EXT_descriptor_buffer".as_ptr());
             exts.descriptor_buffer = true;
@@ -1187,6 +1090,14 @@ impl VkContext {
             enabled_dev_exts.push(c"VK_KHR_maintenance5".as_ptr());
             exts.maintenance5 = true;
             chain_en!(en_maint5);
+        }
+        if avail_dev_exts.contains("VK_EXT_device_generated_commands")
+            && q_dgc.deviceGeneratedCommands != 0
+            && exts.maintenance5
+        {
+            enabled_dev_exts.push(c"VK_EXT_device_generated_commands".as_ptr());
+            exts.device_generated_commands = true;
+            chain_en!(en_dgc);
         }
         if avail_dev_exts.contains("VK_KHR_device_address_commands") && q_addr_cmds.enabled != 0 {
             enabled_dev_exts.push(c"VK_KHR_device_address_commands".as_ptr());
@@ -1259,24 +1170,6 @@ impl VkContext {
             exts.compute_derivative_groups = [q_derivatives.second != 0, q_derivatives.enabled != 0];
             chain_en!(en_derivatives);
         }
-        // Preset M's dot2 stages accumulate f16 pairs in f32 and use packed int8 products.
-        let mut en_dot2 = VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE {
-            sType: q_dot2.sType,
-            shaderMixedFloatDotProductFloat16AccFloat32: VK_TRUE,
-            ..Default::default()
-        };
-        if q_dot2.shaderMixedFloatDotProductFloat16AccFloat32 != 0
-            && en_vk13.shaderIntegerDotProduct != 0
-            && en_vk12.shaderFloat16 != 0
-            && en_vk12.shaderInt8 != 0
-            && en_features.shaderInt16 != 0
-            && en_vk11.storageBuffer16BitAccess != 0
-            && en_features.shaderStorageImageExtendedFormats != 0
-        {
-            enabled_dev_exts.push(c"VK_VALVE_shader_mixed_float_dot_product".as_ptr());
-            chain_en!(en_dot2);
-            exts.dlss_dot2 = true;
-        }
         if fp8 {
             enabled_dev_exts.push(c"VK_KHR_cooperative_matrix".as_ptr());
             enabled_dev_exts.push(c"VK_EXT_shader_float8".as_ptr());
@@ -1324,10 +1217,6 @@ impl VkContext {
             enabled_dev_exts.push(c"VK_KHR_swapchain".as_ptr());
             exts.swapchain = true;
         }
-        if let Some(extension) = calibrated_timestamps {
-            enabled_dev_exts.push(extension.as_ptr());
-            exts.calibrated_timestamps = true;
-        }
         if present_wait_exts && q_present_id.enabled != 0 && q_present_wait.enabled != 0 {
             enabled_dev_exts.push(c"VK_KHR_present_id".as_ptr());
             enabled_dev_exts.push(c"VK_KHR_present_wait".as_ptr());
@@ -1336,9 +1225,9 @@ impl VkContext {
             chain_en!(en_present_wait);
             if present_timing_exts && q_present_id2.enabled != 0 && q_present_timing.presentTiming != 0 {
                 enabled_dev_exts.push(c"VK_KHR_present_id2".as_ptr());
+                enabled_dev_exts.push(c"VK_KHR_calibrated_timestamps".as_ptr());
                 enabled_dev_exts.push(c"VK_EXT_present_timing".as_ptr());
                 exts.present_timing = true;
-                exts.present_at_time = q_present_timing.presentAtAbsoluteTime != 0;
                 chain_en!(en_present_id2);
                 chain_en!(en_present_timing);
             }
@@ -1346,7 +1235,6 @@ impl VkContext {
         tracing::info!(
             exposed = ?device_extension_revision(physical_device, &inst, "VK_EXT_present_timing"),
             present_timing_feature = q_present_timing.presentTiming != 0,
-            present_at_time = q_present_timing.presentAtAbsoluteTime != 0,
             enabled = exts.present_timing,
             depends = ?(
                 surface_capabilities2,
@@ -1373,20 +1261,6 @@ impl VkContext {
                 enabled_dev_exts.push(c"VK_KHR_external_semaphore_fd".as_ptr());
                 exts.external_semaphore = true;
             }
-        }
-
-        if en_vk13.robustImageAccess != 0 && en_features.robustBufferAccess != 0 && exts.push_descriptor
-            && en_vk13.shaderIntegerDotProduct != 0 && en_features.shaderStorageImageExtendedFormats != 0
-            && props.limitsAndSparse[4] as u32 >= 204
-        {
-            exts.xefg = Some([props.vendorID, props.deviceID]);
-        }
-
-        // NVIDIA's frame generation: the nvxrt layer answers these and takes them out before the driver sees them.
-        let dlssg_extensions = super::dlssg::provisioned()
-            && super::dlssg::EXTENSIONS.iter().all(|e| avail_dev_exts.contains(e.to_str().unwrap_or_default()));
-        if dlssg_extensions {
-            enabled_dev_exts.extend(super::dlssg::EXTENSIONS.iter().map(|e| e.as_ptr()));
         }
 
         chain_en!(en_vk13);
@@ -1419,7 +1293,7 @@ impl VkContext {
             })
             .collect();
 
-        let mut dev_info = VkDeviceCreateInfo {
+        let dev_info = VkDeviceCreateInfo {
             sType: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             pNext: (&raw const en_features2).cast(),
             flags: 0,
@@ -1433,24 +1307,16 @@ impl VkContext {
         };
 
         let mut device: VkDevice = 0;
-        let mut res = unsafe { (inst.create_device)(physical_device, &dev_info, std::ptr::null(), &mut device) };
-        if res != VK_SUCCESS && dlssg_extensions {
-            super::dlssg::nv_unavailable(&format!("vkCreateDevice with NVX extensions failed ({res})"));
-            dev_info.enabledExtensionCount -= super::dlssg::EXTENSIONS.len() as u32;
-            device = 0;
-            res = unsafe { (inst.create_device)(physical_device, &dev_info, std::ptr::null(), &mut device) };
-        }
+        let res = unsafe { (inst.create_device)(physical_device, &dev_info, std::ptr::null(), &mut device) };
         if res != VK_SUCCESS {
             unsafe { (inst.destroy_instance)(instance, std::ptr::null()) };
             return Err(VkError::Vulkan("vkCreateDevice", res));
         }
-        super::dlssg::device_made(dlssg_extensions);
 
         let dev = VkDeviceFns::load(inst.get_device_proc_addr, device).map_err(|e| {
             unsafe { (inst.destroy_instance)(instance, std::ptr::null()) };
             VkError::Loader(e)
         })?;
-        crate::footprint::device_created(&inst, physical_device, &memory_properties, exts.memory_budget);
 
         let mut queue_handles: Vec<((u32, u32), VkQueueHandle)> = Vec::new();
         let mut get_or_fetch_queue = |family: u32, index: u32| -> VkQueueHandle {
@@ -1504,10 +1370,7 @@ impl VkContext {
         );
         let sparse_images = sparse_images_missing.is_none();
 
-        let mut um_caps = um_caps_for(unified_memory_facts(inst.get_device_proc_addr, device), arena_asked)?;
-        if let Some(features) = &mut um_caps.features {
-            features.quad_mask = unsafe { (inst.get_device_proc_addr)(device, c"vkCmdSetQuadMaskPENGVIN".as_ptr()) }.is_some();
-        }
+        let um_caps = um_caps_for(unified_memory_facts(inst.get_device_proc_addr, device), arena_asked)?;
         if exts.device_fault
             && let Some(f) = unsafe { (inst.get_device_proc_addr)(device, c"vkGetDeviceFaultInfoEXT".as_ptr()) }
         {
@@ -1587,10 +1450,7 @@ impl VkContext {
                 };
                 match VkCopies::new(on) {
                     Ok((copies, clock)) => {
-                        Ok(ArenaMemory::new(
-                            arena,
-                            Feed::new(copies, Dirty::new(Faults::Every), clock),
-                        ))
+                        Ok(ArenaMemory::new(arena, Feed::new(copies, Dirty::default(), clock)))
                     }
                     Err(missing) => {
                         unsafe { arena.destroy() };
@@ -1629,6 +1489,7 @@ impl VkContext {
             mesh_shader = exts.mesh_shader,
             push_descriptor = exts.push_descriptor,
             maint5 = exts.maintenance5,
+            dgc = exts.device_generated_commands,
             address_commands = exts.device_address_commands,
             unified_layouts = exts.unified_image_layouts,
             d16_s8 = format_support.d16_unorm_s8_uint,
@@ -1647,7 +1508,6 @@ impl VkContext {
             dev,
             api_version,
             device_name,
-            vendor_id: props.vendorID,
             pci_address,
             extensions: exts,
             hdr10_colorspace,
@@ -1667,9 +1527,6 @@ impl VkContext {
             },
             max_compute_lds,
             max_mesh_lds: mesh_shader_props.maxMeshSharedMemorySize,
-            mesh_grid_limits: mesh_shader_props.maxMeshWorkGroupCount[0] >= crate::d3d12x::kernels::MESH_GROUPS
-                && mesh_shader_props.maxMeshWorkGroupCount[1] >= pengvin_shader::spirv::MESH_ROW_COUNT
-                && mesh_shader_props.maxMeshWorkGroupTotalCount >= crate::d3d12x::kernels::MESH_GROUPS * pengvin_shader::spirv::MESH_ROW_COUNT,
             max_task_lds: mesh_shader_props.maxTaskSharedMemorySize,
             descriptor_buffer_props: desc_buf_props,
             top_levels_update_after_bind: en_as.descriptorBindingAccelerationStructureUpdateAfterBind != 0,
@@ -1704,11 +1561,8 @@ impl VkContext {
             },
             acceleration_structure_props: as_props,
             timestamp_period_ns,
-            graphics_timestamp_valid_bits: queue_plan.graphics_timestamp_valid_bits,
             compute_timestamp_valid_bits: queue_plan.compute_timestamp_valid_bits,
-            host_query_reset: en_vk12.hostQueryReset != 0,
             max_sampler_lod_bias,
-            storage_int16: en_features.shaderInt16 != 0 && en_vk11.storageBuffer16BitAccess != 0,
             geometry_shader: en_features.geometryShader != 0,
             tessellation_shader: en_features.tessellationShader != 0,
             task_shader: exts.mesh_shader && en_mesh.taskShader != 0,
@@ -1738,10 +1592,6 @@ impl VkContext {
 
     pub fn graphics_queue(&self) -> &VkQueueHandle {
         &self.graphics_queue
-    }
-
-    pub(crate) fn is_graphics_queue(&self, family: u32, index: u32) -> bool {
-        self.graphics_queue.family == family && self.graphics_queue.index == index
     }
 
     pub fn compute_queue(&self) -> &VkQueueHandle {
@@ -1824,13 +1674,6 @@ impl VkContext {
         }
     }
 
-    pub(crate) fn wait_fence(&self, fence: VkFence) -> Result<(), VkError> {
-        let res = wait_gpu(u64::MAX, "VK_ERROR_DEVICE_LOST in vkWaitForFences", |ns| unsafe {
-            (self.dev.wait_for_fences)(self.device, 1, &fence, VK_TRUE, ns)
-        });
-        VkError::check("vkWaitForFences", res)
-    }
-
     pub fn wait_timeline(
         &self,
         sem: VkSemaphore,
@@ -1845,9 +1688,7 @@ impl VkContext {
             pSemaphores: &sem,
             pValues: &value,
         };
-        let res = wait_gpu(timeout_ns, "VK_ERROR_DEVICE_LOST in vkWaitSemaphores", |ns| unsafe {
-            (self.dev.wait_semaphores)(self.device, &info, ns)
-        });
+        let res = unsafe { (self.dev.wait_semaphores)(self.device, &info, timeout_ns) };
         match res {
             VK_SUCCESS => Ok(true),
             VK_TIMEOUT => Ok(false),
@@ -1875,16 +1716,7 @@ impl VkContext {
 
 
     pub fn heap_budget(&self, heap: u32) -> Option<(u64, u64)> {
-        let (budgets, usages) = self.heap_budgets()?;
-        let heap = heap as usize;
-        Some((*budgets.get(heap)?, *usages.get(heap)?))
-    }
-
-    /// Every heap's budget and usage (`VK_EXT_memory_budget`), from one
-    /// `vkGetPhysicalDeviceMemoryProperties2`: a probe that needs several heaps no longer asks the
-    /// driver once per heap. `None` without the extension.
-    pub fn heap_budgets(&self) -> Option<([u64; 16], [u64; 16])> {
-        if !self.extensions.memory_budget {
+        if !self.extensions.memory_budget || heap >= 16 {
             return None;
         }
         let mut budget = VkPhysicalDeviceMemoryBudgetPropertiesEXT {
@@ -1899,7 +1731,7 @@ impl VkContext {
             memoryProperties: unsafe { std::mem::zeroed() },
         };
         unsafe { (self.inst.get_physical_device_memory_properties2)(self.physical_device, &mut props) };
-        Some((budget.heapBudget, budget.heapUsage))
+        Some((budget.heapBudget[heap as usize], budget.heapUsage[heap as usize]))
     }
 
     pub fn heap_headroom(&self, heap: u32) -> u64 {
@@ -2057,7 +1889,6 @@ impl VkContext {
             memoryTypeIndex: mem_type,
         };
         let mut memory = VK_NULL_HANDLE;
-        crate::footprint::buffer();
         let res = unsafe {
             (self.dev.allocate_memory)(self.device, &alloc_info, std::ptr::null(), &mut memory)
         };
@@ -2233,7 +2064,9 @@ impl VkContext {
                         pSignalSemaphoreInfos: std::ptr::null(),
                     };
                     queue.submit2(self, &[submit], fence)?;
-                    self.wait_fence(fence)
+                    VkError::check("vkWaitForFences", unsafe {
+                        (self.dev.wait_for_fences)(self.device, 1, &fence, VK_TRUE, u64::MAX)
+                    })
                 });
                 unsafe { (self.dev.destroy_fence)(self.device, fence, std::ptr::null()) };
             }
@@ -2274,7 +2107,6 @@ impl VkContext {
                 memoryTypeIndex: mem_type,
             };
             let mut mem = VK_NULL_HANDLE;
-            crate::footprint::site(crate::footprint::Site::Anchor);
             let res = unsafe {
                 (self.dev.allocate_memory)(self.device, &alloc, std::ptr::null(), &mut mem)
             };
@@ -2405,11 +2237,6 @@ impl VkContext {
             })
     }
 
-    pub fn standing_waits(&self) -> Vec<(VkSemaphore, u64)> {
-        self.title_provider()
-            .map_or_else(|_| Vec::new(), super::provider::Provider::standing_waits)
-    }
-
     pub fn wait_card(&self, semaphore: VkSemaphore, value: u64) -> Result<(), VkResult> {
         let info = VkSemaphoreWaitInfo {
             sType: VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
@@ -2419,9 +2246,7 @@ impl VkContext {
             pSemaphores: &semaphore,
             pValues: &value,
         };
-        let waited = wait_gpu(u64::MAX, "VK_ERROR_DEVICE_LOST waiting for card memory", |ns| unsafe {
-            (self.dev.wait_semaphores)(self.device, &info, ns)
-        });
+        let waited = unsafe { (self.dev.wait_semaphores)(self.device, &info, u64::MAX) };
         if waited == VK_SUCCESS {
             Ok(())
         } else {
@@ -2573,9 +2398,6 @@ impl Drop for VkContext {
             };
         }
         if self.device != 0 {
-            if pengvin_probe::ON {
-                super::probe::release(self.device);
-            }
             unsafe { (self.dev.destroy_device)(self.device, std::ptr::null()) };
         }
         if self.instance != 0 {
@@ -2594,7 +2416,6 @@ struct QueuePlan {
     compute: (u32, u32),
     transfer: (u32, u32),
     graphics_sparse: bool,
-    graphics_timestamp_valid_bits: u32,
     compute_timestamp_valid_bits: u32,
     spare: Option<u32>,
     arena: Option<(u32, u32)>,
@@ -2653,26 +2474,6 @@ fn max_buffer_size(inst: &VkInstanceFns, physical: VkPhysicalDevice) -> u64 {
     };
     unsafe { (inst.get_physical_device_properties2)(physical, &mut props2) };
     maintenance4.maxBufferSize
-}
-
-fn supports_device_time_domain(
-    lib: &VulkanLibrary,
-    instance: VkInstance,
-    physical: VkPhysicalDevice,
-    name: &std::ffi::CStr,
-) -> bool {
-    type Domains = unsafe extern "system" fn(VkPhysicalDevice, *mut u32, *mut i32) -> VkResult;
-    const DEVICE_TIME_DOMAIN: i32 = 0;
-    let Some(domains) = (unsafe { lib.load_instance_fn::<Domains>(instance, name) }) else {
-        return false;
-    };
-    let mut count = 0;
-    if unsafe { domains(physical, &mut count, std::ptr::null_mut()) } != VK_SUCCESS {
-        return false;
-    }
-    let mut values = vec![-1; count as usize];
-    let result = unsafe { domains(physical, &mut count, values.as_mut_ptr()) };
-    result == VK_SUCCESS && values[..count as usize].contains(&DEVICE_TIME_DOMAIN)
 }
 
 fn plan_queues(
@@ -2765,7 +2566,6 @@ fn plan_from_families(
         compute,
         transfer,
         graphics_sparse: families[gfx_family as usize].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT != 0,
-        graphics_timestamp_valid_bits: families[gfx_family as usize].timestampValidBits,
         compute_timestamp_valid_bits: families[compute.0 as usize].timestampValidBits,
     })
 }
@@ -3002,11 +2802,7 @@ pub fn report_device_fault() -> Vec<(u64, u64)> {
         tracing::error!(res, "device fault: vkGetDeviceFaultInfoEXT (counts) failed");
         return Vec::new();
     }
-    let mut binary = Vec::<u8>::new();
-    if binary.try_reserve_exact(counts.vendorBinarySize as usize).is_err() {
-        tracing::error!(bytes = counts.vendorBinarySize, "device fault: no memory for the driver report");
-        return Vec::new();
-    }
+    counts.vendorBinarySize = 0;
     let mut addresses = vec![VkDeviceFaultAddressInfoEXT::default(); counts.addressInfoCount as usize];
     let mut vendors = vec![
         VkDeviceFaultVendorInfoEXT { description: [0; 256], vendorFaultCode: 0, vendorFaultData: 0 };
@@ -3018,11 +2814,7 @@ pub fn report_device_fault() -> Vec<(u64, u64)> {
         description: [0; 256],
         pAddressInfos: addresses.as_mut_ptr(),
         pVendorInfos: vendors.as_mut_ptr(),
-        pVendorBinaryData: if binary.capacity() == 0 {
-            std::ptr::null_mut()
-        } else {
-            binary.as_mut_ptr().cast()
-        },
+        pVendorBinaryData: std::ptr::null_mut(),
     };
     let res = unsafe { get(device, &mut counts, &mut info) };
     let text = |c: &[c_char; 256]| unsafe { std::ffi::CStr::from_ptr(c.as_ptr()) }.to_string_lossy().into_owned();
@@ -3210,7 +3002,6 @@ mod lane_plan_tests {
             compute: (COMPUTE, 0),
             transfer: if transfer_queues > 0 { (TRANSFER, 0) } else { (COMPUTE, 0) },
             graphics_sparse: false,
-            graphics_timestamp_valid_bits: 64,
             compute_timestamp_valid_bits: 64,
             spare: None,
             arena: None,

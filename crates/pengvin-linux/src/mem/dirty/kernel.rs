@@ -1,18 +1,15 @@
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::mem::PAGE;
 
 const UFFD_USER_MODE_ONLY: libc::c_int = 1;
 const UFFD_API: u64 = 0xAA;
-const UFFD_FEATURE_SIGBUS: u64 = 1 << 7;
 const UFFD_FEATURE_WP_UNPOPULATED: u64 = 1 << 13;
 const UFFD_FEATURE_WP_ASYNC: u64 = 1 << 15;
 const UFFDIO_REGISTER_MODE_WP: u64 = 1 << 1;
-const UFFDIO_WRITEPROTECT_MODE_WP: u64 = 1;
 const IS_WPALLOWED: u64 = 1;
 const IS_WRITTEN: u64 = 1 << 1;
 const PM_SCAN_WP_MATCHING: u64 = 1;
@@ -86,7 +83,7 @@ fn errno() -> i32 {
         .unwrap_or(libc::EIO)
 }
 
-fn userfaultfd(features: u64) -> Result<OwnedFd, i32> {
+fn open() -> Result<Fds, i32> {
     let flags = libc::O_CLOEXEC | libc::O_NONBLOCK | UFFD_USER_MODE_ONLY;
     // SAFETY: a system call that only returns a descriptor.
     let raw = unsafe { libc::syscall(libc::SYS_userfaultfd, flags) };
@@ -97,18 +94,13 @@ fn userfaultfd(features: u64) -> Result<OwnedFd, i32> {
     let uffd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
     let mut api = UffdioApi {
         api: UFFD_API,
-        features,
+        features: UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED,
         ioctls: 0,
     };
     // SAFETY: the argument is the struct the request names.
     if unsafe { libc::ioctl(uffd.as_raw_fd(), UFFDIO_API, &mut api) } < 0 {
         return Err(errno());
     }
-    Ok(uffd)
-}
-
-fn open() -> Result<Fds, i32> {
-    let uffd = userfaultfd(UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED)?;
     let pagemap = std::fs::File::open("/proc/self/pagemap")
         .map_err(|error| error.raw_os_error().unwrap_or(libc::EIO))?
         .into();
@@ -150,49 +142,6 @@ pub fn register(at: usize, len: usize) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
-}
-
-static SIGNALLED: AtomicI32 = AtomicI32::new(-1);
-
-/// The userfaultfd whose write protection the kernel does not resolve: the first write to a
-/// protected page is a `SIGBUS` at the writing thread. Kept open for the life of the process.
-pub fn signalled() -> io::Result<()> {
-    static OPENED: OnceLock<Result<(), i32>> = OnceLock::new();
-    OPENED
-        .get_or_init(|| {
-            let uffd = userfaultfd(UFFD_FEATURE_SIGBUS | UFFD_FEATURE_WP_UNPOPULATED)?;
-            SIGNALLED.store(uffd.into_raw_fd(), Ordering::Release);
-            Ok(())
-        })
-        .map_err(io::Error::from_raw_os_error)
-}
-
-pub fn register_signalled(at: usize, len: usize) -> io::Result<()> {
-    signalled()?;
-    let (at, end) = span(at, len)?;
-    let mut arg = UffdioRegister {
-        start: at as u64,
-        len: (end - at) as u64,
-        mode: UFFDIO_REGISTER_MODE_WP,
-        ioctls: 0,
-    };
-    // SAFETY: the argument is the struct the request names.
-    if unsafe { libc::ioctl(SIGNALLED.load(Ordering::Acquire), UFFDIO_REGISTER, &mut arg) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Takes (`away`) or gives back the write access of `[at, end)` through the signalled userfaultfd.
-pub fn signalled_write(at: usize, end: usize, away: bool) -> bool {
-    let mut arg = UffdioWriteprotect {
-        start: at as u64,
-        len: (end - at) as u64,
-        mode: if away { UFFDIO_WRITEPROTECT_MODE_WP } else { 0 },
-    };
-    let uffd = SIGNALLED.load(Ordering::Acquire);
-    // SAFETY: SIGNALLED keeps the descriptor open, and arg is writable with the layout this ioctl expects.
-    uffd >= 0 && unsafe { libc::ioctl(uffd, UFFDIO_WRITEPROTECT, &mut arg) } == 0
 }
 
 fn scan(

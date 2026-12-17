@@ -3,13 +3,12 @@
 
 pub mod ranges;
 
-use pengvin_probe::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
-use std::time::{Duration, Instant};
+use pengvin_probe::{Mutex, MutexGuard};
 
 pub use self::ranges::{BLOCK, Stats};
-use self::ranges::{Fit, Key, Place, Ranges, block_for_budget};
+use self::ranges::{Fit, Place, Ranges, block_for_budget};
 use super::VkError;
 use super::context::VkContext;
 use super::ffi::*;
@@ -19,21 +18,10 @@ const NOT_PLAIN: VkFlags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT
     | VK_IMAGE_CREATE_SPARSE_ALIASED_BIT
     | VK_IMAGE_CREATE_DISJOINT_BIT;
 
-const MEMORY_TYPES: usize = 32;
-const KEYS: usize = MEMORY_TYPES * 2;
-const KEEP_EMPTY: Duration = Duration::from_secs(2);
-
-impl Key {
-    fn index(self) -> usize {
-        self.memory_type as usize * 2 + self.class as usize
-    }
-}
-
 pub struct TextureHeap {
     ctx: &'static VkContext,
     block: u64,
     state: Mutex<State>,
-    expansion: [Mutex<()>; KEYS],
     calls: Arc<DriverCalls>,
 }
 
@@ -53,42 +41,10 @@ impl DriverCalls {
     }
 }
 
-struct Slot {
-    memory: VkDeviceMemory,
-    empty_since: Instant,
-}
-
 struct State {
     ranges: Ranges,
     memory: Vec<VkDeviceMemory>,
-    slots: Vec<Slot>,
     images: u64,
-}
-
-impl State {
-    fn add_block(&mut self, key: Key, memory: VkDeviceMemory) -> usize {
-        let block = self.ranges.add_block(key);
-        let slot = Slot {
-            memory,
-            empty_since: Instant::now(),
-        };
-        if block == self.slots.len() {
-            self.slots.push(slot);
-        } else {
-            debug_assert_eq!(self.slots[block].memory, VK_NULL_HANDLE);
-            self.slots[block] = slot;
-        }
-        block
-    }
-
-    fn reclaimable(&self, urgent: bool) -> impl Iterator<Item = (usize, Key)> {
-        let now = Instant::now();
-        let mut spare = [false; MEMORY_TYPES];
-        self.ranges.empty().filter(move |&(block, key)| {
-            urgent || (std::mem::replace(&mut spare[key.memory_type as usize], true)
-                && now.duration_since(self.slots[block].empty_since) >= KEEP_EMPTY)
-        })
-    }
 }
 
 #[must_use = "an image of the heap is given back with TextureHeap::destroy"]
@@ -111,7 +67,6 @@ impl TextureHeap {
     pub fn new(ctx: &'static VkContext) -> Self {
         let block = block_for_budget(ctx.card_budget_bytes());
         let state = State {
-            memory: Vec::new(),
             ranges: Ranges::new(block),
             memory: Vec::new(),
             images: 0,
@@ -120,7 +75,6 @@ impl TextureHeap {
             ctx,
             block,
             state: Mutex::new(state),
-            expansion: [const { Mutex::new(()) }; KEYS],
             calls: Arc::default(),
         }
     }
@@ -190,50 +144,42 @@ impl TextureHeap {
                     req.memoryTypeBits
                 ))
             })?;
-        let mut expanding = None;
-        let (memory, place) = loop {
+        // The driver's allocation is made with the lock let go, so another image's bind or destroy
+        // does not wait for it. Two binds that both find no room meanwhile make a block each: both
+        // stay, and the next images fill them.
+        let (fit, placed_in) = {
             let mut state = self.state();
-            match state.ranges.pack(memory_type, req.size, req.alignment) {
-                Fit::Placed(place) => break (state.slots[place.block].memory, Some(place)),
-                Fit::NewBlock(key) if expanding.is_none() => {
-                    drop(state);
-                    expanding = Some(
-                        self.expansion[key.index()]
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner),
-                    );
-                }
-                Fit::NewBlock(key) => {
-                    drop(state);
-                    let memory = match allocate(BLOCK, memory_type, "vkAllocateMemory(texture block)") {
-                        Err(err @ VkError::Vulkan(_, VK_ERROR_OUT_OF_DEVICE_MEMORY)) => {
-                            state = self.state();
-                            let place = state.ranges.pack_any_class(memory_type, req.size, req.alignment).ok_or(err)?;
-                            break (state.slots[place.block].memory, Some(place));
-                        }
-                        other => other?,
-                    };
-                    state = self.state();
-                    let block = state.add_block(key, memory);
-                    tracing::debug!(
-                        block,
-                        memory_type,
-                        class = ?key.class,
-                        "texture heap: a block of {} MiB made",
-                        BLOCK >> 20
-                    );
-                    let place = state
-                        .ranges
-                        .take_in(block, req.size, req.alignment)
-                        .expect("an empty block holds an image no larger than a block");
-                    break (state.slots[block].memory, Some(place));
-                }
-                Fit::Own => {
-                    drop(state);
-                    let memory = allocate(req.size, memory_type, "vkAllocateMemory(texture, own)")?;
-                    self.state().ranges.own(req.size);
-                    break (memory, None);
-                }
+            let fit = state.ranges.fit(memory_type, req.size, req.alignment);
+            let placed_in = match fit {
+                Fit::Placed(place) => state.memory[place.block],
+                Fit::NewBlock(_) | Fit::Own => VK_NULL_HANDLE,
+            };
+            (fit, placed_in)
+        };
+        let (memory, place) = match fit {
+            Fit::Placed(place) => (placed_in, Some(place)),
+            Fit::NewBlock(key) => {
+                let memory = allocate(self.block, memory_type, "vkAllocateMemory(texture block)")?;
+                let mut state = self.state();
+                let block = state.ranges.add_block(key);
+                state.memory.push(memory);
+                let place = state.ranges.take_in(block, req.size, req.alignment);
+                tracing::debug!(
+                    blocks = block + 1,
+                    memory_type,
+                    class = ?key.class,
+                    "texture heap: a block of {} MiB made",
+                    self.block >> 20
+                );
+                (
+                    memory,
+                    Some(place.expect("a new block holds an image no larger than a block")),
+                )
+            }
+            Fit::Own => {
+                let memory = allocate(req.size, memory_type, "vkAllocateMemory(texture, own)")?;
+                self.state().ranges.own(req.size);
+                (memory, None)
             }
         };
         let offset = place.map_or(0, |p| p.offset);
@@ -269,7 +215,6 @@ impl TextureHeap {
         };
         let mut memory = VK_NULL_HANDLE;
         let ctx = self.ctx;
-        crate::footprint::site(crate::footprint::Site::TextureHeap);
         let res =
             unsafe { (ctx.dev.allocate_memory)(ctx.device, &info, std::ptr::null(), &mut memory) };
         VkError::check(op, res)?;
@@ -283,36 +228,14 @@ impl TextureHeap {
     }
 
     fn give_back(&self, image: &HeapImage) {
-        if let Some(place) = image.place {
-            let mut state = self.state();
-            state.ranges.give(place);
-            if state.ranges.is_empty(place.block) {
-                state.slots[place.block].empty_since = Instant::now();
+        let mut state = self.state();
+        match image.place {
+            Some(place) => state.ranges.give(place),
+            None => {
+                self.free(image.memory);
+                state.ranges.own_gone(image.requirements.size);
             }
-        } else {
-            self.state().ranges.own_gone(image.requirements.size);
-            self.free(image.memory);
         }
-    }
-
-    pub(crate) fn trim_one(&self, heap: u32, urgent: bool) -> bool {
-        let memory = {
-            let Ok(mut state) = self.state.try_lock() else {
-                return false;
-            };
-            let types = &self.ctx.memory_properties.memoryTypes;
-            let candidate = state
-                .reclaimable(urgent)
-                .find(|(_, key)| types[key.memory_type as usize].heapIndex == heap);
-            let Some((block, _)) = candidate else {
-                return false;
-            };
-            state.ranges.retire(block);
-            std::mem::take(&mut state.slots[block].memory)
-        };
-        self.free(memory);
-        pengvin_probe::tally!("streamed: empty texture heap bytes returned", BLOCK);
-        true
     }
 
     pub fn destroy(&self, image: HeapImage) {
@@ -322,12 +245,7 @@ impl TextureHeap {
     }
 
     pub fn stats(&self) -> Stats {
-        let state = self.state();
-        let mut stats = state.ranges.stats();
-        if stats.empty_bytes > BLOCK {
-            stats.reclaimable_bytes = state.reclaimable(false).count() as u64 * BLOCK;
-        }
-        stats
+        self.state().ranges.stats()
     }
 
     pub fn images(&self) -> u64 {
@@ -348,10 +266,9 @@ impl Drop for TextureHeap {
                 "texture heap: dropped with images still bound in it"
             );
         }
-        for slot in std::mem::take(&mut state.slots) {
-            if slot.memory != VK_NULL_HANDLE {
-                self.free(slot.memory);
-            }
+        for memory in std::mem::take(&mut state.memory) {
+            self.calls.freed.fetch_add(1, Ordering::Relaxed);
+            unsafe { (self.ctx.dev.free_memory)(self.ctx.device, memory, std::ptr::null()) };
         }
     }
 }

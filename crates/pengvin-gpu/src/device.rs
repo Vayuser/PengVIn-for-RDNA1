@@ -1,3 +1,4 @@
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
@@ -144,12 +145,7 @@ pub(crate) fn event_resolver(parent: This) -> Option<Arc<dyn EventResolver>> {
     }
 }
 
-/// # Safety
-///
-/// `parameters` is null or points to the title's device parameters: a readable version word and,
-/// for the version checked, the whole parameter block. `iid` is null or a readable [`Iid`];
-/// `out` is null or valid to write the device to.
-pub unsafe fn create_with_event_resolver(
+pub fn create_with_event_resolver(
     resolver: Arc<dyn EventResolver>,
     adapter: *const c_void,
     parameters: *const u32,
@@ -157,20 +153,14 @@ pub unsafe fn create_with_event_resolver(
     out: *mut This,
 ) -> HRESULT {
     DEVICE.event_resolver.get_or_init(|| resolver);
-    // SAFETY: the caller's pointers, passed on unchanged.
-    unsafe { create(adapter, parameters, iid, out) }
+    create(adapter, parameters, iid, out)
 }
 
 pub(crate) fn device() -> This {
     (&raw const DEVICE).cast()
 }
 
-/// # Safety
-///
-/// `parameters` is null or points to the title's device parameters: a readable version word and,
-/// for the version checked, the whole parameter block. `iid` is null or a readable [`Iid`];
-/// `out` is null or valid to write the device to.
-pub unsafe extern "win64" fn create(
+pub extern "win64" fn create(
     _adapter: *const c_void,
     parameters: *const u32,
     iid: *const Iid,
@@ -275,12 +265,7 @@ const _: () = assert!(size_of::<VirtualMemory>() == 0x20);
 
 /// allocation. The inputs size console structures we do not have; the
 /// range out is all of user space, since GPU addresses are CPU addresses.
-///
-/// # Safety
-///
-/// `config` is null or a [`VirtualMemory`] valid to read and write, not in use elsewhere for
-/// the call.
-pub unsafe extern "win64" fn configure_virtual_memory(config: *mut VirtualMemory) -> HRESULT {
+pub extern "win64" fn configure_virtual_memory(config: *mut VirtualMemory) -> HRESULT {
     // SAFETY: the title passes its configuration (null is tolerated).
     let Some(config) = (unsafe { config.as_mut() }) else {
         return E_INVALIDARG;
@@ -462,8 +447,7 @@ mod tests {
         let mut parameters = [0u32; size_of::<Parameters>() / 4];
         parameters[0] = CHECKED_VERSION;
         let mut device = std::ptr::null();
-        // SAFETY: the parameter block and the out slot are locals; `iid` is a reference.
-        let hr = unsafe { create(std::ptr::null(), parameters.as_ptr(), iid, &mut device) };
+        let hr = create(std::ptr::null(), parameters.as_ptr(), iid, &mut device);
         (hr, device)
     }
 

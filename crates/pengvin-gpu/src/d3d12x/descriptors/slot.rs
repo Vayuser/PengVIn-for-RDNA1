@@ -1,4 +1,4 @@
-use super::native::{BufferPublication, encode_cbv_vsharp, widen};
+use super::native::{BufferPublication, encode_cbv_vsharp};
 use super::ImageSlotWords;
 
 pub(crate) const CBV_SRV_UAV_INCREMENT: u32 = 32;
@@ -33,12 +33,15 @@ pub(crate) fn heap_destroyed(desc: [u32; 4], start: u64) {
     crate::d3d12x::slot_map::heap_gone(desc[0], start);
 }
 
-pub(crate) fn write_slot32(handle: u64, slot: &[u32; 8]) -> bool {
+pub(crate) fn write_slot32(handle: u64, words: &[u32]) -> bool {
     if handle == 0 {
         return true;
     }
-    let store = || unsafe { (handle as *mut [u32; 8]).write_unaligned(*slot) };
-    let stored = crate::d3d12x::slot_map::written(handle, slot, store);
+    let mut slot = [0u32; 8];
+    let n = words.len().min(8);
+    slot[..n].copy_from_slice(&words[..n]);
+    let store = || unsafe { (handle as *mut [u32; 8]).write_unaligned(slot) };
+    let stored = crate::d3d12x::slot_map::written(handle, &slot, store);
     if stored {
         crate::d3d12x::bindless_split::mark_dirty_slot(handle);
     }
@@ -52,16 +55,20 @@ pub(crate) fn write_slot16(handle: u64, words: [u32; 4]) {
 }
 
 pub(crate) fn publish_null_slot(handle: u64) -> [u32; 8] {
-    write_slot32(handle, &[0; 8]);
+    write_slot32(handle, &[]);
     [0; 8]
 }
 
 pub(crate) fn publish_cbv_slot(handle: u64, va: u64, size: u32) {
-    write_slot32(handle, &widen(encode_cbv_vsharp(va, size)));
+    write_slot32(handle, &encode_cbv_vsharp(va, size));
 }
 
 pub(crate) fn publish_buffer_slot(handle: u64, info: Option<&BufferPublication>) {
-    write_slot32(handle, &info.map_or([0; 8], |info| info.words));
+    let Some(info) = info else {
+        publish_null_slot(handle);
+        return;
+    };
+    write_slot32(handle, &info.words);
 }
 
 pub(crate) fn publish_image_slot(
@@ -181,13 +188,13 @@ mod tests {
     }
 
     #[test]
-    fn a_cbv_slot_zero_fills_its_tail_and_copy_slots_simple_propagates() {
+    fn write_slot32_zero_fills_tail_and_copy_slots_simple_propagates() {
         let mut backing = [[0xFFFF_FFFFu32; 8]; 3];
         let base = backing.as_mut_ptr() as u64;
         let slot = |i: u64| base + i * u64::from(CBV_SRV_UAV_INCREMENT);
 
-        let v = encode_cbv_vsharp(0x0001_2345_6780, 256);
-        publish_cbv_slot(slot(0), 0x0001_2345_6780, 256);
+        let v = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+        assert!(write_slot32(slot(0), &v));
         assert_eq!(backing[0], [v[0], v[1], v[2], v[3], 0, 0, 0, 0]);
 
         copy_slots_simple(1, slot(1), slot(0), 0);

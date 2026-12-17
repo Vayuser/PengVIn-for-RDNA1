@@ -1,4 +1,5 @@
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
+#![allow(clippy::missing_safety_doc)]
 
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::{CStr, CString, c_char, c_double, c_float, c_int, c_longlong, c_uint, c_ulonglong, c_void};
@@ -13,7 +14,7 @@ thread_local! {
     static RAND_SEED: Cell<u32> = const { Cell::new(1) };
 }
 
-pub(crate) unsafe extern "win64" fn _errno() -> *mut c_int {
+pub unsafe extern "win64" fn _errno() -> *mut c_int {
     CRT_ERRNO.with(|e| e.as_ptr())
 }
 
@@ -76,7 +77,7 @@ pub fn errno() -> c_int {
     CRT_ERRNO.with(Cell::get)
 }
 
-pub(crate) unsafe extern "win64" fn __doserrno() -> *mut u32 {
+pub unsafe extern "win64" fn __doserrno() -> *mut u32 {
     CRT_DOSERRNO.with(|e| e.as_ptr())
 }
 
@@ -138,7 +139,7 @@ thread_local! {
     static STRERROR: UnsafeCell<[u8; 64]> = const { UnsafeCell::new([0; 64]) };
 }
 
-pub(crate) unsafe extern "win64" fn strerror(errnum: c_int) -> *mut c_char {
+pub unsafe extern "win64" fn strerror(errnum: c_int) -> *mut c_char {
     let text = msvc_error_text(errnum).as_bytes();
     STRERROR.with(|buf| {
         let p = buf.get().cast::<u8>();
@@ -151,22 +152,22 @@ pub(crate) unsafe extern "win64" fn strerror(errnum: c_int) -> *mut c_char {
     })
 }
 
-pub(crate) unsafe extern "win64" fn malloc(size: usize) -> *mut c_void {
+pub unsafe extern "win64" fn malloc(size: usize) -> *mut c_void {
     // SAFETY: standard libc allocator call.
     unsafe { libc::malloc(size.max(1)) }
 }
 
-pub(crate) unsafe extern "win64" fn calloc(count: usize, size: usize) -> *mut c_void {
+pub unsafe extern "win64" fn calloc(count: usize, size: usize) -> *mut c_void {
     // SAFETY: standard libc allocator call.
     unsafe { libc::calloc(count.max(1), size.max(1)) }
 }
 
-pub(crate) unsafe extern "win64" fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
+pub unsafe extern "win64" fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
     // SAFETY: standard libc allocator call.
     unsafe { libc::realloc(ptr, size) }
 }
 
-pub(crate) unsafe extern "win64" fn _recalloc(ptr: *mut c_void, count: usize, size: usize) -> *mut c_void {
+pub unsafe extern "win64" fn _recalloc(ptr: *mut c_void, count: usize, size: usize) -> *mut c_void {
     let Some(total) = count.checked_mul(size) else {
         CRT_ERRNO.with(|e| e.set(libc::ENOMEM));
         return null_mut();
@@ -188,14 +189,14 @@ pub(crate) unsafe extern "win64" fn _recalloc(ptr: *mut c_void, count: usize, si
     next
 }
 
-pub(crate) unsafe extern "win64" fn free(ptr: *mut c_void) {
+pub unsafe extern "win64" fn free(ptr: *mut c_void) {
     if !ptr.is_null() {
         // SAFETY: caller passes a pointer returned by `malloc`/`calloc`/`realloc`.
         unsafe { libc::free(ptr) };
     }
 }
 
-pub(crate) unsafe extern "win64" fn _msize(ptr: *mut c_void) -> usize {
+pub unsafe extern "win64" fn _msize(ptr: *mut c_void) -> usize {
     if ptr.is_null() {
         return 0;
     }
@@ -210,7 +211,7 @@ struct AlignedHeader {
     size: usize,
 }
 
-pub(crate) unsafe extern "win64" fn _aligned_malloc(size: usize, alignment: usize) -> *mut c_void {
+pub unsafe extern "win64" fn _aligned_malloc(size: usize, alignment: usize) -> *mut c_void {
     let align = alignment.max(align_of::<AlignedHeader>());
     if !align.is_power_of_two() {
         CRT_ERRNO.with(|e| e.set(libc::EINVAL));
@@ -239,7 +240,7 @@ pub(crate) unsafe extern "win64" fn _aligned_malloc(size: usize, alignment: usiz
     aligned as *mut c_void
 }
 
-pub(crate) unsafe extern "win64" fn _aligned_free(ptr: *mut c_void) {
+pub unsafe extern "win64" fn _aligned_free(ptr: *mut c_void) {
     if ptr.is_null() {
         return;
     }
@@ -250,7 +251,7 @@ pub(crate) unsafe extern "win64" fn _aligned_free(ptr: *mut c_void) {
     unsafe { libc::free(raw.cast()) };
 }
 
-pub(crate) unsafe extern "win64" fn _aligned_msize(
+pub unsafe extern "win64" fn _aligned_msize(
     ptr: *mut c_void,
     _alignment: usize,
     _offset: usize,
@@ -263,7 +264,7 @@ pub(crate) unsafe extern "win64" fn _aligned_msize(
     unsafe { hdr.read_unaligned().size }
 }
 
-pub(crate) unsafe extern "win64" fn _aligned_realloc(
+pub unsafe extern "win64" fn _aligned_realloc(
     ptr: *mut c_void,
     size: usize,
     alignment: usize,
@@ -292,7 +293,7 @@ pub(crate) unsafe extern "win64" fn _aligned_realloc(
     next
 }
 
-pub(crate) unsafe extern "win64" fn memcpy_s(
+pub unsafe extern "win64" fn memcpy_s(
     dst: *mut c_void,
     dst_size: usize,
     src: *const c_void,
@@ -317,7 +318,7 @@ pub(crate) unsafe extern "win64" fn memcpy_s(
     0
 }
 
-pub(crate) unsafe extern "win64" fn memmove_s(
+pub unsafe extern "win64" fn memmove_s(
     dst: *mut c_void,
     dst_size: usize,
     src: *const c_void,
@@ -327,22 +328,22 @@ pub(crate) unsafe extern "win64" fn memmove_s(
     unsafe { memcpy_s(dst, dst_size, src, count) }
 }
 
-pub(crate) unsafe extern "win64" fn strlen(s: *const c_char) -> usize {
+pub unsafe extern "win64" fn strlen(s: *const c_char) -> usize {
     // SAFETY: caller passes a NUL-terminated C string.
     unsafe { libc::strlen(s) }
 }
 
-pub(crate) unsafe extern "win64" fn strnlen(s: *const c_char, max: usize) -> usize {
+pub unsafe extern "win64" fn strnlen(s: *const c_char, max: usize) -> usize {
     // SAFETY: caller passes a readable string up to `max` bytes.
     unsafe { libc::strnlen(s, max) }
 }
 
-pub(crate) unsafe extern "win64" fn strcpy(dst: *mut c_char, src: *const c_char) -> *mut c_char {
+pub unsafe extern "win64" fn strcpy(dst: *mut c_char, src: *const c_char) -> *mut c_char {
     // SAFETY: caller's contract.
     unsafe { libc::strcpy(dst, src) }
 }
 
-pub(crate) unsafe extern "win64" fn strncpy(
+pub unsafe extern "win64" fn strncpy(
     dst: *mut c_char,
     src: *const c_char,
     n: usize,
@@ -351,12 +352,12 @@ pub(crate) unsafe extern "win64" fn strncpy(
     unsafe { libc::strncpy(dst, src, n) }
 }
 
-pub(crate) unsafe extern "win64" fn strcat(dst: *mut c_char, src: *const c_char) -> *mut c_char {
+pub unsafe extern "win64" fn strcat(dst: *mut c_char, src: *const c_char) -> *mut c_char {
     // SAFETY: caller's contract.
     unsafe { libc::strcat(dst, src) }
 }
 
-pub(crate) unsafe extern "win64" fn strncat(
+pub unsafe extern "win64" fn strncat(
     dst: *mut c_char,
     src: *const c_char,
     n: usize,
@@ -365,27 +366,27 @@ pub(crate) unsafe extern "win64" fn strncat(
     unsafe { libc::strncat(dst, src, n) }
 }
 
-pub(crate) unsafe extern "win64" fn strcmp(a: *const c_char, b: *const c_char) -> c_int {
+pub unsafe extern "win64" fn strcmp(a: *const c_char, b: *const c_char) -> c_int {
     // SAFETY: caller's contract.
     unsafe { libc::strcmp(a, b) }
 }
 
-pub(crate) unsafe extern "win64" fn strncmp(a: *const c_char, b: *const c_char, n: usize) -> c_int {
+pub unsafe extern "win64" fn strncmp(a: *const c_char, b: *const c_char, n: usize) -> c_int {
     // SAFETY: caller's contract.
     unsafe { libc::strncmp(a, b, n) }
 }
 
-pub(crate) unsafe extern "win64" fn _stricmp(a: *const c_char, b: *const c_char) -> c_int {
+pub unsafe extern "win64" fn _stricmp(a: *const c_char, b: *const c_char) -> c_int {
     // SAFETY: caller's contract.
     unsafe { libc::strcasecmp(a, b) }
 }
 
-pub(crate) unsafe extern "win64" fn _strnicmp(a: *const c_char, b: *const c_char, n: usize) -> c_int {
+pub unsafe extern "win64" fn _strnicmp(a: *const c_char, b: *const c_char, n: usize) -> c_int {
     // SAFETY: caller's contract.
     unsafe { libc::strncasecmp(a, b, n) }
 }
 
-pub(crate) unsafe extern "win64" fn strcpy_s(
+pub unsafe extern "win64" fn strcpy_s(
     dst: *mut c_char,
     dst_size: usize,
     src: *const c_char,
@@ -410,7 +411,7 @@ pub(crate) unsafe extern "win64" fn strcpy_s(
     0
 }
 
-pub(crate) unsafe extern "win64" fn strncpy_s(
+pub unsafe extern "win64" fn strncpy_s(
     dst: *mut c_char,
     dst_size: usize,
     src: *const c_char,
@@ -446,7 +447,7 @@ pub(crate) unsafe extern "win64" fn strncpy_s(
     0
 }
 
-pub(crate) unsafe extern "win64" fn strcat_s(
+pub unsafe extern "win64" fn strcat_s(
     dst: *mut c_char,
     dst_size: usize,
     src: *const c_char,
@@ -467,7 +468,7 @@ pub(crate) unsafe extern "win64" fn strcat_s(
     0
 }
 
-pub(crate) unsafe extern "win64" fn wcslen(s: *const u16) -> usize {
+pub unsafe extern "win64" fn wcslen(s: *const u16) -> usize {
     let mut n = 0usize;
     // SAFETY: caller passes a NUL-terminated UTF-16 string.
     unsafe {
@@ -478,7 +479,7 @@ pub(crate) unsafe extern "win64" fn wcslen(s: *const u16) -> usize {
     n
 }
 
-pub(crate) unsafe extern "win64" fn wcsnlen(s: *const u16, max: usize) -> usize {
+pub unsafe extern "win64" fn wcsnlen(s: *const u16, max: usize) -> usize {
     let mut n = 0usize;
     // SAFETY: caller promises readable memory up to `max` units.
     unsafe {
@@ -489,7 +490,7 @@ pub(crate) unsafe extern "win64" fn wcsnlen(s: *const u16, max: usize) -> usize 
     n
 }
 
-pub(crate) unsafe extern "win64" fn wcscpy(dst: *mut u16, src: *const u16) -> *mut u16 {
+pub unsafe extern "win64" fn wcscpy(dst: *mut u16, src: *const u16) -> *mut u16 {
     // SAFETY: caller's contract.
     unsafe {
         let len = wcslen(src);
@@ -498,7 +499,7 @@ pub(crate) unsafe extern "win64" fn wcscpy(dst: *mut u16, src: *const u16) -> *m
     dst
 }
 
-pub(crate) unsafe extern "win64" fn wcsncpy(dst: *mut u16, src: *const u16, n: usize) -> *mut u16 {
+pub unsafe extern "win64" fn wcsncpy(dst: *mut u16, src: *const u16, n: usize) -> *mut u16 {
     // SAFETY: caller's contract.
     unsafe {
         let len = wcsnlen(src, n);
@@ -510,7 +511,7 @@ pub(crate) unsafe extern "win64" fn wcsncpy(dst: *mut u16, src: *const u16, n: u
     dst
 }
 
-pub(crate) unsafe extern "win64" fn wcscat(dst: *mut u16, src: *const u16) -> *mut u16 {
+pub unsafe extern "win64" fn wcscat(dst: *mut u16, src: *const u16) -> *mut u16 {
     // SAFETY: caller's contract.
     unsafe {
         let dlen = wcslen(dst);
@@ -520,7 +521,7 @@ pub(crate) unsafe extern "win64" fn wcscat(dst: *mut u16, src: *const u16) -> *m
     dst
 }
 
-pub(crate) unsafe extern "win64" fn wcscmp(a: *const u16, b: *const u16) -> c_int {
+pub unsafe extern "win64" fn wcscmp(a: *const u16, b: *const u16) -> c_int {
     let mut i = 0usize;
     // SAFETY: both strings are NUL-terminated UTF-16.
     unsafe {
@@ -538,7 +539,7 @@ pub(crate) unsafe extern "win64" fn wcscmp(a: *const u16, b: *const u16) -> c_in
     }
 }
 
-pub(crate) unsafe extern "win64" fn wcsncmp(a: *const u16, b: *const u16, n: usize) -> c_int {
+pub unsafe extern "win64" fn wcsncmp(a: *const u16, b: *const u16, n: usize) -> c_int {
     // SAFETY: caller's contract.
     unsafe {
         for i in 0..n {
@@ -563,7 +564,7 @@ fn fold_u16(c: u16) -> u16 {
     }
 }
 
-pub(crate) unsafe extern "win64" fn _wcsicmp(a: *const u16, b: *const u16) -> c_int {
+pub unsafe extern "win64" fn _wcsicmp(a: *const u16, b: *const u16) -> c_int {
     let mut i = 0usize;
     // SAFETY: both strings are NUL-terminated UTF-16.
     unsafe {
@@ -581,7 +582,7 @@ pub(crate) unsafe extern "win64" fn _wcsicmp(a: *const u16, b: *const u16) -> c_
     }
 }
 
-pub(crate) unsafe extern "win64" fn _wcsnicmp(a: *const u16, b: *const u16, n: usize) -> c_int {
+pub unsafe extern "win64" fn _wcsnicmp(a: *const u16, b: *const u16, n: usize) -> c_int {
     // SAFETY: caller's contract.
     unsafe {
         for i in 0..n {
@@ -598,7 +599,7 @@ pub(crate) unsafe extern "win64" fn _wcsnicmp(a: *const u16, b: *const u16, n: u
     0
 }
 
-pub(crate) unsafe extern "win64" fn wcscpy_s(dst: *mut u16, dst_size: usize, src: *const u16) -> c_int {
+pub unsafe extern "win64" fn wcscpy_s(dst: *mut u16, dst_size: usize, src: *const u16) -> c_int {
     if dst.is_null() || dst_size == 0 {
         return libc::EINVAL;
     }
@@ -619,7 +620,7 @@ pub(crate) unsafe extern "win64" fn wcscpy_s(dst: *mut u16, dst_size: usize, src
     0
 }
 
-pub(crate) unsafe extern "win64" fn wcsncpy_s(
+pub unsafe extern "win64" fn wcsncpy_s(
     dst: *mut u16,
     dst_size: usize,
     src: *const u16,
@@ -658,7 +659,7 @@ pub(crate) unsafe extern "win64" fn wcsncpy_s(
     0
 }
 
-pub(crate) unsafe extern "win64" fn wcscat_s(dst: *mut u16, dst_size: usize, src: *const u16) -> c_int {
+pub unsafe extern "win64" fn wcscat_s(dst: *mut u16, dst_size: usize, src: *const u16) -> c_int {
     if dst.is_null() || dst_size == 0 || src.is_null() {
         return libc::EINVAL;
     }
@@ -825,17 +826,17 @@ unsafe fn wide_integer(
         .map_or(0, |n| integer_result(&n, bits, signed))
 }
 
-pub(crate) unsafe extern "win64" fn strtol(s: *const c_char, end: *mut *mut c_char, base: c_int) -> i32 {
+pub unsafe extern "win64" fn strtol(s: *const c_char, end: *mut *mut c_char, base: c_int) -> i32 {
     // SAFETY: the caller's string and out pointer.
     unsafe { narrow_integer(s, end, base, 32, true) as u32 as i32 }
 }
 
-pub(crate) unsafe extern "win64" fn strtoul(s: *const c_char, end: *mut *mut c_char, base: c_int) -> u32 {
+pub unsafe extern "win64" fn strtoul(s: *const c_char, end: *mut *mut c_char, base: c_int) -> u32 {
     // SAFETY: the caller's string and out pointer.
     unsafe { narrow_integer(s, end, base, 32, false) as u32 }
 }
 
-pub(crate) unsafe extern "win64" fn strtoll(
+pub unsafe extern "win64" fn strtoll(
     s: *const c_char,
     end: *mut *mut c_char,
     base: c_int,
@@ -844,7 +845,7 @@ pub(crate) unsafe extern "win64" fn strtoll(
     unsafe { narrow_integer(s, end, base, 64, true) as i64 }
 }
 
-pub(crate) unsafe extern "win64" fn strtoull(
+pub unsafe extern "win64" fn strtoull(
     s: *const c_char,
     end: *mut *mut c_char,
     base: c_int,
@@ -855,39 +856,39 @@ pub(crate) unsafe extern "win64" fn strtoull(
 
 /// `atoi`: the UCRT reads it as a `long` (32 bits), so out of range it is `INT_MIN`/`INT_MAX`
 /// and `ERANGE`, not glibc's truncated 64-bit value.
-pub(crate) unsafe extern "win64" fn atoi(s: *const c_char) -> c_int {
+pub unsafe extern "win64" fn atoi(s: *const c_char) -> c_int {
     // SAFETY: the caller's string.
     unsafe { strtol(s, null_mut(), 10) }
 }
 
-pub(crate) unsafe extern "win64" fn atol(s: *const c_char) -> i32 {
+pub unsafe extern "win64" fn atol(s: *const c_char) -> i32 {
     // SAFETY: the caller's string.
     unsafe { strtol(s, null_mut(), 10) }
 }
 
-pub(crate) unsafe extern "win64" fn atoll(s: *const c_char) -> c_longlong {
+pub unsafe extern "win64" fn atoll(s: *const c_char) -> c_longlong {
     // SAFETY: the caller's string.
     unsafe { strtoll(s, null_mut(), 10) }
 }
 
-pub(crate) unsafe extern "win64" fn wcstol(s: *const u16, end: *mut *mut u16, base: c_int) -> i32 {
+pub unsafe extern "win64" fn wcstol(s: *const u16, end: *mut *mut u16, base: c_int) -> i32 {
     // SAFETY: the caller's string and out pointer.
     unsafe { wide_integer(s, end, base, 32, true) as u32 as i32 }
 }
 
-pub(crate) unsafe extern "win64" fn wcstoul(s: *const u16, end: *mut *mut u16, base: c_int) -> u32 {
+pub unsafe extern "win64" fn wcstoul(s: *const u16, end: *mut *mut u16, base: c_int) -> u32 {
     // SAFETY: the caller's string and out pointer.
     unsafe { wide_integer(s, end, base, 32, false) as u32 }
 }
 
-pub(crate) unsafe extern "win64" fn wcstoll(s: *const u16, end: *mut *mut u16, base: c_int) -> c_longlong {
+pub unsafe extern "win64" fn wcstoll(s: *const u16, end: *mut *mut u16, base: c_int) -> c_longlong {
     // SAFETY: the caller's string and out pointer.
     unsafe { wide_integer(s, end, base, 64, true) as i64 }
 }
 
 /// `wcstoull`, `_wcstoui64`: past 64 bits it is `ULLONG_MAX` and `ERANGE`; a `-` negates the
 /// value as an unsigned one. `end` gets the first unit not read, or `s` when there were no digits.
-pub(crate) unsafe extern "win64" fn wcstoull(
+pub unsafe extern "win64" fn wcstoull(
     s: *const u16,
     end: *mut *mut u16,
     base: c_int,
@@ -896,12 +897,12 @@ pub(crate) unsafe extern "win64" fn wcstoull(
     unsafe { wide_integer(s, end, base, 64, false) }
 }
 
-pub(crate) unsafe extern "win64" fn _wtoi(s: *const u16) -> c_int {
+pub unsafe extern "win64" fn _wtoi(s: *const u16) -> c_int {
     // SAFETY: the caller's string.
     unsafe { wcstol(s, null_mut(), 10) }
 }
 
-pub(crate) unsafe extern "win64" fn _wtoll(s: *const u16) -> c_longlong {
+pub unsafe extern "win64" fn _wtoll(s: *const u16) -> c_longlong {
     // SAFETY: the caller's string.
     unsafe { wcstoll(s, null_mut(), 10) }
 }
@@ -970,17 +971,17 @@ unsafe fn read_float<T: Default>(
     }
 }
 
-pub(crate) unsafe extern "win64" fn strtod(s: *const c_char, end: *mut *mut c_char) -> c_double {
+pub unsafe extern "win64" fn strtod(s: *const c_char, end: *mut *mut c_char) -> c_double {
     // SAFETY: the caller's string and out pointer.
     unsafe { read_float(s, end, strtod_l, libc::strtod) }
 }
 
-pub(crate) unsafe extern "win64" fn strtof(s: *const c_char, end: *mut *mut c_char) -> c_float {
+pub unsafe extern "win64" fn strtof(s: *const c_char, end: *mut *mut c_char) -> c_float {
     // SAFETY: the caller's string and out pointer.
     unsafe { read_float(s, end, strtof_l, libc::strtof) }
 }
 
-pub(crate) unsafe extern "win64" fn atof(s: *const c_char) -> c_double {
+pub unsafe extern "win64" fn atof(s: *const c_char) -> c_double {
     // SAFETY: the caller's string.
     unsafe { strtod(s, null_mut()) }
 }
@@ -988,7 +989,7 @@ pub(crate) unsafe extern "win64" fn atof(s: *const c_char) -> c_double {
 const TRUNCATE: usize = usize::MAX;
 const STRUNCATE: c_int = 80;
 
-pub(crate) unsafe extern "win64" fn wcstombs_s(
+pub unsafe extern "win64" fn wcstombs_s(
     converted: *mut usize,
     dst: *mut c_char,
     size: usize,
@@ -1050,7 +1051,7 @@ pub(crate) unsafe extern "win64" fn wcstombs_s(
     if cut { STRUNCATE } else { 0 }
 }
 
-pub(crate) unsafe extern "win64" fn wcstombs(dst: *mut c_char, src: *const u16, n: usize) -> usize {
+pub unsafe extern "win64" fn wcstombs(dst: *mut c_char, src: *const u16, n: usize) -> usize {
     if src.is_null() {
         CRT_ERRNO.with(|e| e.set(libc::EINVAL));
         // SAFETY: the CRT's handler for an invalid parameter.
@@ -1078,7 +1079,7 @@ pub(crate) unsafe extern "win64" fn wcstombs(dst: *mut c_char, src: *const u16, 
     n
 }
 
-pub(crate) unsafe extern "win64" fn tolower(c: c_int) -> c_int {
+pub unsafe extern "win64" fn tolower(c: c_int) -> c_int {
     if (b'A' as c_int..=b'Z' as c_int).contains(&c) {
         c + 32
     } else {
@@ -1086,7 +1087,7 @@ pub(crate) unsafe extern "win64" fn tolower(c: c_int) -> c_int {
     }
 }
 
-pub(crate) unsafe extern "win64" fn toupper(c: c_int) -> c_int {
+pub unsafe extern "win64" fn toupper(c: c_int) -> c_int {
     if (b'a' as c_int..=b'z' as c_int).contains(&c) {
         c - 32
     } else {
@@ -1094,11 +1095,11 @@ pub(crate) unsafe extern "win64" fn toupper(c: c_int) -> c_int {
     }
 }
 
-pub(crate) unsafe extern "win64" fn towlower(c: u16) -> u16 {
+pub unsafe extern "win64" fn towlower(c: u16) -> u16 {
     fold_u16(c)
 }
 
-pub(crate) unsafe extern "win64" fn towupper(c: u16) -> u16 {
+pub unsafe extern "win64" fn towupper(c: u16) -> u16 {
     if (b'a' as u16..=b'z' as u16).contains(&c) {
         c - 32
     } else {
@@ -1106,26 +1107,26 @@ pub(crate) unsafe extern "win64" fn towupper(c: u16) -> u16 {
     }
 }
 
-pub(crate) unsafe extern "win64" fn isdigit(c: c_int) -> c_int {
+pub unsafe extern "win64" fn isdigit(c: c_int) -> c_int {
     c_int::from((b'0' as c_int..=b'9' as c_int).contains(&c))
 }
 
-pub(crate) unsafe extern "win64" fn isspace(c: c_int) -> c_int {
+pub unsafe extern "win64" fn isspace(c: c_int) -> c_int {
     c_int::from(matches!(c, 0x20 | 0x09..=0x0d))
 }
 
-pub(crate) unsafe extern "win64" fn isalpha(c: c_int) -> c_int {
+pub unsafe extern "win64" fn isalpha(c: c_int) -> c_int {
     c_int::from(
         (b'A' as c_int..=b'Z' as c_int).contains(&c)
             || (b'a' as c_int..=b'z' as c_int).contains(&c),
     )
 }
 
-pub(crate) unsafe extern "win64" fn isalnum(c: c_int) -> c_int {
+pub unsafe extern "win64" fn isalnum(c: c_int) -> c_int {
     c_int::from(unsafe { isalpha(c) != 0 || isdigit(c) != 0 })
 }
 
-pub(crate) unsafe extern "win64" fn isxdigit(c: c_int) -> c_int {
+pub unsafe extern "win64" fn isxdigit(c: c_int) -> c_int {
     c_int::from(
         (b'0' as c_int..=b'9' as c_int).contains(&c)
             || (b'A' as c_int..=b'F' as c_int).contains(&c)
@@ -1133,19 +1134,19 @@ pub(crate) unsafe extern "win64" fn isxdigit(c: c_int) -> c_int {
     )
 }
 
-pub(crate) unsafe extern "win64" fn isprint(c: c_int) -> c_int {
+pub unsafe extern "win64" fn isprint(c: c_int) -> c_int {
     c_int::from((0x20..=0x7e).contains(&c))
 }
 
-pub(crate) unsafe extern "win64" fn isupper(c: c_int) -> c_int {
+pub unsafe extern "win64" fn isupper(c: c_int) -> c_int {
     c_int::from((b'A' as c_int..=b'Z' as c_int).contains(&c))
 }
 
-pub(crate) unsafe extern "win64" fn islower(c: c_int) -> c_int {
+pub unsafe extern "win64" fn islower(c: c_int) -> c_int {
     c_int::from((b'a' as c_int..=b'z' as c_int).contains(&c))
 }
 
-pub(crate) unsafe extern "win64" fn qsort(
+pub unsafe extern "win64" fn qsort(
     base: *mut c_void,
     num: usize,
     size: usize,
@@ -1155,27 +1156,13 @@ pub(crate) unsafe extern "win64" fn qsort(
         return;
     }
     let bytes = base.cast::<u8>();
-    if num > isize::MAX as usize / (2 * size_of::<usize>())
-        || num.checked_mul(size).is_none_or(|len| len > isize::MAX as usize)
-    {
-        return;
-    }
-    thread_local! {
-        static SORT_SPACE: Cell<(Vec<usize>, Vec<u8>)> = const { Cell::new((Vec::new(), Vec::new())) };
-    }
-    let (mut work, mut sorted) = SORT_SPACE.try_with(Cell::take).unwrap_or_default();
-    if work.len() < 2 * num {
-        work.resize(2 * num, 0);
-    }
-    let (mut indices, mut scratch) = work[..2 * num].split_at_mut(num);
-    for (i, slot) in indices.iter_mut().enumerate() {
-        *slot = i;
-    }
+    let mut indices: Vec<usize> = (0..num).collect();
     // A merge sort of our own, not `sort_by`: Rust's sort panics on a comparator that is not a total order,
     // which a title's may not be (a float compare meeting a NaN), and the panic would end the process.
     // MSVC's qsort returns some order for any comparator; so does this.
     // SAFETY: `ia, ib < num`, each element is `size` bytes inside `base`.
     let less_or_equal = |ia: usize, ib: usize| unsafe { compar(bytes.add(ia * size).cast(), bytes.add(ib * size).cast()) } <= 0;
+    let mut scratch = vec![0usize; num];
     let mut width = 1;
     while width < num {
         for lo in (0..num).step_by(2 * width) {
@@ -1196,23 +1183,24 @@ pub(crate) unsafe extern "win64" fn qsort(
         std::mem::swap(&mut indices, &mut scratch);
         width *= 2;
     }
-    let len = num * size;
-    sorted.reserve(len);
-    let dst = sorted.as_mut_ptr();
-    for (i, &src) in indices.iter().enumerate() {
+    let mut sorted = vec![0u8; num * size];
+    for (dst_i, &src_i) in indices.iter().enumerate() {
+        // SAFETY: both slices are `num * size` bytes and non-overlapping.
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.add(src * size), dst.add(i * size), size);
+            std::ptr::copy_nonoverlapping(
+                bytes.add(src_i * size),
+                sorted.as_mut_ptr().add(dst_i * size),
+                size,
+            );
         }
     }
+    // SAFETY: copy sorted result back into `base`.
     unsafe {
-        std::ptr::copy_nonoverlapping(dst, bytes, len);
-    }
-    if work.capacity() * size_of::<usize>() + sorted.capacity() <= 65536 {
-        let _ = SORT_SPACE.try_with(|space| space.set((work, sorted)));
+        std::ptr::copy_nonoverlapping(sorted.as_ptr(), bytes, num * size);
     }
 }
 
-pub(crate) unsafe extern "win64" fn bsearch(
+pub unsafe extern "win64" fn bsearch(
     key: *const c_void,
     base: *const c_void,
     num: usize,
@@ -1244,7 +1232,7 @@ pub(crate) unsafe extern "win64" fn bsearch(
 macro_rules! math_unary_f64 {
     ($($name:ident => $method:ident),* $(,)?) => {
         $(
-            pub(crate) unsafe extern "win64" fn $name(x: f64) -> f64 {
+            pub unsafe extern "win64" fn $name(x: f64) -> f64 {
                 x.$method()
             }
         )*
@@ -1254,7 +1242,7 @@ macro_rules! math_unary_f64 {
 macro_rules! math_unary_f32 {
     ($($name:ident => $method:ident),* $(,)?) => {
         $(
-            pub(crate) unsafe extern "win64" fn $name(x: f32) -> f32 {
+            pub unsafe extern "win64" fn $name(x: f32) -> f32 {
                 x.$method()
             }
         )*
@@ -1279,67 +1267,67 @@ math_unary_f32!(
     ceilf => ceil, floorf => floor, truncf => trunc, roundf => round, fabsf => abs,
 );
 
-pub(crate) unsafe extern "win64" fn atan2(y: f64, x: f64) -> f64 {
+pub unsafe extern "win64" fn atan2(y: f64, x: f64) -> f64 {
     y.atan2(x)
 }
-pub(crate) unsafe extern "win64" fn atan2f(y: f32, x: f32) -> f32 {
+pub unsafe extern "win64" fn atan2f(y: f32, x: f32) -> f32 {
     y.atan2(x)
 }
-pub(crate) unsafe extern "win64" fn pow(x: f64, y: f64) -> f64 {
+pub unsafe extern "win64" fn pow(x: f64, y: f64) -> f64 {
     x.powf(y)
 }
-pub(crate) unsafe extern "win64" fn powf(x: f32, y: f32) -> f32 {
+pub unsafe extern "win64" fn powf(x: f32, y: f32) -> f32 {
     x.powf(y)
 }
-pub(crate) unsafe extern "win64" fn fmod(x: f64, y: f64) -> f64 {
+pub unsafe extern "win64" fn fmod(x: f64, y: f64) -> f64 {
     x % y
 }
-pub(crate) unsafe extern "win64" fn fmodf(x: f32, y: f32) -> f32 {
+pub unsafe extern "win64" fn fmodf(x: f32, y: f32) -> f32 {
     x % y
 }
-pub(crate) unsafe extern "win64" fn copysign(x: f64, y: f64) -> f64 {
+pub unsafe extern "win64" fn copysign(x: f64, y: f64) -> f64 {
     x.copysign(y)
 }
-pub(crate) unsafe extern "win64" fn copysignf(x: f32, y: f32) -> f32 {
+pub unsafe extern "win64" fn copysignf(x: f32, y: f32) -> f32 {
     x.copysign(y)
 }
-pub(crate) unsafe extern "win64" fn hypot(x: f64, y: f64) -> f64 {
+pub unsafe extern "win64" fn hypot(x: f64, y: f64) -> f64 {
     x.hypot(y)
 }
-pub(crate) unsafe extern "win64" fn hypotf(x: f32, y: f32) -> f32 {
+pub unsafe extern "win64" fn hypotf(x: f32, y: f32) -> f32 {
     x.hypot(y)
 }
-pub(crate) unsafe extern "win64" fn fma(a: f64, b: f64, c: f64) -> f64 {
+pub unsafe extern "win64" fn fma(a: f64, b: f64, c: f64) -> f64 {
     a.mul_add(b, c)
 }
-pub(crate) unsafe extern "win64" fn fmaf(a: f32, b: f32, c: f32) -> f32 {
+pub unsafe extern "win64" fn fmaf(a: f32, b: f32, c: f32) -> f32 {
     a.mul_add(b, c)
 }
-pub(crate) unsafe extern "win64" fn ldexp(x: f64, exp: c_int) -> f64 {
+pub unsafe extern "win64" fn ldexp(x: f64, exp: c_int) -> f64 {
     x * 2.0f64.powi(exp)
 }
-pub(crate) unsafe extern "win64" fn ldexpf(x: f32, exp: c_int) -> f32 {
+pub unsafe extern "win64" fn ldexpf(x: f32, exp: c_int) -> f32 {
     x * 2.0f32.powi(exp)
 }
-pub(crate) unsafe extern "win64" fn _isnan(x: f64) -> c_int {
+pub unsafe extern "win64" fn _isnan(x: f64) -> c_int {
     c_int::from(x.is_nan())
 }
-pub(crate) unsafe extern "win64" fn _isnanf(x: f32) -> c_int {
+pub unsafe extern "win64" fn _isnanf(x: f32) -> c_int {
     c_int::from(x.is_nan())
 }
-pub(crate) unsafe extern "win64" fn _finite(x: f64) -> c_int {
+pub unsafe extern "win64" fn _finite(x: f64) -> c_int {
     c_int::from(x.is_finite())
 }
-pub(crate) unsafe extern "win64" fn _finitef(x: f32) -> c_int {
+pub unsafe extern "win64" fn _finitef(x: f32) -> c_int {
     c_int::from(x.is_finite())
 }
-pub(crate) unsafe extern "win64" fn _dsign(x: f64) -> c_int {
+pub unsafe extern "win64" fn _dsign(x: f64) -> c_int {
     c_int::from(x.is_sign_negative())
 }
-pub(crate) unsafe extern "win64" fn _fdsign(x: f32) -> c_int {
+pub unsafe extern "win64" fn _fdsign(x: f32) -> c_int {
     c_int::from(x.is_sign_negative())
 }
-pub(crate) unsafe extern "win64" fn _dclass(x: f64) -> i16 {
+pub unsafe extern "win64" fn _dclass(x: f64) -> i16 {
     // MSVC FP_* constants: FP_INFINITE=1, FP_NAN=2, FP_NORMAL=-1, FP_SUBNORMAL=-2, FP_ZERO=0
     match x.classify() {
         std::num::FpCategory::Nan => 2,
@@ -1349,7 +1337,7 @@ pub(crate) unsafe extern "win64" fn _dclass(x: f64) -> i16 {
         std::num::FpCategory::Normal => -1,
     }
 }
-pub(crate) unsafe extern "win64" fn _fdclass(x: f32) -> i16 {
+pub unsafe extern "win64" fn _fdclass(x: f32) -> i16 {
     match x.classify() {
         std::num::FpCategory::Nan => 2,
         std::num::FpCategory::Infinite => 1,
@@ -1366,7 +1354,7 @@ pub struct _onexit_table_t {
     pub _end: *mut usize,
 }
 
-pub(crate) unsafe extern "win64" fn _initterm(
+pub unsafe extern "win64" fn _initterm(
     first: *const Option<unsafe extern "win64" fn()>,
     last: *const Option<unsafe extern "win64" fn()>,
 ) {
@@ -1385,7 +1373,7 @@ pub(crate) unsafe extern "win64" fn _initterm(
     }
 }
 
-pub(crate) unsafe extern "win64" fn _initterm_e(
+pub unsafe extern "win64" fn _initterm_e(
     first: *const Option<unsafe extern "win64" fn() -> c_int>,
     last: *const Option<unsafe extern "win64" fn() -> c_int>,
 ) -> c_int {
@@ -1408,7 +1396,7 @@ pub(crate) unsafe extern "win64" fn _initterm_e(
     0
 }
 
-pub(crate) unsafe extern "win64" fn _initialize_onexit_table(table: *mut _onexit_table_t) -> c_int {
+pub unsafe extern "win64" fn _initialize_onexit_table(table: *mut _onexit_table_t) -> c_int {
     if table.is_null() {
         return -1;
     }
@@ -1421,7 +1409,7 @@ pub(crate) unsafe extern "win64" fn _initialize_onexit_table(table: *mut _onexit
     0
 }
 
-pub(crate) unsafe extern "win64" fn _register_onexit_function(
+pub unsafe extern "win64" fn _register_onexit_function(
     table: *mut _onexit_table_t,
     func: Option<unsafe extern "win64" fn() -> c_int>,
 ) -> c_int {
@@ -1450,7 +1438,7 @@ pub(crate) unsafe extern "win64" fn _register_onexit_function(
     0
 }
 
-pub(crate) unsafe extern "win64" fn _execute_onexit_table(table: *mut _onexit_table_t) -> c_int {
+pub unsafe extern "win64" fn _execute_onexit_table(table: *mut _onexit_table_t) -> c_int {
     if table.is_null() {
         return -1;
     }
@@ -1483,7 +1471,7 @@ static ONEXIT_LOCK: pengvin_probe::Mutex<()> = pengvin_probe::Mutex::new(());
 
 static ATEXIT: pengvin_probe::Mutex<Vec<usize>> = pengvin_probe::Mutex::new(Vec::new());
 
-pub(crate) unsafe extern "win64" fn _crt_atexit(func: Option<unsafe extern "win64" fn()>) -> c_int {
+pub unsafe extern "win64" fn _crt_atexit(func: Option<unsafe extern "win64" fn()>) -> c_int {
     let Some(func) = func else {
         return -1;
     };
@@ -1506,7 +1494,7 @@ fn run_atexit() {
 
 static AT_QUICK_EXIT: pengvin_probe::Mutex<Vec<usize>> = pengvin_probe::Mutex::new(Vec::new());
 
-pub(crate) unsafe extern "win64" fn _crt_at_quick_exit(func: Option<unsafe extern "win64" fn()>) -> c_int {
+pub unsafe extern "win64" fn _crt_at_quick_exit(func: Option<unsafe extern "win64" fn()>) -> c_int {
     let Some(func) = func else {
         return -1;
     };
@@ -1527,14 +1515,14 @@ fn run_at_quick_exit() {
     }
 }
 
-pub(crate) unsafe extern "win64" fn quick_exit(code: c_int) -> ! {
+pub unsafe extern "win64" fn quick_exit(code: c_int) -> ! {
     run_at_quick_exit();
     pengvin_linux::sys::exit_now(code)
 }
 
 static THREAD_EXIT_CALLBACK: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) unsafe extern "win64" fn _register_thread_local_exe_atexit_callback(callback: usize) {
+pub unsafe extern "win64" fn _register_thread_local_exe_atexit_callback(callback: usize) {
     THREAD_EXIT_CALLBACK.store(callback, Ordering::Release);
 }
 
@@ -1571,7 +1559,7 @@ fn command_line() -> &'static CommandLine {
     COMMAND_LINE.get().expect("set above")
 }
 
-pub(crate) unsafe extern "win64" fn _get_narrow_winmain_command_line() -> *const c_char {
+pub unsafe extern "win64" fn _get_narrow_winmain_command_line() -> *const c_char {
     let line = command_line().narrow.as_bytes_with_nul();
     let mut at = 0;
     let mut quoted = false;
@@ -1588,59 +1576,59 @@ pub(crate) unsafe extern "win64" fn _get_narrow_winmain_command_line() -> *const
     unsafe { command_line().narrow.as_ptr().add(at) }
 }
 
-pub(crate) unsafe extern "win64" fn GetCommandLineA() -> *const c_char {
+pub unsafe extern "win64" fn GetCommandLineA() -> *const c_char {
     command_line().narrow.as_ptr()
 }
 
-pub(crate) unsafe extern "win64" fn GetCommandLineW() -> *const u16 {
+pub unsafe extern "win64" fn GetCommandLineW() -> *const u16 {
     command_line().wide.as_ptr()
 }
 
-pub(crate) unsafe extern "win64" fn __p__acmdln() -> *mut usize {
+pub unsafe extern "win64" fn __p__acmdln() -> *mut usize {
     command_line().narrow_ptr.as_ptr()
 }
 
-pub(crate) unsafe extern "win64" fn __p__wcmdln() -> *mut usize {
+pub unsafe extern "win64" fn __p__wcmdln() -> *mut usize {
     command_line().wide_ptr.as_ptr()
 }
 
-pub(crate) unsafe extern "win64" fn _configure_narrow_argv(_mode: c_int) -> c_int {
+pub unsafe extern "win64" fn _configure_narrow_argv(_mode: c_int) -> c_int {
     0
 }
 
-pub(crate) unsafe extern "win64" fn _configure_wide_argv(_mode: c_int) -> c_int {
+pub unsafe extern "win64" fn _configure_wide_argv(_mode: c_int) -> c_int {
     0
 }
 
-pub(crate) unsafe extern "win64" fn _initialize_narrow_environment() -> c_int {
+pub unsafe extern "win64" fn _initialize_narrow_environment() -> c_int {
     0
 }
 
-pub(crate) unsafe extern "win64" fn _initialize_wide_environment() -> c_int {
+pub unsafe extern "win64" fn _initialize_wide_environment() -> c_int {
     0
 }
 
-pub(crate) unsafe extern "win64" fn _c_exit() {}
+pub unsafe extern "win64" fn _c_exit() {}
 
-pub(crate) unsafe extern "win64" fn _cexit() {
+pub unsafe extern "win64" fn _cexit() {
     run_atexit();
 }
 
-pub(crate) unsafe extern "win64" fn exit(code: c_int) -> ! {
+pub unsafe extern "win64" fn exit(code: c_int) -> ! {
     run_atexit();
     std::process::exit(code)
 }
 
-pub(crate) unsafe extern "win64" fn _exit(code: c_int) -> ! {
+pub unsafe extern "win64" fn _exit(code: c_int) -> ! {
     pengvin_linux::sys::exit_now(code)
 }
 
-pub(crate) unsafe extern "win64" fn abort() -> ! {
+pub unsafe extern "win64" fn abort() -> ! {
     // SAFETY: standard abort.
     unsafe { libc::abort() }
 }
 
-pub(crate) unsafe extern "win64" fn terminate() -> ! {
+pub unsafe extern "win64" fn terminate() -> ! {
     // SAFETY: abort on C++ terminate.
     unsafe { libc::abort() }
 }
@@ -1663,7 +1651,7 @@ unsafe fn assert_message(expr: *const u16, file: *const u16, line: c_uint) -> St
     format!("Assertion failed: {expr}, file {file}, line {line}\n\n")
 }
 
-pub(crate) unsafe extern "win64" fn _wassert(expr: *const u16, file: *const u16, line: c_uint) -> ! {
+pub unsafe extern "win64" fn _wassert(expr: *const u16, file: *const u16, line: c_uint) -> ! {
     // SAFETY: the title's wide strings.
     let text = unsafe { assert_message(expr, file, line) };
     let _ = std::io::Write::write_all(&mut std::io::stderr(), text.as_bytes());
@@ -1671,7 +1659,7 @@ pub(crate) unsafe extern "win64" fn _wassert(expr: *const u16, file: *const u16,
     unsafe { abort() }
 }
 
-pub(crate) unsafe extern "win64" fn _invoke_watson(
+pub unsafe extern "win64" fn _invoke_watson(
     _expr: *const u16,
     _func: *const u16,
     _file: *const u16,
@@ -1691,15 +1679,15 @@ type InvalidParameterHandler =
 
 static INVALID_PARAMETER_HANDLER: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) unsafe extern "win64" fn _set_invalid_parameter_handler(handler: usize) -> usize {
+pub unsafe extern "win64" fn _set_invalid_parameter_handler(handler: usize) -> usize {
     INVALID_PARAMETER_HANDLER.swap(handler, Ordering::AcqRel)
 }
 
-pub(crate) unsafe extern "win64" fn _get_invalid_parameter_handler() -> usize {
+pub unsafe extern "win64" fn _get_invalid_parameter_handler() -> usize {
     INVALID_PARAMETER_HANDLER.load(Ordering::Acquire)
 }
 
-pub(crate) unsafe extern "win64" fn _invalid_parameter_noinfo() {
+pub unsafe extern "win64" fn _invalid_parameter_noinfo() {
     match INVALID_PARAMETER_HANDLER.load(Ordering::Acquire) {
         0 => {
             let _ = std::io::Write::write_all(
@@ -1717,7 +1705,7 @@ pub(crate) unsafe extern "win64" fn _invalid_parameter_noinfo() {
     }
 }
 
-pub(crate) unsafe extern "win64" fn _invalid_parameter_noinfo_noreturn() -> ! {
+pub unsafe extern "win64" fn _invalid_parameter_noinfo_noreturn() -> ! {
     // SAFETY: as above, then the CRT ends the process.
     unsafe {
         _invalid_parameter_noinfo();
@@ -1727,17 +1715,17 @@ pub(crate) unsafe extern "win64" fn _invalid_parameter_noinfo_noreturn() -> ! {
 
 static APP_TYPE: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) unsafe extern "win64" fn _set_app_type(kind: c_int) {
+pub unsafe extern "win64" fn _set_app_type(kind: c_int) {
     APP_TYPE.store(kind as usize, Ordering::Relaxed);
 }
 
 static NEW_MODE: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) unsafe extern "win64" fn _set_new_mode(mode: c_int) -> c_int {
+pub unsafe extern "win64" fn _set_new_mode(mode: c_int) -> c_int {
     NEW_MODE.swap(mode as usize, Ordering::Relaxed) as c_int
 }
 
-pub(crate) unsafe extern "win64" fn _get_errno(out: *mut c_int) -> c_int {
+pub unsafe extern "win64" fn _get_errno(out: *mut c_int) -> c_int {
     if out.is_null() {
         return libc::EINVAL;
     }
@@ -1746,17 +1734,17 @@ pub(crate) unsafe extern "win64" fn _get_errno(out: *mut c_int) -> c_int {
     0
 }
 
-pub(crate) unsafe extern "win64" fn _set_errno(value: c_int) -> c_int {
+pub unsafe extern "win64" fn _set_errno(value: c_int) -> c_int {
     CRT_ERRNO.with(|e| e.set(value));
     0
 }
 
-pub(crate) unsafe extern "win64" fn _seh_filter_exe(_code: u32, _info: *mut c_void) -> c_int {
+pub unsafe extern "win64" fn _seh_filter_exe(_code: u32, _info: *mut c_void) -> c_int {
     const EXCEPTION_CONTINUE_SEARCH: c_int = 0;
     EXCEPTION_CONTINUE_SEARCH
 }
 
-pub(crate) unsafe extern "win64" fn setlocale(_cat: c_int, locale: *const c_char) -> *const c_char {
+pub unsafe extern "win64" fn setlocale(_cat: c_int, locale: *const c_char) -> *const c_char {
     if locale.is_null() {
         return c"C".as_ptr();
     }
@@ -1767,7 +1755,7 @@ pub(crate) unsafe extern "win64" fn setlocale(_cat: c_int, locale: *const c_char
     }
 }
 
-pub(crate) unsafe extern "win64" fn _time64(out: *mut i64) -> i64 {
+pub unsafe extern "win64" fn _time64(out: *mut i64) -> i64 {
     // SAFETY: standard POSIX `time(NULL)`.
     let now = unsafe { libc::time(null_mut()) } as i64;
     if !out.is_null() {
@@ -1805,7 +1793,7 @@ impl WinTm {
     };
 }
 
-pub(crate) unsafe extern "win64" fn _gmtime64_s(out: *mut WinTm, timer: *const i64) -> c_int {
+pub unsafe extern "win64" fn _gmtime64_s(out: *mut WinTm, timer: *const i64) -> c_int {
     if out.is_null() || timer.is_null() {
         return libc::EINVAL;
     }
@@ -1833,7 +1821,7 @@ pub(crate) unsafe extern "win64" fn _gmtime64_s(out: *mut WinTm, timer: *const i
     0
 }
 
-pub(crate) unsafe extern "win64" fn _localtime64_s(out: *mut WinTm, timer: *const i64) -> c_int {
+pub unsafe extern "win64" fn _localtime64_s(out: *mut WinTm, timer: *const i64) -> c_int {
     if out.is_null() || timer.is_null() {
         return libc::EINVAL;
     }
@@ -1863,16 +1851,16 @@ pub(crate) unsafe extern "win64" fn _localtime64_s(out: *mut WinTm, timer: *cons
 
 static PROCESS_START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-pub(crate) unsafe extern "win64" fn clock() -> i32 {
+pub unsafe extern "win64" fn clock() -> i32 {
     // Windows CLOCKS_PER_SEC is 1000.
     PROCESS_START.elapsed().as_millis() as i32
 }
 
-pub(crate) unsafe extern "win64" fn srand(seed: c_uint) {
+pub unsafe extern "win64" fn srand(seed: c_uint) {
     RAND_SEED.with(|s| s.set(seed));
 }
 
-pub(crate) unsafe extern "win64" fn rand() -> c_int {
+pub unsafe extern "win64" fn rand() -> c_int {
     RAND_SEED.with(|s| {
         let next = s.get().wrapping_mul(214_013).wrapping_add(2_531_011);
         s.set(next);
@@ -1880,7 +1868,7 @@ pub(crate) unsafe extern "win64" fn rand() -> c_int {
     })
 }
 
-pub(crate) unsafe extern "win64" fn rand_s(out: *mut c_uint) -> c_int {
+pub unsafe extern "win64" fn rand_s(out: *mut c_uint) -> c_int {
     if out.is_null() {
         return libc::EINVAL;
     }

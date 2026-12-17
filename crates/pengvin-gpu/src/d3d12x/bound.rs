@@ -1,12 +1,9 @@
-//! Not seen, so a frame's lines are a lower bound: heap-indexed slots, spill-table tables, tables of vertex, geometry and amplification programs, indirect argument buffers, and pipelines not parsed yet.
+//! Not seen, so a frame's lines are a lower bound: heap-indexed slots, spill-table tables, tables of vertex, geometry and amplification programs, indirect argument buffers, and pipelines not parsed yet (`tables_cold`).
 //! Recording threads only gather addresses and never parse a pipeline's programs; sizes and placement are looked up on a thread of this module's, in pieces so unified memory's lock is never held long.
 
 use std::collections::HashSet;
-use std::hash::BuildHasherDefault;
-use crate::d3d12x::slot_map::FastHasher;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{OnceLock, mpsc};
-use smallvec::SmallVec;
+use std::sync::{Arc, OnceLock, mpsc};
 use pengvin_probe::Mutex;
 use std::time::{Duration, Instant};
 
@@ -53,28 +50,32 @@ const ROOT: u64 = 4 << 10;
 const SLOT: u64 = 32;
 const BACK: usize = 64;
 
-static SAMPLING: Capture = Capture::new();
-static DEEP: Capture = Capture::new();
-static DEEP_FRAME: Mutex<Option<u64>> = Mutex::new(None);
+static SAMPLING: AtomicBool = AtomicBool::new(false);
+static DEEP_ON: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn sampling() -> bool {
-    SAMPLING.active() || DEEP.active()
+    SAMPLING.load(Ordering::Acquire) || DEEP_ON.load(Ordering::Acquire)
 }
 
 #[derive(Default)]
-pub(crate) struct Given<'a> {
-    tables: SmallVec<[(u64, &'a crumbs::Offsets); 4]>,
-    roots: SmallVec<[u64; 4]>,
+pub(crate) struct Given {
+    tables: Vec<(u64, Arc<Vec<u32>>)>,
+    roots: Vec<u64>,
     index: Option<(u64, u64)>,
-    vertex: SmallVec<[(u64, u64); 4]>,
-    targets: SmallVec<[(u64, u64); 5]>,
+    vertex: Vec<(u64, u64)>,
+    targets: Vec<(u64, u64)>,
+    cold: u64,
 }
 
-impl<'a> Given<'a> {
-    pub(super) fn table(&mut self, table: u64, offsets: &'a crumbs::Offsets) {
-        if table != 0 && !offsets.words.is_empty() {
+impl Given {
+    pub(crate) fn table(&mut self, table: u64, offsets: Arc<Vec<u32>>) {
+        if table != 0 && !offsets.is_empty() {
             self.tables.push((table, offsets));
         }
+    }
+
+    pub(crate) fn cold(&mut self) {
+        self.cold += 1;
     }
 
     pub(crate) fn root(&mut self, va: u64) {
@@ -103,73 +104,24 @@ impl<'a> Given<'a> {
     }
 }
 
-type AddressSet<T> = HashSet<T, BuildHasherDefault<FastHasher<32>>>;
-
 #[derive(Default)]
 struct Window {
-    lane: usize,
-    seen: AddressSet<(usize, u64, u64)>,
-    scratch: Vec<u8>,
+    calls: [u64; 3],
+    seen: HashSet<(usize, u64, usize)>,
     ranges: [[Vec<(u64, u64)>; KINDS]; STAGES],
     images: [Vec<u64>; 3],
-    targets: [AddressSet<(u64, u64)>; STAGES],
+    targets: [HashSet<(u64, u64)>; 3],
+    unread: u64,
+    cold: u64,
+    gathered_ns: u64,
 }
 
-const LANES: usize = 16;
-
-struct Lane {
-    current: Option<Window>,
-    spare: Option<Window>,
-}
-
-struct Capture {
-    on: AtomicBool,
-    lanes: [Mutex<Lane>; LANES],
-}
-
-impl Capture {
-    const fn new() -> Self {
-        Self { on: AtomicBool::new(false), lanes: [const { Mutex::new(Lane { current: None, spare: None }) }; LANES] }
-    }
-
-    fn active(&self) -> bool {
-        self.on.load(Ordering::Acquire)
-    }
-
-    fn open(&self) {
-        self.on.store(true, Ordering::Release);
-    }
-
-    fn close(&self) -> Vec<Window> {
-        self.on.store(false, Ordering::Release);
-        self.lanes.iter().filter_map(|lane| lane.lock().unwrap_or_else(|e| e.into_inner()).current.take()).collect()
-    }
-
-    fn capture(&self, stage: Stage, given: &Given<'_>) {
-        if !self.active() {
-            return;
-        }
-        let lane = pengvin_linux::wait::thread_id() as usize % LANES;
-        let mut slot = self.lanes[lane].lock().unwrap_or_else(|e| e.into_inner());
-        if self.active() {
-            let Lane { current, spare } = &mut *slot;
-            let w = current.get_or_insert_with(|| spare.take().unwrap_or_else(|| Window { lane, ..Window::default() }));
-            w.gather(stage as usize, given);
-        }
-    }
-
-    fn recycle(&self, windows: Vec<Window>) {
-        for mut w in windows {
-            if w.reset() && let Ok(mut slot) = self.lanes[w.lane].try_lock() && slot.spare.is_none() {
-                slot.spare = Some(w);
-            }
-        }
-    }
-}
+static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
+static DEEP: Mutex<Option<(u64, Window)>> = Mutex::new(None);
 
 enum Closed {
-    Used(Vec<Window>),
-    Deep(u64, Vec<Window>),
+    Used(Window),
+    Deep(u64, Window),
 }
 
 fn named(words: &[u32; 8]) -> Option<Named> {
@@ -201,74 +153,81 @@ enum Named {
     Image(u64),
 }
 
-pub(crate) fn call(stage: Stage, given: Given<'_>) {
-    SAMPLING.capture(stage, &given);
-    DEEP.capture(stage, &given);
-}
-
-impl Window {
-    fn reset(&mut self) -> bool {
-        let ranges = self.ranges.iter().flatten().map(Vec::capacity).sum::<usize>();
-        let images = self.images.iter().map(Vec::capacity).sum::<usize>();
-        let targets = self.targets.iter().map(HashSet::capacity).sum::<usize>();
-        if self.scratch.capacity() + ranges * 16 + images * 8 + (self.seen.capacity() + targets) * 48 > 2 << 20 {
-            return false;
+pub(crate) fn call(stage: Stage, given: Given, started: Instant) {
+    let s = stage as usize;
+    let Given { tables, roots, index, vertex, targets, cold } = given;
+    let fresh: Vec<(u64, Arc<Vec<u32>>)> = {
+        let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        let mut deep = DEEP.lock().unwrap_or_else(|e| e.into_inner());
+        if window.is_none() && deep.is_none() {
+            return;
         }
-        self.seen.clear();
-        self.scratch.clear();
-        self.ranges.iter_mut().flatten().for_each(Vec::clear);
-        self.images.iter_mut().for_each(Vec::clear);
-        self.targets.iter_mut().for_each(HashSet::clear);
-        true
+        tables
+            .into_iter()
+            .filter(|(table, offsets)| {
+                let key = (s, *table, Arc::as_ptr(offsets) as usize);
+                let used = window.as_mut().is_some_and(|w| w.seen.insert(key));
+                let deep = deep.as_mut().is_some_and(|(_, w)| w.seen.insert(key));
+                used || deep
+            })
+            .collect()
+    };
+    let mut rows = Vec::new();
+    let mut unread = 0;
+    for (table, offsets) in &fresh {
+        let (Some(&first), Some(&last)) = (offsets.first(), offsets.last()) else {
+            continue;
+        };
+        let mut raw = vec![0u8; (last - first + 32) as usize];
+        if !crumbs::peek(table + u64::from(first), &mut raw) {
+            unread += 1;
+            continue;
+        }
+        for &offset in offsets.iter() {
+            let row = &raw[(offset - first) as usize..][..32];
+            let words = std::array::from_fn::<u32, 8, _>(|k| {
+                u32::from_le_bytes(row[4 * k..4 * k + 4].try_into().unwrap())
+            });
+            rows.push((table + u64::from(offset), words));
+        }
     }
-
-    fn gather(&mut self, s: usize, given: &Given<'_>) {
-        for (table, offsets) in &given.tables {
-            let key = (s, *table, offsets.id);
-            let offsets = &offsets.words;
-            if !self.seen.insert(key) {
-                continue;
-            }
-            let (Some(&first), Some(&last)) = (offsets.first(), offsets.last()) else {
-                continue;
-            };
-            let len = (last - first + 32) as usize;
-            if self.scratch.len() < len {
-                self.scratch.resize(len, 0);
-            }
-            if !crumbs::peek(table + u64::from(first), &mut self.scratch[..len]) {
-                continue;
-            }
-            self.ranges[s][Kind::Slots as usize].reserve(offsets.len());
-            for &offset in offsets.iter() {
-                let row = &self.scratch[(offset - first) as usize..][..32];
-                let words = std::array::from_fn(|k| u32::from_le_bytes(row[4 * k..4 * k + 4].try_into().unwrap()));
-                self.ranges[s][Kind::Slots as usize].push((table + u64::from(offset), SLOT));
-                match named(&words) {
-                    Some(Named::Buffer(base, CAP)) => self.ranges[s][Kind::Unsized as usize].push((base, CAP)),
-                    Some(Named::Buffer(base, bytes)) => self.ranges[s][Kind::Buffer as usize].push((base, bytes)),
-                    Some(Named::Image(base)) => self.images[s].push(base),
-                    None => {}
-                }
+    let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    let mut deep = DEEP.lock().unwrap_or_else(|e| e.into_inner());
+    for w in window.iter_mut().chain(deep.iter_mut().map(|(_, w)| w)) {
+        w.calls[s] += 1;
+        w.unread += unread;
+        w.cold += cold;
+        for &(at, words) in &rows {
+            w.ranges[s][Kind::Slots as usize].push((at, SLOT));
+            match named(&words) {
+                Some(Named::Buffer(base, CAP)) => w.ranges[s][Kind::Unsized as usize].push((base, CAP)),
+                Some(Named::Buffer(base, bytes)) => w.ranges[s][Kind::Buffer as usize].push((base, bytes)),
+                Some(Named::Image(base)) => w.images[s].push(base),
+                None => {}
             }
         }
-        self.ranges[s][Kind::Root as usize].extend(given.roots.iter().map(|&va| (va, ROOT)));
-        self.ranges[s][Kind::Index as usize].extend(given.index);
-        self.ranges[s][Kind::VertexBuffer as usize].extend(given.vertex.iter().map(|&(base, bytes)| (base, bytes.min(CAP))));
-        for &target in &given.targets {
-            self.targets[s].insert(target);
+        for &va in &roots {
+            w.ranges[s][Kind::Root as usize].push((va, ROOT));
         }
+        if let Some(index) = index {
+            w.ranges[s][Kind::Index as usize].push(index);
+        }
+        for &(base, bytes) in &vertex {
+            w.ranges[s][Kind::VertexBuffer as usize].push((base, bytes.min(CAP)));
+        }
+        w.targets[s].extend(targets.iter().copied());
+        w.gathered_ns += started.elapsed().as_nanos() as u64;
     }
 }
 
 pub(crate) fn deep_frame(frame: u64, chosen: bool) {
     let closed = {
-        let mut deep = DEEP_FRAME.lock().unwrap_or_else(|e| e.into_inner());
-        let closed = deep.take().map(|frame| (frame, DEEP.close()));
+        let mut deep = DEEP.lock().unwrap_or_else(|e| e.into_inner());
+        let closed = deep.take();
         if chosen {
-            *deep = Some(frame);
-            DEEP.open();
+            *deep = Some((frame, Window::default()));
         }
+        DEEP_ON.store(chosen, Ordering::Release);
         closed
     };
     if let Some((frame, w)) = closed
@@ -287,22 +246,24 @@ static STATE: Mutex<State> = Mutex::new(State { started: None });
 pub(crate) fn presented() {
     if !crate::um::pressed()
         && !crate::d3d12x::textures::covering()
-        && !SAMPLING.active()
+        && !SAMPLING.load(Ordering::Acquire)
     {
         return;
     }
     let now = Instant::now();
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if SAMPLING.active() {
-        let w = SAMPLING.close();
-        if !w.is_empty() && let Some(lookup) = lookup() {
-            let _ = lookup.lock().unwrap_or_else(|e| e.into_inner()).send(Closed::Used(w));
-        }
+    SAMPLING.store(false, Ordering::Release);
+    let closed = WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(w) = closed
+        && let Some(lookup) = lookup()
+    {
+        let _ = lookup.lock().unwrap_or_else(|e| e.into_inner()).send(Closed::Used(w));
     }
     let wanted = crate::um::pressed() || crate::d3d12x::textures::covering();
     if wanted && s.started.is_none_or(|t| now.duration_since(t) >= EVERY) {
+        *WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(Window::default());
         s.started = Some(now);
-        SAMPLING.open();
+        SAMPLING.store(true, Ordering::Release);
     }
 }
 
@@ -316,14 +277,8 @@ fn lookup() -> Option<&'static Mutex<mpsc::Sender<Closed>>> {
                 for closed in rx {
                     let images = crate::d3d12x::textures::image_memory();
                     match closed {
-                        Closed::Used(w) => {
-                            used(&w, &images, &crate::d3d12x::textures::target_memory);
-                            SAMPLING.recycle(w);
-                        }
-                        Closed::Deep(frame, w) => {
-                            lives(frame, &w, &images, &crate::d3d12x::textures::target_memory);
-                            DEEP.recycle(w);
-                        }
+                        Closed::Used(w) => used(&w, &images, &crate::d3d12x::textures::target_memory),
+                        Closed::Deep(frame, w) => lives(frame, &w, &images, &crate::d3d12x::textures::target_memory),
                     }
                 }
             })
@@ -333,23 +288,21 @@ fn lookup() -> Option<&'static Mutex<mpsc::Sender<Closed>>> {
         .as_ref()
 }
 
-fn used(lanes: &[Window], images: &[(u64, u64)], target: &dyn Fn(u64, u64) -> Option<(u64, u64)>) {
+fn used(w: &Window, images: &[(u64, u64)], target: &dyn Fn(u64, u64) -> Option<(u64, u64)>) {
     let mut sampled = Vec::new();
-    for w in lanes {
-        for s in 0..STAGES {
-            for &(at, bytes) in w.ranges[s].iter().flatten() {
-                crate::um::used("a bound table, root descriptor, index or vertex buffer", at, bytes);
+    for s in 0..STAGES {
+        for &(at, bytes) in w.ranges[s].iter().flatten() {
+            crate::um::used("a bound table, root descriptor, index or vertex buffer", at, bytes);
+        }
+        for &base in &w.images[s] {
+            if let Some((at, bytes)) = image_at(images, base) {
+                crate::um::used("an image a bound table names", at, bytes);
+                sampled.push(at);
             }
-            for &base in &w.images[s] {
-                if let Some((at, bytes)) = image_at(images, base) {
-                    crate::um::used("an image a bound table names", at, bytes);
-                    sampled.push(at);
-                }
-            }
-            for &(va, image) in &w.targets[s] {
-                if let Some((at, bytes)) = target(va, image) {
-                    crate::um::used("a render target", at, bytes);
-                }
+        }
+        for &(va, image) in &w.targets[s] {
+            if let Some((at, bytes)) = target(va, image) {
+                crate::um::used("a render target", at, bytes);
             }
         }
     }
@@ -358,22 +311,20 @@ fn used(lanes: &[Window], images: &[(u64, u64)], target: &dyn Fn(u64, u64) -> Op
 
 const BINDINGS: usize = Binding::NAMES.len();
 
-fn lives(frame: u64, lanes: &[Window], images: &[(u64, u64)], target: &dyn Fn(u64, u64) -> Option<(u64, u64)>) {
+fn lives(frame: u64, w: &Window, images: &[(u64, u64)], target: &dyn Fn(u64, u64) -> Option<(u64, u64)>) {
     let mut bound: [Vec<(usize, usize)>; BINDINGS] = Default::default();
-    for w in lanes {
-        for s in 0..STAGES {
-            for (kind, ranges) in w.ranges[s].iter().enumerate() {
-                bound[binding(kind) as usize].extend(ranges.iter().map(|&(at, bytes)| (at as usize, bytes as usize)));
+    for s in 0..STAGES {
+        for (kind, ranges) in w.ranges[s].iter().enumerate() {
+            bound[binding(kind) as usize].extend(ranges.iter().map(|&(at, bytes)| (at as usize, bytes as usize)));
+        }
+        for &base in &w.images[s] {
+            if let Some((at, bytes)) = image_at(images, base) {
+                bound[Binding::Image as usize].push((at as usize, bytes as usize));
             }
-            for &base in &w.images[s] {
-                if let Some((at, bytes)) = image_at(images, base) {
-                    bound[Binding::Image as usize].push((at as usize, bytes as usize));
-                }
-            }
-            for &(va, image) in &w.targets[s] {
-                if let Some((at, bytes)) = target(va, image) {
-                    bound[Binding::Target as usize].push((at as usize, bytes as usize));
-                }
+        }
+        for &(va, image) in &w.targets[s] {
+            if let Some((at, bytes)) = target(va, image) {
+                bound[Binding::Target as usize].push((at as usize, bytes as usize));
             }
         }
     }

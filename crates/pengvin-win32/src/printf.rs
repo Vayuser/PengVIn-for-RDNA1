@@ -1,5 +1,6 @@
 
 #![allow(non_snake_case)]
+#![allow(clippy::missing_safety_doc)]
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 
@@ -57,8 +58,8 @@ struct Spec {
     conversion: u32,
 }
 
-fn parse(format: &[impl Copy + Into<u32>], mut at: usize, args: &mut Args) -> Option<(Spec, usize)> {
-    let ch = |i: usize| format.get(i).copied().map(Into::into).unwrap_or(0);
+fn parse(format: &[u32], mut at: usize, args: &mut Args) -> Option<(Spec, usize)> {
+    let ch = |i: usize| format.get(i).copied().unwrap_or(0);
     let mut flags = String::new();
     while let Some(f) = char::from_u32(ch(at)).filter(|c| "-+ #0".contains(*c)) {
         flags.push(f);
@@ -147,121 +148,96 @@ fn parse(format: &[impl Copy + Into<u32>], mut at: usize, args: &mut Args) -> Op
     ))
 }
 
-fn short_number<T>(out: &mut Vec<T>, unit: &impl Fn(u16) -> T, args: std::fmt::Arguments<'_>) {
-    use std::io::Write;
-
-    let mut buf = [0u8; 20];
-    let mut tail = &mut buf[..];
-    tail.write_fmt(args).unwrap();
-    let len = 20 - tail.len();
-    out.extend(buf[..len].iter().map(|&b| unit(u16::from(b))));
-}
-
-fn c_format<T: Copy, U>(
-    spec: &Spec,
-    length: &str,
-    conv: char,
-    value: T,
-    out: &mut Vec<U>,
-    unit: &impl Fn(u16) -> U,
-) {
-    use std::io::Write;
-
-    let mut head = [0u8; 64];
-    let mut extended;
-    let format = if spec.flags.len() <= 16 {
-        &mut head[..]
-    } else {
-        extended = vec![0u8; 48 + spec.flags.len()];
-        &mut extended[..]
-    };
-    let mut tail = &mut format[..];
-    tail.write_all(b"%").unwrap();
-    tail.write_all(spec.flags.as_bytes()).unwrap();
-    if let Some(w) = spec.width {
-        write!(tail, "{w}").unwrap();
-    }
-    if let Some(p) = spec.precision {
-        write!(tail, ".{p}").unwrap();
-    }
-    tail.write_all(length.as_bytes()).unwrap();
-    tail.write_all(&[conv as u8, 0]).unwrap();
-    let fmt = CStr::from_bytes_until_nul(format).unwrap();
-    let mut local = [0u8; 64];
-    let mut long = Vec::new();
-    let mut buf = &mut local[..];
+fn c_format<T: Copy>(spec: &str, value: T) -> String {
+    let fmt = std::ffi::CString::new(spec).unwrap_or_default();
+    let mut buf = vec![0u8; 64];
     loop {
         // SAFETY: `fmt` names exactly one conversion whose argument type is `T`.
         let n = crate::crt::in_c_locale(|| unsafe {
             libc::snprintf(buf.as_mut_ptr().cast(), buf.len(), fmt.as_ptr(), value)
         });
         if n < 0 {
-            return;
+            return String::new();
         }
         if (n as usize) < buf.len() {
-            let text = String::from_utf8_lossy(&buf[..n as usize]);
-            out.extend(text.encode_utf16().map(unit));
-            return;
+            buf.truncate(n as usize);
+            return String::from_utf8_lossy(&buf).into_owned();
         }
-        long.resize(n as usize + 1, 0);
-        buf = &mut long;
+        buf.resize(n as usize + 1, 0);
     }
 }
 
-fn string_arg<T>(out: &mut Vec<T>, ptr: u64, chars: Chars, limit: Option<i64>, unit: &impl Fn(u16) -> T) {
+fn head(spec: &Spec, with_precision: bool) -> String {
+    let mut s = format!("%{}", spec.flags);
+    if let Some(w) = spec.width {
+        s.push_str(&w.to_string());
+    }
+    if with_precision && let Some(p) = spec.precision {
+        s.push('.');
+        s.push_str(&p.to_string());
+    }
+    s
+}
+
+fn string_arg(ptr: u64, chars: Chars, limit: Option<i64>) -> Vec<u16> {
     let limit = limit.map_or(usize::MAX, |l| l.max(0) as usize);
     if ptr == 0 {
-        out.extend("(null)".encode_utf16().take(limit).map(unit));
-        return;
+        let null: Vec<u16> = "(null)".encode_utf16().collect();
+        return null.into_iter().take(limit).collect();
     }
+    let mut out = Vec::new();
     match chars {
         Chars::Narrow => {
             let p = ptr as *const u8;
-            for i in 0..limit {
+            while out.len() < limit {
                 // SAFETY: the caller's NUL-terminated string, read up to the precision.
-                let b = unsafe { p.add(i).read() };
+                let b = unsafe { p.add(out.len()).read() };
                 if b == 0 {
                     break;
                 }
-                out.push(unit(u16::from(b)));
+                out.push(u16::from(b));
             }
         }
         Chars::Wide => {
             let p = ptr as *const u16;
-            for i in 0..limit {
+            while out.len() < limit {
                 // SAFETY: as above, wide.
-                let u = unsafe { p.add(i).read() };
+                let u = unsafe { p.add(out.len()).read() };
                 if u == 0 {
                     break;
                 }
-                out.push(unit(u));
+                out.push(u);
             }
         }
     }
+    out
 }
 
-fn render_wide(format: &[u32], args: Args, options: u64) -> Option<Vec<u16>> {
-    render_as(format, args, true, options, std::convert::identity)
+fn pad(text: Vec<u16>, spec: &Spec) -> Vec<u16> {
+    let width = spec.width.unwrap_or(0).max(0) as usize;
+    if text.len() >= width {
+        return text;
+    }
+    let fill = vec![u16::from(b' '); width - text.len()];
+    if spec.flags.contains('-') {
+        [text, fill].concat()
+    } else {
+        [fill, text].concat()
+    }
 }
 
-fn render_as<T: Copy>(
-    format: &[impl Copy + Into<u32>],
-    mut args: Args,
-    wide: bool,
-    options: u64,
-    unit: impl Fn(u16) -> T,
-) -> Option<Vec<T>> {
-    let mut out = Vec::with_capacity(format.len());
+fn render(format: &[u32], mut args: Args, wide: bool, options: u64) -> Option<Vec<u16>> {
+    let mut out: Vec<u16> = Vec::new();
     let mut at = 0;
     while at < format.len() {
-        let c = format[at].into();
+        let c = format[at];
         at += 1;
         if c != u32::from(b'%') {
-            out.push(unit(c as u16));
+            out.push(c as u16);
             continue;
         }
-        if format.get(at).is_some_and(|&c| c.into() == u32::from(b'%')) {
-            out.push(unit(u16::from(b'%')));
+        if format.get(at) == Some(&u32::from(b'%')) {
+            out.push(u16::from(b'%'));
             at += 1;
             continue;
         }
@@ -279,8 +255,7 @@ fn render_as<T: Copy>(
             Chars::Wide => Chars::Narrow,
         };
         let conv = char::from_u32(spec.conversion).unwrap_or('\0');
-        let start = out.len();
-        match conv {
+        let text: Vec<u16> = match conv {
             'd' | 'i' => {
                 let raw = args.next();
                 let v: i64 = match spec.length {
@@ -289,12 +264,7 @@ fn render_as<T: Copy>(
                     Length::Default | Length::Long32 | Length::LongDouble => i64::from(raw as i32),
                     Length::Wide64 => raw as i64,
                 };
-                if spec.flags.is_empty() && spec.precision.is_none() && spec.width.is_none() {
-                    short_number(&mut out, &unit, format_args!("{v}"));
-                } else {
-                    c_format(&spec, "ll", 'd', v, &mut out, &unit);
-                }
-                continue;
+                c_format(&format!("{}lld", head(&spec, true)), v).encode_utf16().collect()
             }
             'u' | 'o' | 'x' | 'X' => {
                 let raw = args.next();
@@ -304,21 +274,15 @@ fn render_as<T: Copy>(
                     Length::Default | Length::Long32 | Length::LongDouble => u64::from(raw as u32),
                     Length::Wide64 => raw,
                 };
-                if conv == 'u' && spec.flags.is_empty() && spec.precision.is_none() && spec.width.is_none() {
-                    short_number(&mut out, &unit, format_args!("{v}"));
-                } else {
-                    c_format(&spec, "ll", conv, v, &mut out, &unit);
-                }
-                continue;
+                c_format(&format!("{}ll{conv}", head(&spec, true)), v).encode_utf16().collect()
             }
             'e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'a' | 'A' => {
                 let v = args.next_f64();
-                c_format(&spec, "", conv, v, &mut out, &unit);
-                continue;
+                c_format(&format!("{}{conv}", head(&spec, true)), v).encode_utf16().collect()
             }
             'p' => {
                 let v = args.next();
-                short_number(&mut out, &unit, format_args!("{v:016X}"));
+                pad(format!("{v:016X}").encode_utf16().collect(), &spec)
             }
             'c' | 'C' => {
                 let chars = spec.size.unwrap_or(if conv == 'c' {
@@ -327,11 +291,11 @@ fn render_as<T: Copy>(
                     other(default_chars)
                 });
                 let raw = args.next();
-                let c = match chars {
+                let unit = match chars {
                     Chars::Narrow => u16::from(raw as u8),
                     Chars::Wide => raw as u16,
                 };
-                out.push(unit(c));
+                pad(vec![unit], &spec)
             }
             's' | 'S' => {
                 let chars = spec.size.unwrap_or(if conv == 's' {
@@ -340,20 +304,13 @@ fn render_as<T: Copy>(
                     other(default_chars)
                 });
                 let ptr = args.next();
-                string_arg(&mut out, ptr, chars, spec.precision, &unit);
+                pad(string_arg(ptr, chars, spec.precision), &spec)
             }
             // `%n` is off in the UCRT unless the title turned it on, and `%Z` and the rest are
             // not conversions: the CRT refuses the format.
             _ => return None,
-        }
-        let width = spec.width.unwrap_or(0).max(0) as usize;
-        let missing = width.saturating_sub(out.len() - start);
-        if missing != 0 {
-            out.resize(out.len() + missing, unit(u16::from(b' ')));
-            if !spec.flags.contains('-') {
-                out[start..].rotate_right(missing);
-            }
-        }
+        };
+        out.extend(text);
     }
     Some(out)
 }
@@ -389,8 +346,8 @@ unsafe fn wide_units(format: *const u16) -> Vec<u32> {
 /// it with `EILSEQ`). Here such a character is written as `?`, on purpose, in place of failing
 /// the call: the text is never longer than its units, so a buffer the title sized by `wcslen`
 /// or `wcstombs`, or a `%.Nls` precision, holds it, and the title gets no `-1` it may not check.
-fn narrow_byte(u: u16) -> u8 {
-    u8::try_from(u).unwrap_or(b'?')
+fn narrow_bytes(units: &[u16]) -> Vec<u8> {
+    units.iter().map(|&u| if u < 0x100 { u as u8 } else { b'?' }).collect()
 }
 
 fn invalid_parameter() {
@@ -450,7 +407,7 @@ unsafe fn store_s<T: Copy + Default>(text: &[T], buffer: *mut T, size: usize) ->
     -1
 }
 
-pub(crate) unsafe extern "win64" fn __stdio_common_vsprintf(
+pub unsafe extern "win64" fn __stdio_common_vsprintf(
     options: u64,
     buffer: *mut c_char,
     count: usize,
@@ -463,7 +420,7 @@ pub(crate) unsafe extern "win64" fn __stdio_common_vsprintf(
         return -1;
     }
     // SAFETY: the caller's NUL-terminated format.
-    let Some(text) = format_narrow(unsafe { CStr::from_ptr(format) }.to_bytes(), args, options) else {
+    let Some(text) = format_narrow(unsafe { narrow_units(format) }, args, options) else {
         invalid_parameter();
         return -1;
     };
@@ -471,19 +428,21 @@ pub(crate) unsafe extern "win64" fn __stdio_common_vsprintf(
     unsafe { store(&text, buffer.cast::<u8>(), count, options) }
 }
 
-fn format_narrow(format: &[u8], args: *const u64, options: u64) -> Option<Vec<u8>> {
-    render_as(format, Args(args), false, options, narrow_byte)
+fn format_narrow(format_units: Vec<u32>, args: *const u64, options: u64) -> Option<Vec<u8>> {
+    render(&format_units, Args(args), false, options).map(|u| narrow_bytes(&u))
 }
 
 pub(crate) fn format_insert(format: &[u8], args: &[u64; 5]) -> Option<Vec<u8>> {
-    format_narrow(format, args.as_ptr(), 0)
+    let units = format.iter().map(|&b| u32::from(b)).collect();
+    format_narrow(units, args.as_ptr(), 0)
 }
 
 pub(crate) fn format_insert_wide(format: &[u8], args: &[u64; 5]) -> Option<Vec<u16>> {
-    render_as(format, Args(args.as_ptr()), true, LEGACY_WIDE_SPECIFIERS, std::convert::identity)
+    let units = format.iter().map(|&b| u32::from(b)).collect::<Vec<u32>>();
+    render(&units, Args(args.as_ptr()), true, LEGACY_WIDE_SPECIFIERS)
 }
 
-pub(crate) unsafe extern "win64" fn __stdio_common_vsprintf_s(
+pub unsafe extern "win64" fn __stdio_common_vsprintf_s(
     options: u64,
     buffer: *mut c_char,
     size: usize,
@@ -496,7 +455,7 @@ pub(crate) unsafe extern "win64" fn __stdio_common_vsprintf_s(
         return -1;
     }
     // SAFETY: the caller's NUL-terminated format.
-    let Some(text) = format_narrow(unsafe { CStr::from_ptr(format) }.to_bytes(), args, options) else {
+    let Some(text) = format_narrow(unsafe { narrow_units(format) }, args, options) else {
         invalid_parameter();
         return -1;
     };
@@ -507,7 +466,7 @@ pub(crate) unsafe extern "win64" fn __stdio_common_vsprintf_s(
 /// `_vsnprintf_s`: at most `count` bytes (`_TRUNCATE`: as many as fit), and a NUL, in a buffer
 /// of `size`. Cut short by `count` or `_TRUNCATE` it returns -1; when `count` does not fit the
 /// buffer and the text does not either, the buffer is emptied and the CRT refuses (`ERANGE`).
-pub(crate) unsafe extern "win64" fn __stdio_common_vsnprintf_s(
+pub unsafe extern "win64" fn __stdio_common_vsnprintf_s(
     options: u64,
     buffer: *mut c_char,
     size: usize,
@@ -531,7 +490,7 @@ pub(crate) unsafe extern "win64" fn __stdio_common_vsnprintf_s(
         return -1;
     }
     // SAFETY: the caller's NUL-terminated format.
-    let Some(text) = format_narrow(unsafe { CStr::from_ptr(format) }.to_bytes(), args, options) else {
+    let Some(text) = format_narrow(unsafe { narrow_units(format) }, args, options) else {
         crate::crt::set_host_errno(libc::EINVAL);
         invalid_parameter();
         return -1;
@@ -554,7 +513,7 @@ pub(crate) unsafe extern "win64" fn __stdio_common_vsnprintf_s(
     if n > room { -1 } else { n as c_int }
 }
 
-pub(crate) unsafe extern "win64" fn __stdio_common_vswprintf(
+pub unsafe extern "win64" fn __stdio_common_vswprintf(
     options: u64,
     buffer: *mut u16,
     count: usize,
@@ -567,7 +526,7 @@ pub(crate) unsafe extern "win64" fn __stdio_common_vswprintf(
         return -1;
     }
     // SAFETY: the caller's NUL-terminated format.
-    let Some(text) = render_wide(&unsafe { wide_units(format) }, Args(args), options) else {
+    let Some(text) = render(&unsafe { wide_units(format) }, Args(args), true, options) else {
         invalid_parameter();
         return -1;
     };
@@ -575,7 +534,7 @@ pub(crate) unsafe extern "win64" fn __stdio_common_vswprintf(
     unsafe { store(&text, buffer, count, options) }
 }
 
-pub(crate) unsafe extern "win64" fn __stdio_common_vswprintf_s(
+pub unsafe extern "win64" fn __stdio_common_vswprintf_s(
     options: u64,
     buffer: *mut u16,
     size: usize,
@@ -588,7 +547,7 @@ pub(crate) unsafe extern "win64" fn __stdio_common_vswprintf_s(
         return -1;
     }
     // SAFETY: the caller's NUL-terminated format.
-    let Some(text) = render_wide(&unsafe { wide_units(format) }, Args(args), options) else {
+    let Some(text) = render(&unsafe { wide_units(format) }, Args(args), true, options) else {
         invalid_parameter();
         return -1;
     };
@@ -596,7 +555,7 @@ pub(crate) unsafe extern "win64" fn __stdio_common_vswprintf_s(
     unsafe { store_s(&text, buffer, size) }
 }
 
-pub(crate) unsafe extern "win64" fn __stdio_common_vsnwprintf_s(
+pub unsafe extern "win64" fn __stdio_common_vsnwprintf_s(
     options: u64,
     buffer: *mut u16,
     size: usize,
@@ -610,7 +569,7 @@ pub(crate) unsafe extern "win64" fn __stdio_common_vsnwprintf_s(
         return -1;
     }
     // SAFETY: the caller's NUL-terminated format.
-    let Some(text) = render_wide(&unsafe { wide_units(format) }, Args(args), options) else {
+    let Some(text) = render(&unsafe { wide_units(format) }, Args(args), true, options) else {
         invalid_parameter();
         return -1;
     };
@@ -636,7 +595,7 @@ unsafe extern "C" {
     fn fwrite(ptr: *const c_void, size: usize, n: usize, file: *mut c_void) -> usize;
 }
 
-pub(crate) unsafe extern "win64" fn __stdio_common_vfprintf(
+pub unsafe extern "win64" fn __stdio_common_vfprintf(
     options: u64,
     file: *mut c_void,
     format: *const c_char,
@@ -648,7 +607,7 @@ pub(crate) unsafe extern "win64" fn __stdio_common_vfprintf(
         return -1;
     }
     // SAFETY: the caller's NUL-terminated format.
-    let Some(text) = format_narrow(unsafe { CStr::from_ptr(format) }.to_bytes(), args, options) else {
+    let Some(text) = format_narrow(unsafe { narrow_units(format) }, args, options) else {
         invalid_parameter();
         return -1;
     };
@@ -659,7 +618,7 @@ pub(crate) unsafe extern "win64" fn __stdio_common_vfprintf(
     text.len() as c_int
 }
 
-pub(crate) unsafe extern "win64" fn __stdio_common_vfwprintf(
+pub unsafe extern "win64" fn __stdio_common_vfwprintf(
     options: u64,
     file: *mut c_void,
     format: *const u16,
@@ -671,11 +630,11 @@ pub(crate) unsafe extern "win64" fn __stdio_common_vfwprintf(
         return -1;
     }
     // SAFETY: the caller's NUL-terminated format.
-    let Some(text) = render_wide(&unsafe { wide_units(format) }, Args(args), options) else {
+    let Some(text) = render(&unsafe { wide_units(format) }, Args(args), true, options) else {
         invalid_parameter();
         return -1;
     };
-    let bytes: Vec<_> = text.iter().copied().map(narrow_byte).collect();
+    let bytes = narrow_bytes(&text);
     // SAFETY: as above.
     if unsafe { fwrite(bytes.as_ptr().cast(), 1, bytes.len(), file) } != bytes.len() {
         return -1;
@@ -930,7 +889,7 @@ fn copy_out(target: u64, chars: Chars, bytes: &[u8], wide_units: Option<&[u16]>,
     }
 }
 
-pub(crate) unsafe extern "win64" fn __stdio_common_vsscanf(
+pub unsafe extern "win64" fn __stdio_common_vsscanf(
     options: u64,
     buffer: *const c_char,
     count: usize,
@@ -952,7 +911,7 @@ pub(crate) unsafe extern "win64" fn __stdio_common_vsscanf(
     scan(input, None, &format, Args(args), false, options)
 }
 
-pub(crate) unsafe extern "win64" fn __stdio_common_vswscanf(
+pub unsafe extern "win64" fn __stdio_common_vswscanf(
     options: u64,
     buffer: *const u16,
     count: usize,

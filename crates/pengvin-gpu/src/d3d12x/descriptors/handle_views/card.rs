@@ -5,7 +5,7 @@ use super::seam::{Card, Gone, HandleViews};
 use crate::d3d12x::backend::d3d12_swizzle_to_vk;
 use crate::d3d12x::descriptors::ImageSlotWords;
 use crate::d3d12x::descriptors::indexed::IndexedDescriptors;
-use crate::d3d12x::host_textures::{HostTexture, PreparedView};
+use crate::d3d12x::host_textures::HostTexture;
 use crate::d3d12x::host_textures::send::ShowSeam;
 use crate::d3d12x::textures::{ImageViewKey, view_mapping};
 use crate::vk::context::VkContext;
@@ -28,24 +28,11 @@ impl Card for CardViews {
     type View = VkImageView;
 
     fn levels(&self, texture: &HostTexture) -> u32 {
-        texture.desc().mip_levels.max(1)
+        texture.image().desc.mip_levels.max(1)
     }
 
     fn make(&self, texture: &HostTexture, key: &ImageViewKey) -> Option<VkImageView> {
-        texture
-            .take_ready(key)
-            .map(|ready| ready.view)
-            .or_else(|| sampled_view(self.ctx, texture.image()?, key))
-    }
-
-    fn make_ready(&self, texture: &HostTexture, keys: &[ImageViewKey]) {
-        texture.make_ready(keys, |image, key| {
-            sampled_view(self.ctx, image, key).map(|view| PreparedView { view, words: None })
-        });
-    }
-
-    fn unused_ready(&self, texture: &HostTexture) -> Vec<VkImageView> {
-        texture.unused_ready().into_iter().map(|ready| ready.view).collect()
+        sampled_view(self.ctx, texture.image(), key)
     }
 
     fn placeholder(&self, key: &ImageViewKey) -> Option<VkImageView> {

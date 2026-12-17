@@ -65,7 +65,7 @@ impl Card for Numbered {
     type View = u64;
 
     fn levels(&self, texture: &HostTexture) -> u32 {
-        texture.desc().mip_levels
+        texture.image().desc.mip_levels
     }
 
     fn make(&self, _: &HostTexture, _: &ImageViewKey) -> Option<u64> {
@@ -167,6 +167,7 @@ impl Rig {
 
     fn with(shape: fn(&Range) -> Result<RangeShape, ShapeError>) -> Self {
         let ctx = VkContext::global().expect("VkContext::global");
+        eprintln!("streamed facade: adapter {}", ctx.device_name);
         let hosts = HostTextures::new(ctx, drop);
         let views = HandleViews::new(Numbered::default(), drop);
         let retiler = retiler(ctx);
@@ -275,6 +276,7 @@ fn a_mip_handle_is_handed_out_read_landed_shown_and_read_back_through_the_facade
     let s = f.stats();
     assert_eq!((s.released, s.refused[0]), (1, 1));
     assert_eq!(s.hosts.made, s.hosts.destroyed, "every texture let go");
+    eprintln!("streamed facade: {}", s.line());
 }
 
 #[test]
@@ -658,6 +660,7 @@ fn a_resource_object_at_a_loaded_handle_is_answered_with_its_title_memory() {
     assert_eq!(f.at_handle(loaded), AtHandle::Loaded { memory });
     let s = f.stats();
     assert_eq!(s.objects_at_loaded, 2);
+    assert!(s.line().contains(" objects_at_loaded=2 "));
     assert_eq!(s.premises, [0; 7]);
     assert_eq!(f.model().kind(loaded), Some(Kind::Loaded));
     f.release(loaded);
@@ -716,11 +719,14 @@ fn a_named_handle_released_and_handed_out_again_takes_the_kept_texture() {
     assert_eq!(s.hosts.made, made, "no texture made for it");
     assert_eq!(s.hosts.uploads, 1, "one upload: the first handle's");
     assert_eq!(s.reads_asked, 1);
+    assert!(s.line().contains(" kept_from_kept=1 "), "{}", s.line());
     f.release(h2);
+    eprintln!("streamed facade: {}", s.line());
 
     let off = Rig::new();
     let h = off.front.hand_out_named(&in_place(1), CONTENT);
     assert!(off.front.wants_reads(h));
     assert_eq!(off.front.stats().kept, None);
+    assert!(off.front.stats().line().contains(" kept=off "));
     off.front.release(h);
 }

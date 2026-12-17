@@ -1,7 +1,7 @@
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::{PAGE, Segment};
+use super::PAGE;
 
 const BLOCK: u64 = 1 << 16;
 const BLOCK_PAGES: usize = (BLOCK / PAGE) as usize;
@@ -21,112 +21,9 @@ struct Slot {
     holders: u32,
 }
 
-const LEAF_PAGES: u64 = u64::BITS as u64;
-const LEAF_BYTES: u64 = PAGE * LEAF_PAGES;
-
-struct Leaf {
-    slots: Box<[u32; LEAF_PAGES as usize]>,
-    // Only set bits own slots. A removed page can leave a stale slot number.
-    present: u64,
-}
-
-#[derive(Default)]
-struct Sent {
-    leaves: BTreeMap<u64, Leaf>,
-    // Keep unaligned addresses distinct from the aligned page containing them.
-    unaligned: BTreeMap<u64, u32>,
-    aligned_len: usize,
-}
-
-impl Sent {
-    fn get(&self, page: u64) -> Option<u32> {
-        if !page.is_multiple_of(PAGE) {
-            return self.unaligned.get(&page).copied();
-        }
-        let leaf = self.leaves.get(&(page / LEAF_BYTES))?;
-        let i = page % LEAF_BYTES / PAGE;
-        (leaf.present & (1 << i) != 0).then(|| leaf.slots[i as usize])
-    }
-
-    fn insert(&mut self, page: u64, slot: u32) -> Option<u32> {
-        if !page.is_multiple_of(PAGE) {
-            return self.unaligned.insert(page, slot);
-        }
-        let leaf = self
-            .leaves
-            .entry(page / LEAF_BYTES)
-            .or_insert_with(|| Leaf {
-                slots: Box::new([NONE; LEAF_PAGES as usize]),
-                present: 0,
-            });
-        let i = page % LEAF_BYTES / PAGE;
-        let old = std::mem::replace(&mut leaf.slots[i as usize], slot);
-        if leaf.present & (1 << i) != 0 {
-            return Some(old);
-        }
-        leaf.present |= 1 << i;
-        self.aligned_len += 1;
-        None
-    }
-
-    fn remove(&mut self, page: u64) -> Option<u32> {
-        if !page.is_multiple_of(PAGE) {
-            return self.unaligned.remove(&page);
-        }
-        let Entry::Occupied(mut entry) = self.leaves.entry(page / LEAF_BYTES) else {
-            return None;
-        };
-        let leaf = entry.get_mut();
-        let i = page % LEAF_BYTES / PAGE;
-        if leaf.present & (1 << i) == 0 {
-            return None;
-        }
-        let old = leaf.slots[i as usize];
-        leaf.present &= !(1 << i);
-        self.aligned_len -= 1;
-        if leaf.present == 0 {
-            entry.remove();
-        }
-        Some(old)
-    }
-
-    fn over(&self, at: u64, end: Option<u64>) -> impl Iterator<Item = u64> + '_ {
-        use std::ops::Bound::{Excluded, Included, Unbounded};
-
-        let limit = end.unwrap_or(u64::MAX);
-        let mut aligned = self
-            .leaves
-            .range(at / LEAF_BYTES..limit.div_ceil(LEAF_BYTES))
-            .flat_map(move |(&key, leaf)| {
-                let base = key * LEAF_BYTES;
-                let mut bits = leaf.present;
-                std::iter::from_fn(move || {
-                    if bits == 0 {
-                        return None;
-                    }
-                    let page = base + u64::from(bits.trailing_zeros()) * PAGE;
-                    bits &= bits - 1;
-                    Some(page)
-                })
-            })
-            .filter(move |&page| page >= at && page < limit)
-            .peekable();
-        let mut other = self
-            .unaligned
-            .range((Included(at), end.map_or(Unbounded, Excluded)))
-            .map(|(&page, _)| page)
-            .peekable();
-        std::iter::from_fn(move || match (aligned.peek(), other.peek()) {
-            (Some(a), Some(b)) if b < a => other.next(),
-            (Some(_), _) => aligned.next(),
-            _ => other.next(),
-        })
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Shadows {
-    sent: Sent,
+    sent: BTreeMap<u64, u32>,
     made: HashMap<(u64, u64), [u32; BLOCK_PAGES]>,
     chunks: Vec<Option<Box<[u8]>>>,
     spare: Option<usize>,
@@ -137,9 +34,10 @@ pub(super) struct Shadows {
     zeros: usize,
 }
 
-pub(super) fn zero(bytes: &[u8]) -> bool {
-    let (words, rest) = bytes.as_chunks::<8>();
-    words.iter().all(|&word| u64::from_ne_bytes(word) == 0) && rest.iter().all(|&b| b == 0)
+fn zero(bytes: &[u8]) -> bool {
+    bytes
+        .chunks(64)
+        .all(|part| part.iter().fold(0, |any, &byte| any | byte) == 0)
 }
 
 fn place(pool: u64, offset: u64) -> ((u64, u64), usize) {
@@ -148,11 +46,11 @@ fn place(pool: u64, offset: u64) -> ((u64, u64), usize) {
 
 impl Shadows {
     pub fn contains(&self, page: u64) -> bool {
-        self.slot(page).is_some()
+        self.sent.contains_key(&page)
     }
 
     pub fn get(&self, page: u64) -> Option<&[u8]> {
-        self.slot(page).map(|slot| self.bytes(slot))
+        self.sent.get(&page).map(|&slot| self.bytes(slot))
     }
 
     fn bytes(&self, slot: u32) -> &[u8] {
@@ -174,75 +72,35 @@ impl Shadows {
         &mut chunk[at..at + PAGE as usize]
     }
 
-    pub fn insert_zero(&mut self, page: u64) {
-        match self.sent.insert(page, ZERO) {
-            Some(ZERO) => {}
-            was => {
-                self.zeros += 1;
-                if let Some(was) = was {
-                    self.let_go(was);
-                }
-            }
-        }
-    }
-
-    fn exclusive(&self, slot: u32, shows: (u64, u64)) -> bool {
-        if slot == ZERO {
-            return false;
-        }
-        let held = self.slots[slot as usize];
-        held.holders == 1 && (held.pool, held.offset) == shows
-    }
-
-    pub fn patch(&mut self, page: u64, shows: (u64, u64), segments: &[Segment], staged: &[u8]) {
-        if let &[(0, PAGE, from)] = segments {
-            self.insert(page, shows, &staged[from..from + PAGE as usize]);
-            return;
-        }
-        let apply = |bytes: &mut [u8]| {
-            for &(start, end, from) in segments {
-                let len = (end - start) as usize;
-                bytes[start as usize..end as usize].copy_from_slice(&staged[from..from + len]);
-            }
-        };
-        let was = self.slot(page);
-        let (block, k) = place(shows.0, shows.1);
-        if let Some(slot) = was
-            && self.exclusive(slot, shows)
-            && self.made.get(&block).is_some_and(|made| made[k] == slot)
-        {
-            apply(self.bytes_mut(slot));
-            if zero(self.bytes(slot)) {
-                self.insert_zero(page);
-            }
-            return;
-        }
-
-        // Rebuild split first uploads, shared or ZERO slots and moved views. If another
-        // slot is current at made[k], insert can share it when the two copies converge.
-        let mut bytes = [0; PAGE as usize];
-        if let Some(slot) = was.filter(|&slot| slot != ZERO) {
-            bytes.copy_from_slice(self.bytes(slot));
-        }
-        apply(&mut bytes);
-        self.insert(page, shows, &bytes);
-    }
-
     pub fn insert(&mut self, page: u64, (pool, offset): (u64, u64), bytes: &[u8]) {
         if zero(bytes) {
-            self.insert_zero(page);
+            match self.sent.insert(page, ZERO) {
+                Some(ZERO) => {}
+                was => {
+                    self.zeros += 1;
+                    if let Some(was) = was {
+                        self.let_go(was);
+                    }
+                }
+            }
             return;
         }
         let (block, k) = place(pool, offset);
         let made = self.made.get(&block).map_or(NONE, |made| made[k]);
-        let was = self.slot(page);
+        let was = self.sent.get(&page).copied();
         let slot = if made != NONE
             && self.slots[made as usize].offset == offset
             && self.bytes(made) == bytes
         {
             self.slots[made as usize].holders += 1;
             made
-        } else if let Some(was) = was.filter(|&slot| self.exclusive(slot, (pool, offset))) {
+        } else if let Some(was) = was.filter(|&was| {
+            if was == ZERO {
+                return false;
+            }
+            let held = self.slots[was as usize];
+            held.holders == 1 && (held.pool, held.offset) == (pool, offset)
+        }) {
             self.bytes_mut(was).copy_from_slice(bytes);
             self.made.entry(block).or_insert([NONE; BLOCK_PAGES])[k] = was;
             return;
@@ -257,18 +115,18 @@ impl Shadows {
     }
 
     pub fn remove(&mut self, page: u64) {
-        if let Some(was) = self.sent.remove(page) {
+        if let Some(was) = self.sent.remove(&page) {
             self.let_go(was);
         }
     }
 
     pub fn slot(&self, page: u64) -> Option<u32> {
-        self.sent.get(page)
+        self.sent.get(&page).copied()
     }
 
     /// Caller must pair each returned slot with [`Self::let_go`].
     pub fn hold(&mut self, page: u64) -> Option<u32> {
-        let slot = self.slot(page)?;
+        let slot = *self.sent.get(&page)?;
         self.share(slot);
         Some(slot)
     }
@@ -361,11 +219,11 @@ impl Shadows {
     }
 
     pub fn over(&self, at: u64, end: u64) -> impl Iterator<Item = u64> + '_ {
-        self.sent.over(at, Some(end))
+        self.sent.range(at..end).map(|(&page, _)| page)
     }
 
     pub fn len(&self) -> usize {
-        self.sent.aligned_len + self.sent.unaligned.len()
+        self.sent.len()
     }
 
     pub fn zeros(&self) -> u64 {
@@ -383,7 +241,7 @@ impl Shadows {
 
     pub fn runs(&self) -> Vec<(u64, u64)> {
         let mut runs: Vec<(u64, u64)> = Vec::new();
-        for page in self.sent.over(0, None) {
+        for &page in self.sent.keys() {
             match runs.last_mut() {
                 Some(last) if last.1 == page => last.1 += PAGE,
                 _ => runs.push((page, page + PAGE)),
@@ -516,34 +374,20 @@ mod tests {
         assert_eq!(shadows.made.len(), 1);
         shadows.remove(A);
         assert!(shadows.made.is_empty());
-        assert!(shadows.sent.leaves.is_empty());
     }
 
     #[test]
     fn runs_join_pages_that_touch() {
         let mut shadows = Shadows::default();
-        let a = A - PAGE;
-        for at in [a, A, A + 2 * PAGE] {
-            shadows.insert(at, (1, at - a), &page(1));
+        for at in [A, A + PAGE, A + 3 * PAGE] {
+            shadows.insert(at, (1, at - A), &page(1));
         }
         assert_eq!(
             shadows.runs(),
-            vec![(a, A + PAGE), (A + 2 * PAGE, A + 3 * PAGE)]
+            vec![(A, A + 2 * PAGE), (A + 3 * PAGE, A + 4 * PAGE)]
         );
-        shadows.insert(A + 1, (2, 0), &ZEROS);
-        assert_eq!(
-            shadows.over(a + 1, A + 2 * PAGE).collect::<Vec<_>>(),
-            [A, A + 1]
-        );
-        shadows.remove(A);
-        let last = u64::MAX - PAGE + 1;
-        shadows.insert(last, (3, 0), &ZEROS);
-        assert_eq!(
-            shadows.over(A, u64::MAX).collect::<Vec<_>>(),
-            [A + 1, A + 2 * PAGE, last]
-        );
-        shadows.insert(A, (4, 0), &ZEROS);
-        assert_eq!(shadows.get(A), Some(&page(0)[..]));
+        let over: Vec<u64> = shadows.over(A + PAGE, A + 4 * PAGE).collect();
+        assert_eq!(over, vec![A + PAGE, A + 3 * PAGE]);
     }
 
     #[test]
@@ -556,7 +400,7 @@ mod tests {
         shadows.insert(B, (1, 0), &page(3));
         assert_eq!((shadows.len(), shadows.held()), (2, PAGE));
         assert_eq!(shadows.get(A), Some(&page(3)[..]));
-        assert_eq!(shadows.slot(A).unwrap(), shadows.slot(B).unwrap());
+        assert_eq!(shadows.sent[&A], shadows.sent[&B]);
         shadows.insert(C, (1, 0), &page(3));
         assert_eq!((shadows.len(), shadows.held()), (3, PAGE));
     }
@@ -622,14 +466,10 @@ mod tests {
     fn a_page_alone_on_its_copy_sent_zeros_frees_the_slot_for_the_next_copy() {
         let mut shadows = Shadows::default();
         shadows.insert(A, (1, 0), &page(7));
-        let slot = shadows.slot(A).unwrap();
+        let slot = shadows.sent[&A];
         shadows.insert(A, (1, 0), &page(0));
         shadows.insert(B, (2, 0), &page(9));
-        assert_eq!(
-            shadows.slot(B).unwrap(),
-            slot,
-            "the freed slot is taken again"
-        );
+        assert_eq!(shadows.sent[&B], slot, "the freed slot is taken again");
         assert_eq!(shadows.get(B), Some(&page(9)[..]));
         assert_eq!(shadows.get(A), Some(&page(0)[..]));
     }

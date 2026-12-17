@@ -177,6 +177,7 @@ const CW_CURSOR: u32 = 1 << 14;
 const GC_FOREGROUND: u32 = 1 << 2;
 pub(crate) const MOD1_MASK: u16 = 1 << 3;
 pub(crate) const KEYCODE_RETURN: u8 = 36;
+const NET_WM_STATE_TOGGLE: u32 = 2;
 const BUTTON_1: u16 = 1 << 8;
 const BUTTON_2: u16 = 1 << 9;
 const BUTTON_3: u16 = 1 << 10;
@@ -316,7 +317,6 @@ struct Xcb {
     poly_fill_rectangle:
         unsafe extern "C" fn(*mut c_void, u32, u32, u32, *const Rectangle) -> Cookie,
     free_gc: unsafe extern "C" fn(*mut c_void, u32) -> Cookie,
-    destroy_window: unsafe extern "C" fn(*mut c_void, u32) -> Cookie,
     create_cursor: unsafe extern "C" fn(
         *mut c_void,
         u32,
@@ -582,7 +582,6 @@ fn load() -> Result<Xcb, String> {
             create_gc: function(sym(c"xcb_create_gc")?),
             poly_fill_rectangle: function(sym(c"xcb_poly_fill_rectangle")?),
             free_gc: function(sym(c"xcb_free_gc")?),
-            destroy_window: function(sym(c"xcb_destroy_window")?),
             create_cursor: function(sym(c"xcb_create_cursor")?),
         })
     }
@@ -870,45 +869,6 @@ impl Display {
         })
     }
 
-    /// A window never mapped, for `f` to ask a Vulkan surface of it what it offers; gone once `f` returns.
-    pub fn with_bare_window<R>(&self, f: impl FnOnce(u32) -> R) -> Result<R, String> {
-        let xcb = self.xcb;
-        let c = self.connection;
-        // SAFETY: requests on a live connection; no value list is read with a mask of 0.
-        let window = unsafe {
-            let window = (xcb.generate_id)(c);
-            let cookie = (xcb.create_window_checked)(
-                c,
-                0,
-                window,
-                self.root,
-                0,
-                0,
-                1,
-                1,
-                0,
-                WINDOW_CLASS_INPUT_OUTPUT,
-                self.root_visual,
-                0,
-                std::ptr::null(),
-            );
-            let error = (xcb.request_check)(c, cookie);
-            if !error.is_null() {
-                let code = (*error)[1];
-                libc::free(error.cast());
-                return Err(format!("the X server refused the probe window (error {code})"));
-            }
-            window
-        };
-        let result = f(window);
-        // SAFETY: `window` was made above and nothing else holds it once `f` has returned.
-        unsafe {
-            (xcb.destroy_window)(c, window);
-            (xcb.flush)(c);
-        }
-        Ok(result)
-    }
-
     pub fn create_window(
         &self,
         width: u16,
@@ -1073,6 +1033,10 @@ impl Display {
             (self.xcb.send_event)(self.connection, 0, window, 0, (&raw const event).cast());
             (self.xcb.flush)(self.connection);
         }
+    }
+
+    pub fn toggle_fullscreen(&self, window: u32) {
+        self.send_fullscreen_state(window, NET_WM_STATE_TOGGLE);
     }
 
     pub fn set_fullscreen(&self, window: u32, fullscreen: bool) {

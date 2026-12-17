@@ -1,6 +1,10 @@
-//! AMD Anti-Lag 2 (`VK_AMD_anti_lag`), chosen by `display.frame_start = "anti_lag"`. The extension is enabled whenever
-//! the card offers it, so the menu switches Anti-Lag 2 on and off while the title runs.
+//! AMD Anti-Lag 2 (`VK_AMD_anti_lag`) behind the `dev.anti_lag` setting, default off: the extension is not even
+//! enabled without it. RADV sleeps inside the INPUT update until its deadline (`radv_anti_lag.c`), so the call
+//! runs on the title's frame thread before the frame begins. The only lock of ours held across it is the one that
+//! orders origin waits (`begin`); RADV locks its own state.
+//! The PRESENT update only turns RADV's pacer on (26.3.1 reads nothing else from it).
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::context::VkContext;
@@ -11,112 +15,51 @@ use super::ffi::{
     VkAntiLagPresentationInfoAMD,
 };
 
-/// Whether the card offers Anti-Lag 2 (`VK_AMD_anti_lag`): enabled then, chosen or not.
-pub(crate) fn offered() -> bool {
-    device().is_some()
+pub(crate) fn asked() -> bool {
+    crate::settings::settings().anti_lag
 }
 
-fn device() -> Option<&'static VkContext> {
-    let ctx = crate::d3d12x::backend::initialized()?.ctx;
-    (ctx.extensions.anti_lag && ctx.dev.anti_lag_update_amd.is_some()).then_some(ctx)
-}
-
-/// The device, while Anti-Lag 2 holds the title's frame beginnings.
 fn ctx() -> Option<&'static VkContext> {
-    (crate::pacing::frame_start_running() == crate::settings::FrameStart::AntiLag)
-        .then(device)
-        .flatten()
-}
-
-/// Whether PengVIn's title-frame GPU pacer is currently active (fast atomic check for submit paths).
-#[inline]
-pub(crate) fn pacer_active() -> bool {
-    super::frame_pacer::is_active()
-}
-
-/// Whether RADV's native pacer was last turned on by an update of ours.
-static RADV_PACING: AtomicBool = AtomicBool::new(false);
-
-fn turn_off_radv(ctx: &VkContext, reason: &'static str) {
-    if !RADV_PACING.swap(false, Ordering::AcqRel) {
-        return;
+    if !asked() {
+        return None;
     }
-    let Some(update) = ctx.dev.anti_lag_update_amd else {
-        return;
-    };
-    let data = VkAntiLagDataAMD {
-        sType: VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD,
-        pNext: std::ptr::null(),
-        mode: VK_ANTI_LAG_MODE_OFF_AMD,
-        maxFPS: 0,
-        pPresentationInfo: std::ptr::null(),
-    };
-    // SAFETY: the device is live for the process, `data` outlives the call, and RADV locks its own state.
-    unsafe { update(ctx.device, &data) };
-    tracing::info!("{reason}");
+    let ctx = crate::d3d12x::backend::initialized()?.ctx;
+    ctx.extensions.anti_lag.then_some(ctx)
 }
 
-/// The title's frames no longer begin by Anti-Lag 2: both RADV's pacer and the title-frame GPU pacer are turned off.
-pub(crate) fn leave() {
-    super::frame_pacer::disable();
-    if let Some(ctx) = device() {
-        turn_off_radv(ctx, "AMD Anti-Lag 2 off (display.frame_start)");
-    }
-}
-
-fn generating() -> bool {
-    super::framegen::holds_queue() || super::dlssg::generating()
-}
-
-/// The title's frame `frame` is about to begin: waits here to the Anti-Lag 2 deadline.
-/// Returns `true` if paced by Anti-Lag 2 (RADV native or title-frame GPU pacer), `false` if unavailable
-/// so the caller can fall back to `PresentTimed`.
-pub(crate) fn input(frame: u64) -> bool {
-    let Some(ctx) = ctx() else {
-        return false;
-    };
-    if generating() {
-        turn_off_radv(
-            ctx,
-            "AMD Anti-Lag 2: handing off from RADV pacer to title-frame GPU pacer (frame generation active)",
-        );
-        return super::frame_pacer::input(ctx, crate::pacing::policy().interval());
-    }
-    super::frame_pacer::disable();
-    update_radv(ctx, VK_ANTI_LAG_STAGE_INPUT_AMD, frame);
-    true
+/// Begins the title's frame with `next`, which hands out its index. With Anti-Lag on, RADV first waits here to
+/// its deadline with that same index; origin waits that overlap take their index and INPUT one at a time.
+pub(crate) fn begin(next: impl FnOnce() -> u64) -> u64 {
+    let Some(ctx) = ctx() else { return next() };
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // `next` is the frame count's only writer, so under `ONE` it gives the index sent here.
+    update(
+        ctx,
+        VK_ANTI_LAG_STAGE_INPUT_AMD,
+        crate::frame::current() + 1,
+    );
+    next()
 }
 
 /// Right before `vkQueuePresentKHR` of the frame current at PresentX, with the index its INPUT carried.
 pub(crate) fn present(frame: u64) {
-    let Some(ctx) = ctx() else {
-        return;
-    };
-    if generating() {
-        turn_off_radv(
-            ctx,
-            "AMD Anti-Lag 2: handing off from RADV pacer to title-frame GPU pacer (frame generation active)",
-        );
-        return;
-    }
-    super::frame_pacer::disable();
-    update_radv(ctx, VK_ANTI_LAG_STAGE_PRESENT_AMD, frame);
-}
-
-/// Right after the title frame's presentation (including FSR FG / DLSS-G graphics submits) has been submitted.
-pub(crate) fn present_done() {
-    if !super::frame_pacer::is_active() {
-        return;
-    }
     if let Some(ctx) = ctx() {
-        super::frame_pacer::end_frame(ctx);
+        update(ctx, VK_ANTI_LAG_STAGE_PRESENT_AMD, frame);
     }
 }
 
-fn update_radv(ctx: &VkContext, stage: u32, frame: u64) {
+fn update(ctx: &VkContext, stage: u32, frame: u64) {
     let Some(update) = ctx.dev.anti_lag_update_amd else {
         return;
     };
+    static OFF: AtomicBool = AtomicBool::new(false);
+    // AMD's frame generation presents through its own swapchain, which RADV's pacer cannot see. Once it gives
+    // up, PengVIn's swapchain presents again and the next update turns Anti-Lag back on.
+    let generating = super::framegen::holds_queue();
+    if generating && OFF.swap(true, Ordering::Relaxed) {
+        return;
+    }
     let info = VkAntiLagPresentationInfoAMD {
         sType: VK_STRUCTURE_TYPE_ANTI_LAG_PRESENTATION_INFO_AMD,
         pNext: std::ptr::null_mut(),
@@ -126,46 +69,21 @@ fn update_radv(ctx: &VkContext, stage: u32, frame: u64) {
     let data = VkAntiLagDataAMD {
         sType: VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD,
         pNext: std::ptr::null(),
-        mode: VK_ANTI_LAG_MODE_ON_AMD,
-        maxFPS: max_fps(crate::pacing::policy().interval()),
-        pPresentationInfo: &info,
+        mode: if generating {
+            VK_ANTI_LAG_MODE_OFF_AMD
+        } else {
+            VK_ANTI_LAG_MODE_ON_AMD
+        },
+        // No cap from the driver: the frame interval in `frame.rs` stays the only one.
+        maxFPS: 0,
+        pPresentationInfo: if generating { std::ptr::null() } else { &info },
     };
     // SAFETY: the device is live for the process, `data` and `info` outlive the call, and RADV locks its own state.
     unsafe { update(ctx.device, &data) };
-    if !RADV_PACING.swap(true, Ordering::AcqRel) {
-        tracing::info!("AMD Anti-Lag 2 on (display.frame_start)");
-    }
-}
-
-/// Anti-Lag 2's cap for a frame interval of `interval` nanoseconds: its rate to the nearest whole frame a second, 0
-/// (no cap) for none.
-fn max_fps(interval: u64) -> u32 {
-    if interval == 0 {
-        return 0;
-    }
-    ((2_000_000_000 + interval) / (2 * interval)).clamp(1, u64::from(u32::MAX)) as u32
-}
-
-#[cfg(test)]
-mod tests {
-    use super::max_fps;
-
-    #[test]
-    fn the_cap_is_the_frame_interval_s_rate_to_the_nearest_whole_frame_a_second() {
-        // (case, interval in nanoseconds, maxFPS)
-        let cases = [
-            (
-                "the title's 30 Hz, rounded up to 33,333,334 ns",
-                33_333_334,
-                30,
-            ),
-            ("a 33.333 ms setting", 33_333_000, 30),
-            ("40 a second", 25_000_000, 40),
-            ("7 ms, 142.9 a second", 7_000_000, 143),
-            ("no interval: no cap", 0, 0),
-        ];
-        for (case, interval, want) in cases {
-            assert_eq!(max_fps(interval), want, "{case}");
-        }
+    static FIRST: AtomicBool = AtomicBool::new(false);
+    if generating {
+        tracing::warn!("AMD Anti-Lag 2 off: frame generation presents through AMD's swapchain");
+    } else if !FIRST.swap(true, Ordering::Relaxed) {
+        tracing::info!("AMD Anti-Lag 2 on (dev.anti_lag)");
     }
 }

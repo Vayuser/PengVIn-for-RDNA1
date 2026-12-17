@@ -1,4 +1,3 @@
-use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use pengvin_probe::Mutex;
@@ -9,10 +8,6 @@ use crate::um::{ORIGINS, Origin};
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
-const SMALL_GTT_THRESHOLD: u64 = 16 * 1024 * MIB;
-const GTT_MIN_FREE_BYTES: u64 = 3072 * MIB;
-const GTT_MIN_FREE_SMALL_GTT_BYTES: u64 = 4096 * MIB;
-const GTT_HIGH_WATER_BYTES: u64 = 12288 * MIB;
 const HEAP_DEVICE_LOCAL: u32 = 1;
 /// Physical VRAM headroom kept before pool expansion. Unified with the Vulkan heap
 /// budget in `vk::host::reserve_for` (`clamp(budget/16, 256 MiB, 1 GiB)`; the legacy
@@ -28,23 +23,6 @@ pub(crate) struct BudgetSample {
     pub gtt_used: u64,
     pub gtt_total: u64,
     pub evicted_vram: u64,
-}
-
-impl BudgetSample {
-    pub(crate) fn vram_low(self) -> bool {
-        self.vram_total.saturating_sub(self.vram_used) < vram_reserve_bytes(self.vram_total)
-    }
-
-    pub(crate) fn gtt_deficit(self) -> u64 {
-        if self.gtt_total == 0 {
-            return 0;
-        }
-        let small = self.gtt_total <= SMALL_GTT_THRESHOLD;
-        let reserve = if small { GTT_MIN_FREE_SMALL_GTT_BYTES } else { GTT_MIN_FREE_BYTES };
-        let high = if small { self.gtt_total.saturating_sub(reserve) } else { GTT_HIGH_WATER_BYTES };
-        reserve.saturating_sub(self.gtt_total.saturating_sub(self.gtt_used))
-            .max(self.gtt_used.saturating_sub(high))
-    }
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -351,7 +329,7 @@ pub(crate) fn margin(total: u64) -> u64 {
     (total / 16).max(1 << 30)
 }
 
-pub(crate) fn mb(bytes: u64) -> u64 {
+fn mb(bytes: u64) -> u64 {
     bytes / MIB
 }
 
@@ -429,12 +407,7 @@ pub(crate) fn start() -> std::io::Result<impl Drop> {
 fn sample(when: &str) {
     // memory snapshots release their locks before querying the physical device.
     // the accounts take no compile permits, pipeline cache locks or submission locks.
-    if cfg!(feature = "diagnostics") || pengvin_probe::ON {
-        tell(when);
-    } else {
-        let (_, _, _, card, _) = kernel_now();
-        told_apart(when, card);
-    }
+    tell(when);
     crate::d3d12x::textures::liveness::tell(when);
     crate::vk::feed::tell(when);
 }
@@ -480,188 +453,15 @@ pub(crate) fn heap_usage() -> Option<(u64, u64)> {
     Some((host_card, host_ram))
 }
 
-/// This process's VRAM use relative to the driver's budget for the device-local heaps
-/// (`VK_EXT_memory_budget`). It is a "near the limit" gate, not the card-wide resident figure the
-/// kernel counter gives on amdgpu. `None` when the extension or the live backend is absent.
-pub fn device_memory_percent() -> Option<f64> {
-    let vk = crate::d3d12x::backend::initialized()?;
-    let props = &vk.ctx.memory_properties;
-    let (budgets, usages) = vk.ctx.heap_budgets()?;
-    let (mut budget, mut used) = (0u64, 0u64);
-    for heap in 0..props.memoryHeapCount {
-        if props.memoryHeaps[heap as usize].flags & HEAP_DEVICE_LOCAL == 0 {
-            continue;
-        }
-        let heap = heap as usize;
-        budget = budget.checked_add(*budgets.get(heap)?)?;
-        used = used.checked_add(*usages.get(heap)?)?;
-    }
-    (budget > 0).then_some(100.0 * used as f64 / budget as f64)
-}
-
-/// The PCI vendor ID of the selected physical device, for host probes that need it without a
-/// vendor-specific sysfs tree (a proprietary NVIDIA driver publishes no `drm-pdev` fdinfo).
-pub fn device_vendor_id() -> Option<u32> {
-    Some(crate::d3d12x::backend::initialized()?.ctx.vendor_id)
-}
-
-/// The PCI slot of the selected physical device, in the kernel's `0000:03:00.0` form. Host probes
-/// can compare it with a card's `drm-pdev` and skip a stale card: a hybrid host may keep the
-/// display iGPU in fdinfo while the title runs on a discrete GPU whose `/dev/nvidia*` nodes carry
-/// no `drm-pdev` at all.
-pub fn device_pci_pdev() -> Option<String> {
-    opened_pdev().map(str::to_owned)
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct Cpu {
-    pub process_percent: f32,
-    pub threads: Vec<CpuThread>,
-    pub window_ns: u64,
-}
-
-/// One of the busiest threads: what names it, its role and its share of one CPU over the window.
-#[derive(Clone, Default)]
-pub(crate) struct CpuThread {
-    pub tid: u32,
-    /// The title's own description, or the host's name; empty when only the role and tid say which.
-    pub name: String,
-    pub class: &'static str,
-    pub percent: f32,
-}
-
-/// The title's description, else the host's registration; a title thread it named nothing stays empty.
-fn thread_name(
-    description: Option<String>,
-    class: Option<pengvin_linux::thread::Class>,
-    registered: Option<&str>,
-    comm: &str,
-) -> String {
-    if let Some(description) = description {
-        return description;
-    }
-    if matches!(class, Some(pengvin_linux::thread::Class::Title { .. })) {
-        return String::new();
-    }
-    registered.filter(|name| !name.is_empty()).unwrap_or(comm).to_owned()
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct CpuTicks {
-    used: u64,
-    started: u64,
-}
-
-fn cpu_ticks(stat: &str) -> Option<(&str, CpuTicks)> {
-    let (_, named) = stat.split_once('(')?;
-    let (name, tail) = named.rsplit_once(')')?;
-    let mut fields = tail.split_ascii_whitespace();
-    let user = fields.nth(11)?.parse::<u64>().ok()?;
-    let system = fields.next()?.parse::<u64>().ok()?;
-    let started = fields.nth(6)?.parse().ok()?;
-    Some((name, CpuTicks { used: user.checked_add(system)?, started }))
-}
-
-struct CpuSample {
-    at: Instant,
-    process: CpuTicks,
-    threads: HashMap<u32, CpuTicks>,
-}
-
-#[derive(Default)]
-pub(crate) struct CpuSampler {
-    samples: VecDeque<CpuSample>,
-}
-
-impl CpuSampler {
-    pub(crate) fn read(&mut self) -> Option<Cpu> {
-        static HZ: OnceLock<i64> = OnceLock::new();
-        let hz = *HZ.get_or_init(|| unsafe { libc::sysconf(libc::_SC_CLK_TCK) });
-        if hz <= 0 {
-            return None;
-        }
-        let at = Instant::now();
-        let process_stat = std::fs::read("/proc/self/stat").ok()?;
-        let (_, process) = cpu_ticks(&String::from_utf8_lossy(&process_stat))?;
-        let mut threads = HashMap::new();
-        let mut names = HashMap::new();
-        for entry in std::fs::read_dir("/proc/self/task").ok()?.flatten() {
-            let Some(tid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else {
-                continue;
-            };
-            let Ok(stat) = std::fs::read(entry.path().join("stat")) else {
-                continue;
-            };
-            let text = String::from_utf8_lossy(&stat);
-            let Some((name, ticks)) = cpu_ticks(&text) else {
-                continue;
-            };
-            threads.insert(tid, ticks);
-            names.insert(tid, name.to_owned());
-        }
-
-        const WINDOW: Duration = Duration::from_secs(1);
-        while self.samples.get(1).is_some_and(|sample| at.duration_since(sample.at) >= WINDOW) {
-            self.samples.pop_front();
-        }
-        self.samples.push_back(CpuSample { at, process, threads });
-        let oldest = self.samples.front()?;
-        let latest = self.samples.back()?;
-        let elapsed = at.duration_since(oldest.at);
-        if elapsed < WINDOW {
-            return None;
-        }
-        let percent = |before: CpuTicks, after: CpuTicks| {
-            (before.started == after.started)
-                .then(|| after.used.checked_sub(before.used))
-                .flatten()
-                .map(|ticks| (100.0 * ticks as f64 / hz as f64 / elapsed.as_secs_f64()) as f32)
-        };
-        let process_percent = percent(oldest.process, process)?;
-        let mut hot: Vec<_> = latest.threads.iter().filter_map(|(&tid, &ticks)| {
-            let used = percent(*oldest.threads.get(&tid)?, ticks)?;
-            (used > 0.0).then_some((tid, used))
-        }).collect();
-        hot.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let threads = hot.into_iter().take(3).map(|(tid, used)| {
-            let info = pengvin_linux::thread::info(tid);
-            let class = info.as_ref().map(|info| info.class);
-            let name = thread_name(
-                pengvin_win32::thread::description_for_tid(tid),
-                class,
-                info.as_ref().map(|info| info.name()),
-                &names.remove(&tid).unwrap_or_default(),
-            );
-            CpuThread { tid, name, class: class.map_or("-", |class| class.name()), percent: used }
-        }).collect();
-        Some(Cpu { process_percent, threads, window_ns: elapsed.as_nanos() as u64 })
-    }
-}
-
-fn kernel_now() -> (Process, bool, usize, Device, f64) {
+pub(crate) fn tell(when: &str) {
     let read_start = std::time::Instant::now();
     let (kernel, fds_rescanned, fds_read) = process_timed();
+    let rss = process_rss();
     let card = kernel.pdev.as_deref().and_then(device).unwrap_or_default();
     if card.vram_total > 0 {
         publish_budget_sample(card, kernel.evicted_vram.unwrap_or(0), kernel.pdev.as_deref());
     }
-    (kernel, fds_rescanned, fds_read, card, read_start.elapsed().as_secs_f64() * 1000.0)
-}
-
-fn told_apart(when: &str, card: Device) {
-    crate::vk::memory::tell(when);
-    if let Some(line) = crate::um::virtual_alloc_changed() {
-        tracing::info!("{line}");
-    }
-    if let Some(tell) = XMEM_TELLER.get() {
-        tell(when);
-    }
-    near_cap(card);
-}
-
-pub(crate) fn tell(when: &str) {
-    let (kernel, fds_rescanned, fds_read, card, kernel_read_ms) = kernel_now();
-    let rss = process_rss();
+    let kernel_read_ms = read_start.elapsed().as_secs_f64() * 1000.0;
     let accounts = crate::um::accounts();
     let of = |o: Origin| accounts[ORIGINS.iter().position(|&x| x == o).unwrap_or(0)];
     let (title, pages, resources, images, ours) =
@@ -674,8 +474,7 @@ pub(crate) fn tell(when: &str) {
     let pools_ram_paged_in_driver_heap =
         accounts.iter().map(|a| a.ram_paged_in_driver_heap).sum::<u64>();
     // -1 in the line: the driver's usage is unknown (see `heap_usage`).
-    let heap = heap_usage();
-    let driver = heap.map(|(host_card, host_ram)| {
+    let driver = heap_usage().map(|(host_card, host_ram)| {
         driver_memory(
             host_card,
             host_ram,
@@ -696,9 +495,7 @@ pub(crate) fn tell(when: &str) {
             (Owner::TitleResources, resources.card, resources.ram),
             (Owner::Images, images.card, images.ram),
             (Owner::Ours, ours.card, ours.ram),
-            (Owner::Driver, driver.as_ref().map_or(0, |d| d.card_other), driver.as_ref().map_or(0, |d| d.ram_own)),
-            (Owner::ImageAllocations, blocks.card_used, blocks.host_used),
-            (Owner::ImageReserve, blocks.card_bytes.saturating_sub(blocks.card_used), blocks.host_bytes.saturating_sub(blocks.host_used)),
+            (Owner::Driver, driver.as_ref().map_or(0, |d| d.card_other), driver.as_ref().map_or(0, |d| d.ram_other)),
         ];
         for (owner, card, ram) in held {
             pengvin_probe::emit!(Held { place: Place::Vram, owner, bytes: card });
@@ -707,6 +504,8 @@ pub(crate) fn tell(when: &str) {
     }
     let unowned = crate::d3d12x::textures::unowned();
     let by_level = crate::vk::image::paged_counts();
+    let zero = crate::vk::image::zero_counts();
+    let small = crate::vk::image::small_image_sums();
     let hidden = crate::d3d12x::textures::hidden_under_images();
     tracing::info!(
         when,
@@ -739,12 +538,18 @@ pub(crate) fn tell(when: &str) {
         image_pages_mb = mb(blocks.pages_bytes),
         images_in_pages_mb = mb(blocks.pages_used),
         image_page_addresses_mb = mb(blocks.space_used),
+        images_held_by_level = by_level[0],
         images_held_whole_for_writes = crate::d3d12x::textures::made_whole(),
         image_layouts_unknown = by_level[1],
         images_with_pages_hidden_under_them = hidden[0],
         images_asked_to_let_levels_go = hidden[1],
+        image_levels_let_go = by_level[2],
+        image_levels_without_memory = by_level[3],
         image_page_mappings_failed = by_level[4],
         image_pages_kept_after_failed_mappings_mb = mb(by_level[5]),
+        image_levels_shown_mb = mb(zero[0]),
+        image_levels_zeroed_when_shown_mb = mb(zero[1]),
+        image_levels_zeroed_when_let_go_mb = mb(zero[2]),
         image_pools_zeroed_when_new_mb = mb(crate::vk::memory::grown_zeroed()),
         images_unowned = unowned.images,
         images_unowned_mb = mb(unowned.bytes),
@@ -765,39 +570,31 @@ pub(crate) fn tell(when: &str) {
         command_pools = pools,
         command_buffers = buffers,
         command_buffers_freed = freed,
+        small_images_whole = small.whole[0],
+        small_images_whole_layout_kib = small.whole[1] >> 10,
+        small_images_whole_driver_kib = small.whole[2] >> 10,
+        small_images_whole_taken_kib = small.whole[3] >> 10,
+        small_images_whole_in_4k_steps_kib = small.whole[4] >> 10,
+        small_images_whole_layout_fell_back_to_driver = small.whole[5],
+        small_images_paged = small.paged[0],
+        small_images_paged_layout_kib = small.paged[1] >> 10,
+        small_images_paged_driver_kib = small.paged[2] >> 10,
+        small_images_paged_reserved_kib = small.paged[3] >> 10,
+        small_images_paged_in_4k_steps_kib = small.paged[4] >> 10,
+        small_images_paged_layout_fell_back_to_driver = small.paged[5],
+        small_images_paged_held_kib = small.paged_held >> 10,
+        twin_images_taken_kib = small.twins_taken >> 10,
         outside_reaches = crate::um::outside_reaches(),
         "card memory: the kernel's numbers for this process and the card, then ours by kind (card as we placed it)"
     );
-    if pengvin_probe::ON {
-        let zero = crate::vk::image::zero_counts();
-        let small = crate::vk::image::small_image_sums();
-        tracing::info!(
-            when,
-            images_held_by_level = by_level[0],
-            image_levels_let_go = by_level[2],
-            image_levels_without_memory = by_level[3],
-            image_levels_shown_mb = mb(zero[0]),
-            image_levels_zeroed_when_shown_mb = mb(zero[1]),
-            image_levels_zeroed_when_let_go_mb = mb(zero[2]),
-            small_images_whole = small.whole[0],
-            small_images_whole_layout_kib = small.whole[1] >> 10,
-            small_images_whole_driver_kib = small.whole[2] >> 10,
-            small_images_whole_taken_kib = small.whole[3] >> 10,
-            small_images_whole_in_4k_steps_kib = small.whole[4] >> 10,
-            small_images_whole_layout_fell_back_to_driver = small.whole[5],
-            small_images_paged = small.paged[0],
-            small_images_paged_layout_kib = small.paged[1] >> 10,
-            small_images_paged_driver_kib = small.paged[2] >> 10,
-            small_images_paged_reserved_kib = small.paged[3] >> 10,
-            small_images_paged_in_4k_steps_kib = small.paged[4] >> 10,
-            small_images_paged_layout_fell_back_to_driver = small.paged[5],
-            small_images_paged_held_kib = small.paged_held >> 10,
-            twin_images_taken_kib = small.twins_taken >> 10,
-            "card memory: image levels and small images, as the profiling build counts them"
-        );
+    crate::vk::memory::tell(when);
+    if let Some(line) = crate::um::virtual_alloc_changed() {
+        tracing::info!("{line}");
     }
-    crate::footprint::tell(when, heap.map(|(card, _)| card));
-    told_apart(when, card);
+    if let Some(tell) = XMEM_TELLER.get() {
+        tell(when);
+    }
+    near_cap(card);
 }
 
 fn near_cap(card: Device) {
@@ -814,48 +611,5 @@ fn near_cap(card: Device) {
             cap_mb = mb(card.gtt_total),
             "card memory: the kernel's RAM side for the card is near its cap; at the cap command submissions fail (\"Not enough memory for command submission\")"
         );
-    }
-}
-
-#[cfg(test)]
-mod cpu_tests {
-    use super::*;
-
-    #[test]
-    fn proc_stat_counts_only_user_and_system_ticks_after_the_last_parenthesis() {
-        let stat = "82 (present (clock) worker) R 1 2 3 4 5 6 7 8 9 10 101 19 800 700 16 17 18 19 975 21";
-        assert_eq!(
-            cpu_ticks(stat),
-            Some(("present (clock) worker", CpuTicks { used: 120, started: 975 }))
-        );
-        assert_eq!(cpu_ticks("82 (incomplete) R 1"), None);
-    }
-
-    #[test]
-    fn a_title_thread_the_title_named_shows_that_name_instead_of_its_placeholder() {
-        use pengvin_linux::thread::Class;
-        let title = Some(Class::Title { priority: 0 });
-        assert_eq!(thread_name(None, title, Some("title thread"), "title thread"), "");
-        assert_eq!(
-            thread_name(Some("frame submit".into()), title, Some("title thread"), "title thread"),
-            "frame submit"
-        );
-    }
-
-    #[test]
-    fn a_host_thread_keeps_its_registration_name_and_an_unregistered_one_its_comm() {
-        use pengvin_linux::thread::Class;
-        let present = Some(Class::Present);
-        assert_eq!(thread_name(None, present, Some("present (clock)"), "comm"), "present (clock)");
-        assert_eq!(thread_name(None, None, None, "amdgpu_cs"), "amdgpu_cs");
-    }
-
-    #[test]
-    fn vm_rss_is_the_sum_of_the_resident_parts_the_hud_reports() {
-        let status = "VmRSS:\t  2048 kB\nRssAnon:\t 1024 kB\nRssFile:\t 768 kB\nRssShmem:\t 256 kB\n";
-        let rss = parse_status_rss(status);
-        assert_eq!(rss.total, Some(2 << 20));
-        let parts = rss.anon.unwrap() + rss.file.unwrap() + rss.shmem.unwrap();
-        assert_eq!(rss.total, Some(parts));
     }
 }

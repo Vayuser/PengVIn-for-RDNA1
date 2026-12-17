@@ -2,7 +2,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed},
 };
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use pengvin_probe::{Condvar, Mutex};
 
 pub mod pieces;
@@ -15,7 +15,6 @@ pub use staged::Staged;
 pub use staging::Stats as StagingStats;
 
 use crate::d3d12x::streamed_textures::{Op, Streamed};
-use crate::d3d12x::textures::ImageViewKey;
 use crate::vk::VkError;
 use crate::vk::context::VkContext;
 use crate::vk::ffi::*;
@@ -99,7 +98,6 @@ pub struct HostTextures {
     retire: Box<dyn Fn(Retiring) + Send + Sync>,
     title_lanes: bool,
     counts: [AtomicU64; COUNTS],
-    ids: AtomicU64,
     shows: Mutex<()>,
     show_moved: Condvar,
     next_show: AtomicU64,
@@ -134,10 +132,9 @@ pub struct Counts {
     pub texture_bytes: u64,
     pub retiring_bytes: u64,
     pub staged_live_bytes: u64,
-    pub refused: u64,
 }
 
-const COUNTS: usize = 20;
+const COUNTS: usize = 19;
 const MADE: usize = 0;
 const DESTROYED: usize = 1;
 const UPLOADS_STAGED: usize = 2;
@@ -157,7 +154,6 @@ const UNSHOWN: usize = 15;
 const TEXTURE_BYTES: usize = 16;
 const RETIRING_BYTES: usize = 17;
 const STAGED_LIVE_BYTES: usize = 18;
-const REFUSED: usize = 19;
 
 struct Placed {
     image: NativeImage,
@@ -177,20 +173,6 @@ pub struct HostTexture {
     inited: AtomicBool,
     shown: AtomicU8,
     unwritten: AtomicU8,
-    ready: Mutex<Ready>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct PreparedView {
-    pub view: VkImageView,
-    pub words: Option<[u32; 8]>,
-}
-
-#[derive(Default)]
-struct Ready {
-    views: Vec<(ImageViewKey, PreparedView)>,
-    begun: bool,
-    closed: bool,
 }
 
 const WRITTEN: u8 = 0;
@@ -249,7 +231,6 @@ impl HostTextures {
             retire,
             title_lanes,
             counts: std::array::from_fn(|_| AtomicU64::new(0)),
-            ids: AtomicU64::new(0),
             shows: Mutex::new(()),
             show_moved: Condvar::new(),
             next_show: AtomicU64::new(0),
@@ -370,22 +351,39 @@ impl HostTextures {
                 full.mip_levels
             ))
         })?;
-        let info = dxgi_format_info(desc.dxgi_format).ok_or_else(|| {
-            VkError::InvalidArgument(format!("unsupported DXGI format {}", desc.dxgi_format))
-        })?;
-        if !writes_staged(&info) {
-            return Err(neither(&desc));
+        let neither = || {
+            VkError::Unsupported(format!(
+                "DXGI format {} ({}): the retiler writes it neither itself nor through a staging \
+                 image",
+                desc.dxgi_format,
+                if desc.image_type == VK_IMAGE_TYPE_3D {
+                    "a volume"
+                } else {
+                    "2D"
+                },
+            ))
+        };
+        if dxgi_format_info(desc.dxgi_format).is_some_and(|info| !writes_staged(&info)) {
+            return Err(neither());
         }
         let (mut image, heap_image) = NativeImage::create_in_heap(self.ctx, desc, &self.heap)?;
+        if !writes_directly(&image) && !writes_staged(&image.format_info) {
+            let why = neither();
+            image.image = VK_NULL_HANDLE;
+            drop(image);
+            self.heap.destroy(heap_image);
+            return Err(why);
+        }
+        let id = self.counts[MADE].fetch_add(1, Relaxed);
+        self.count(TEXTURE_BYTES, heap_image.requirements.size);
         Ok(Arc::new(HostTexture {
             owner: Arc::downgrade(self),
             placed: Some(Placed { image, heap_image }),
             first,
-            id: self.ids.fetch_add(1, Relaxed),
+            id,
             inited: AtomicBool::new(false),
             shown: AtomicU8::new(Shown::No as u8),
             unwritten: AtomicU8::new(WRITTEN),
-            ready: Mutex::new(Ready::default()),
         }))
     }
 
@@ -475,7 +473,6 @@ impl HostTextures {
             texture_bytes: c(TEXTURE_BYTES),
             retiring_bytes: c(RETIRING_BYTES),
             staged_live_bytes: c(STAGED_LIVE_BYTES),
-            refused: c(REFUSED),
         }
     }
 
@@ -523,18 +520,6 @@ impl HostTextures {
     }
 }
 
-fn neither(desc: &NativeImageDesc) -> VkError {
-    VkError::Unsupported(format!(
-        "DXGI format {} ({}): the retiler writes it neither itself nor through a staging image",
-        desc.dxgi_format,
-        if desc.image_type == VK_IMAGE_TYPE_3D {
-            "a volume"
-        } else {
-            "2D"
-        },
-    ))
-}
-
 fn shifted(full: &NativeImageDesc, first: u32) -> Option<NativeImageDesc> {
     let levels = full.mip_levels.max(1);
     (first < levels).then(|| NativeImageDesc {
@@ -551,19 +536,12 @@ fn shifted(full: &NativeImageDesc, first: u32) -> Option<NativeImageDesc> {
 }
 
 impl HostTexture {
-    pub fn image(&self) -> Option<&NativeImage> {
-        self.placed
-            .get_or_init(|| self.owner.place(self.desc))
+    pub fn image(&self) -> &NativeImage {
+        &self
+            .placed
             .as_ref()
-            .map(|placed| &placed.image)
-    }
-
-    pub fn placed(&self) -> bool {
-        self.placed.get().is_some()
-    }
-
-    pub fn desc(&self) -> &NativeImageDesc {
-        &self.desc
+            .expect("a texture's image until its drop")
+            .image
     }
 
     pub fn first(&self) -> u32 {
@@ -576,8 +554,7 @@ impl HostTexture {
 
     pub fn bytes(&self) -> u64 {
         self.placed
-            .get()
-            .and_then(Option::as_ref)
+            .as_ref()
             .map_or(0, |p| p.heap_image.requirements.size)
     }
 
@@ -626,55 +603,6 @@ impl HostTexture {
         let _ = self
             .unwritten
             .compare_exchange(RECORDED_UNWRITTEN, WRITTEN, Relaxed, Relaxed);
-    }
-
-    fn ready(&self) -> pengvin_probe::MutexGuard<'_, Ready> {
-        self.ready.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub(crate) fn make_ready(
-        &self,
-        keys: &[ImageViewKey],
-        make: impl Fn(&NativeImage, &ImageViewKey) -> Option<PreparedView>,
-    ) {
-        if keys.is_empty() {
-            return;
-        }
-        {
-            let mut ready = self.ready();
-            if ready.begun || ready.closed {
-                return;
-            }
-            ready.begun = true;
-            ready.views.reserve_exact(keys.len());
-        }
-        let Some(image) = self.image() else {
-            return;
-        };
-        for key in keys {
-            let Some(view) = make(image, key) else {
-                continue;
-            };
-            let mut ready = self.ready();
-            if ready.closed {
-                drop(ready);
-                self.owner.destroy_view(view.view);
-                return;
-            }
-            ready.views.push((*key, view));
-        }
-    }
-
-    pub(crate) fn take_ready(&self, key: &ImageViewKey) -> Option<PreparedView> {
-        let mut ready = self.ready();
-        let at = ready.views.iter().position(|(k, _)| k == key)?;
-        Some(ready.views.swap_remove(at).1)
-    }
-
-    pub(crate) fn unused_ready(&self) -> Vec<PreparedView> {
-        let mut ready = self.ready();
-        ready.closed = true;
-        std::mem::take(&mut ready.views).into_iter().map(|(_, view)| view).collect()
     }
 }
 

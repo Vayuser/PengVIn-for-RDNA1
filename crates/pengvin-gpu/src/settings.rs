@@ -22,33 +22,10 @@ pub struct Settings {
     pub world_draws: Option<DrawRange>,
     pub card_detail: CardDetail,
     pub deep: Deep,
-    pub dlss: crate::external::dlss::Dlss,
-    pub xefg: Option<crate::vk::dlssg::xefg::Asked>,
-    pub dlssg: Option<crate::vk::dlssg::Asked>,
-    pub frame_start: FrameStart,
+    pub anti_lag: bool,
     /// `dev.targets_on_card`: render targets and depth in card-only memory (see [`TargetsOnCard`]).
     pub targets_on_card: TargetsOnCard,
     pub discard: Discard,
-    /// `dev.marks`: per-call GPU breadcrumbs (`VK_AMD_buffer_marker`) and hung-call sampler.
-    pub marks: bool,
-    /// `dev.mip_bias`: levels added to the LOD bias of every sampler the title makes in its heaps.
-    pub mip_bias: MipBias,
-}
-
-/// `display.frame_start`: what holds the beginning of the title's frames, at its pace wait, so that a frame begins as
-/// late as it can and still make its present ([`crate::pacing`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FrameStart {
-    /// A frame begins when the title begins it.
-    Off,
-    /// Present-timed: held to its present's deadline less the work learned from the frames before, so that it is ready
-    /// right at its present (the design is Hufflez's runtime's).
-    PresentTimed,
-    /// AMD Anti-Lag 2 (`VK_AMD_anti_lag`): RADV decides how long the frame waits, by how long the card takes.
-    /// Where the device does not offer it, present-timed.
-    #[default]
-    AntiLag,
 }
 
 /// Where the images of render targets and depth buffers live: on GFX12 the card compresses colour and depth only
@@ -156,7 +133,6 @@ impl<'de> serde::Deserialize<'de> for DiscardPoison {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Deep {
-    pub bare_every: u32,
     pub every: u32,
     pub slow_ms: u32,
 }
@@ -172,12 +148,6 @@ pub enum CardDetail {
 pengvin_core::choices!(CardDetail {
     CardDetail::Passes => "Passes",
     CardDetail::Draws => "Draws",
-});
-
-pengvin_core::choices!(FrameStart {
-    FrameStart::Off => "Off",
-    FrameStart::PresentTimed => "Present-Timed",
-    FrameStart::AntiLag => "AMD Anti-Lag 2",
 });
 
 pengvin_core::choices!(TargetsOnCard {
@@ -207,13 +177,6 @@ pub struct Hdr {
 }
 
 pengvin_core::bounded!(
-    /// Mip levels added to the title's own LOD bias; negative picks finer levels (sharper, more shimmer).
-    pub struct MipBias(f32) = 0.0,
-    levels if (-3.0..=1.0).contains(&levels),
-    "levels from -3.0 to 1.0"
-);
-
-pengvin_core::bounded!(
     pub struct KeptMb(u64) = 0,
     megabytes if megabytes <= 1 << 20,
     "megabytes up to 1048576 (a terabyte)"
@@ -235,14 +198,9 @@ impl Settings {
             world_draws: None,
             card_detail: CardDetail::default(),
             deep: Deep::default(),
-            dlss: crate::external::dlss::Dlss::Off,
-            xefg: None,
-            dlssg: None,
-            frame_start: FrameStart::default(),
+            anti_lag: false,
             targets_on_card: TargetsOnCard::default(),
             discard: Discard::default(),
-            marks: false,
-            mip_bias: MipBias::default(),
         }
     }
 }

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use pengvin_shader::gfx10::exec::{Program, Wave};
 use pengvin_shader::harness::asm::{Arg, Mods, assemble, program};
-use pengvin_shader::harness::instructions::{End, Model, Outcome, Row, Runs, Start, Values, check, check_dot2_f32, check_half_to_int, check_mix_inline, check_modifiers, check_packed_inline, check_sdwa, rows};
+use pengvin_shader::harness::instructions::{End, Model, Outcome, Row, Runs, Start, Values, check, check_mix_inline, check_modifiers, check_sdwa, rows};
 use pengvin_shader::harness::{Layout, Mode, PUSH_BUDGET, PUSH_DWORDS, PUSH_HIGH, PUSH_IN, PUSH_LOW, PUSH_OUT, PUSH_TRASH, Record};
 use pengvin_shader::spirv::Wave64;
 use pengvin_shader::{ShaderOptions, ShaderStage, Target, translate_gfx10_to_spirv};
@@ -139,10 +139,6 @@ impl Card {
             let on_card = compiled.uses_raw_desc;
             let lanes = crate::vk::host::wave_lanes(wave64, target.wave64);
             let module = self.spirv_in.clone().unwrap_or(compiled.words);
-            let module = match self.native {
-                Some(name) => named(&module, name),
-                None => module,
-            };
             let pipe_key = (self.native, module, lanes);
             let pipeline = if let Some(&cached) = self.pipelines.get(&pipe_key) {
                 cached
@@ -151,9 +147,7 @@ impl Card {
                     unsafe { std::env::set_var("ACO_NATIVE_VALU", name.replace("_nc_", "_")) };
                 }
                 let built = self.runner.pipeline_with(&pipe_key.1, wave64, &target, self.flags);
-                if self.native.is_some() {
-                    unsafe { std::env::remove_var("ACO_NATIVE_VALU") };
-                }
+                unsafe { std::env::remove_var("ACO_NATIVE_VALU") };
                 let pipeline = built
                     .map_err(|e| format!("[{}] no pipeline: {e}", describe_target(&target)))?;
                 self.pipelines.insert(pipe_key, pipeline);
@@ -241,27 +235,6 @@ impl Runs for Card {
     }
 }
 
-/// The module with an `OpModuleProcessed` naming the card's own instruction that stands in for its
-/// `v_fma_f32`. Every row's stand-in translates to the same words, and the driver keys its caches on
-/// them: without the name the first row's pipeline came back for every later row, and for a
-/// translated `v_fma_f32` built after them, unless the cache was off before the device was made.
-fn named(module: &[u32], name: &str) -> Vec<u32> {
-    // Capability, Extension, ExtInstImport, MemoryModel, EntryPoint, ExecutionMode(Id) and the debug
-    // instructions before it: OpModuleProcessed is the last of the debug section.
-    const BEFORE: [u32; 14] = [17, 10, 11, 14, 15, 16, 331, 7, 4, 3, 2, 5, 6, 330];
-    let mut at = 5;
-    while at < module.len() && BEFORE.contains(&(module[at] & 0xffff)) {
-        at += (module[at] >> 16).max(1) as usize;
-    }
-    let mut text = format!("ACO_NATIVE_VALU={name}").into_bytes();
-    text.resize(text.len() / 4 * 4 + 4, 0);
-    let mut words = module[..at].to_vec();
-    words.push((1 + text.len() as u32 / 4) << 16 | 330);
-    words.extend(text.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
-    words.extend_from_slice(&module[at..]);
-    words
-}
-
 fn card() -> Card {
     let ctx = VkContext::global().expect("Vulkan");
     let host_info = ctx.host();
@@ -324,35 +297,6 @@ fn failed(outcomes: Vec<Outcome>) -> Vec<String> {
 }
 
 #[test]
-fn a_native_stand_in_is_a_valid_module_of_its_own_per_instruction() {
-    let code = program(&[assemble("v_fma_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::V(2), Arg::V(3)], Mods::default()).unwrap()]);
-    let options = ShaderOptions {
-        stage: ShaderStage::Compute,
-        wave64: true,
-        vgprs: 16,
-        workgroup_size: [64, 1, 1],
-        harness: Some(Mode { trace: false, block: None, loads: None }),
-        strip_custom_ext_for_validation: true,
-        ..ShaderOptions::default()
-    };
-    let words = translate_gfx10_to_spirv(&code, &options).unwrap().words;
-    let (not, and) = (named(&words, "v_not_b32"), named(&words, "v_and_b32"));
-    assert!(not != and && not != words && and != words, "each instruction's module is its own");
-    for module in [&not, &and] {
-        let mut child = std::process::Command::new("spirv-val")
-            .args(["--target-env", "vulkan1.3", "-"])
-            .stdin(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn spirv-val (install spirv-tools)");
-        let bytes: Vec<u8> = module.iter().flat_map(|w| w.to_le_bytes()).collect();
-        std::io::Write::write_all(&mut child.stdin.take().unwrap(), &bytes).unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "spirv-val: {}", String::from_utf8_lossy(&out.stderr));
-    }
-}
-
-#[test]
 #[ignore = "hardware: AMD RDNA compute with 32- and 64-lane subgroups"]
 fn the_translation_follows_the_models_on_the_card() {
     let only = std::env::var("INSTRUCTIONS").ok();
@@ -411,27 +355,6 @@ fn modifiers_follow_the_interpreter_on_the_card() {
 }
 
 #[test]
-#[ignore = "hardware: Vulkan compute with supported wave targets"]
-fn packed_16_bit_operands_follow_the_interpreter_on_the_card() {
-    let only = std::env::var("INSTRUCTIONS").ok();
-    let which = |name: &str| only.as_deref().is_none_or(|o| name.contains(o));
-    let mut card = card();
-    let mut all_failures = Vec::new();
-    for target in require_targets(&card) {
-        card.set_target(target);
-        let mut outcomes = check_packed_inline(&mut card, &which, only.is_some());
-        outcomes.extend(check_half_to_int(&mut card, &which, only.is_some()));
-        outcomes.extend(check_dot2_f32(&mut card, &which));
-        assert!(!outcomes.is_empty(), "no packed instruction matches {only:?}");
-        let failed = failed(outcomes);
-        if !failed.is_empty() {
-            all_failures.push(format!("[{}] {} forms differ:\n{}", describe_target(&target), failed.len(), failed.join("\n")));
-        }
-    }
-    assert!(all_failures.is_empty(), "{}", all_failures.join("\n\n"));
-}
-
-#[test]
 #[ignore = "hardware: AMD RDNA compute with 32- and 64-lane subgroups"]
 fn mixed_fma_inline_constants_follow_the_interpreter_on_the_card() {
     let only = std::env::var("INSTRUCTIONS").ok();
@@ -449,8 +372,9 @@ fn mixed_fma_inline_constants_follow_the_interpreter_on_the_card() {
 }
 
 #[test]
-#[ignore = "hardware: AMD card whose driver has ACO_NATIVE_VALU"]
+#[ignore = "hardware: AMD card whose driver has ACO_NATIVE_VALU, with its shader cache off"]
 fn the_models_follow_the_cards_own_instructions() {
+    unsafe { std::env::set_var("RADV_DEBUG", "nocache") };
     let only = std::env::var("INSTRUCTIONS").ok();
     let mut card = card();
     let mut all = Vec::new();

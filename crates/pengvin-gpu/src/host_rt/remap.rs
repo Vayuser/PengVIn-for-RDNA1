@@ -1,11 +1,10 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::d3d12x::sync;
 use crate::host_rt::gone::Holds;
 use crate::host_rt::kernels::{REMAP_ROW_LEFT, RemapStats};
 use crate::host_rt::pool::{OwnedAs, RemapTableBuf, hash_remap_rows, remap_row};
-use crate::host_rt::{range_contains, take_range};
+use crate::host_rt::range_contains;
 use crate::vk::ffi::VkCommandBuffer;
 
 pub(crate) trait Structure: Clone {
@@ -82,33 +81,14 @@ impl Given {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct Readers {
-    points: sync::Points,
-    unclocked: bool,
-}
-
-impl Readers {
-    fn sent(&mut self, lane: usize, point: u64) {
-        if point == 0 {
-            self.unclocked = true;
-        } else {
-            self.points[lane] = self.points[lane].max(point);
-        }
-    }
-
-    fn passed(&self, mut reached: impl FnMut(usize) -> u64) -> bool {
-        self.points.iter().enumerate().all(|(lane, &point)| point == 0 || reached(lane) >= point)
-    }
-}
-
 struct Entry<S, T> {
     tlas_va: u64,
     cmd: VkCommandBuffer,
     turn: u64,
+    step: usize,
     table: T,
     resolved: Arc<Vec<S>>,
-    readers: Readers,
+    at: Option<(usize, u64)>,
     recorded: u64,
     filled: u64,
     given: u64,
@@ -178,25 +158,24 @@ impl<S: Structure> FillCache<S> {
 
     fn fill<T: Table>(
         &mut self,
-        visible: &BTreeMap<u64, S>,
-        left: &BTreeMap<u64, S>,
+        visible: &HashMap<u64, S>,
+        left: &HashMap<u64, S>,
         unplaced: &mut u64,
         table: &T,
     ) -> Arc<Vec<S>> {
+        let resolved = match &self.snapshot {
+            Some(snap) => Arc::clone(snap),
+            None => {
+                let snap = Arc::new(visible.values().cloned().collect::<Vec<S>>());
+                self.snapshot = Some(Arc::clone(&snap));
+                snap
+            }
+        };
         let cap = table.cap();
         if !self.valid || self.cap != cap {
             self.slots.clear();
             self.slots.resize(cap as usize, [0u64; 2]);
-            let mut snapshot = self.snapshot.is_none().then(|| Vec::with_capacity(visible.len()));
-            self.unplaced = hash_remap_rows(&mut self.slots, visible.iter().map(|(&va, s)| {
-                if let Some(rows) = &mut snapshot {
-                    rows.push(s.clone());
-                }
-                (va, s.bda())
-            }));
-            if let Some(rows) = snapshot {
-                self.snapshot = Some(Arc::new(rows));
-            }
+            self.unplaced = hash_remap_rows(&mut self.slots, visible.iter().map(|(&va, s)| (va, s.bda())));
             for (&va, s) in left {
                 if visible.get(&va).is_some_and(|v| v.same_as(s)) {
                     self.mark(va);
@@ -207,15 +186,15 @@ impl<S: Structure> FillCache<S> {
         }
         table.write(&self.slots);
         *unplaced += self.unplaced as u64;
-        Arc::clone(self.snapshot.as_ref().expect("a valid remap has a snapshot"))
+        resolved
     }
 }
 
 /// A table is filled at submission with BLASes submitted before it and those recorded earlier in its own submission.
 pub(crate) struct Ledger<S, T> {
     pending: Vec<Entry<S, T>>,
-    visible: BTreeMap<u64, S>,
-    left: BTreeMap<u64, S>,
+    visible: HashMap<u64, S>,
+    left: HashMap<u64, S>,
     recorded: HashMap<VkCommandBuffer, Recording<S, T>>,
     unplaced: u64,
     dead: Vec<S>,
@@ -229,8 +208,8 @@ impl<S, T> Default for Ledger<S, T> {
     fn default() -> Self {
         Self {
             pending: Vec::new(),
-            visible: BTreeMap::new(),
-            left: BTreeMap::new(),
+            visible: HashMap::new(),
+            left: HashMap::new(),
             recorded: HashMap::new(),
             unplaced: 0,
             dead: Vec::new(),
@@ -242,7 +221,7 @@ impl<S, T> Default for Ledger<S, T> {
     }
 }
 
-fn ended<S: Structure>(left: &mut BTreeMap<u64, S>, va: u64, old: &S, dead: &mut Vec<S>) {
+fn ended<S: Structure>(left: &mut HashMap<u64, S>, va: u64, old: &S, dead: &mut Vec<S>) {
     if left.get(&va).is_some_and(|s| s.same_as(old)) {
         dead.extend(left.remove(&va));
     }
@@ -291,13 +270,26 @@ impl<S: Structure, T: Table> Ledger<S, T> {
     }
 
     pub(crate) fn freed(&mut self, start: u64, len: u64) -> u64 {
-        let gone = take_range(&mut self.visible, start, len);
-        if !gone.is_empty() {
+        let dead = &mut self.dead;
+        let before = self.visible.len();
+        self.visible.retain(|&va, s| {
+            let keep = !range_contains(start, len, va);
+            if !keep {
+                dead.push(s.clone());
+            }
+            keep
+        });
+        if self.visible.len() != before {
             self.cache.invalidate(&mut self.dead_snapshots);
         }
-        self.dead.extend(gone.into_iter().map(|(_, s)| s));
         if !self.left.is_empty() {
-            self.dead.extend(take_range(&mut self.left, start, len).into_iter().map(|(_, s)| s));
+            self.left.retain(|&va, s| {
+                let keep = !range_contains(start, len, va);
+                if !keep {
+                    dead.push(s.clone());
+                }
+                keep
+            });
         }
         for r in self.recorded.values_mut() {
             r.steps.retain(|step| !matches!(step, Step::Built(va, _) if range_contains(start, len, *va)));
@@ -319,14 +311,6 @@ impl<S: Structure, T: Table> Ledger<S, T> {
         self.visible.len()
     }
 
-    pub(super) fn previous_tlas(&self, cmd: VkCommandBuffer, turn: u64) -> Option<&T> {
-        let r = self.recorded.get(&cmd)?;
-        match r.steps.last()? {
-            Step::Tlas(_, table, _) if turn != 0 && r.turn == turn => Some(table),
-            _ => None,
-        }
-    }
-
     /// Called once nothing in the build's recording can fail; the table is filled at submission and holds what it resolves until it ran.
     pub(crate) fn tlas(&mut self, cmd: VkCommandBuffer, turn: u64, tlas_va: u64, table: T) {
         let recorded = self.tick();
@@ -338,9 +322,10 @@ impl<S: Structure, T: Table> Ledger<S, T> {
             tlas_va,
             cmd,
             turn,
+            step: 0,
             table,
             resolved,
-            readers: Readers::default(),
+            at: None,
             recorded,
             filled: recorded,
             given: recorded,
@@ -380,15 +365,13 @@ impl<S: Structure, T: Table> Ledger<S, T> {
 
     pub(crate) fn submitting(&mut self, lane: usize, cmds: &[VkCommandBuffer], point: u64, card: &impl Card) {
         let Self { pending, visible, left, recorded, unplaced, dead, dead_snapshots, read, cache, clock } = self;
-        let mut readers = Readers::default();
-        readers.sent(lane, point);
+        let at = (point != 0).then_some((lane, point));
         for &cmd in cmds {
             let Some(r) = recorded.get(&cmd) else { continue };
             if card.current(cmd) != r.turn {
                 continue;
             }
-            let mut running = None;
-            for step in &r.steps {
+            for (k, step) in r.steps.iter().enumerate() {
                 match step {
                     Step::Built(va, s) => {
                         if visible.get(va).is_some_and(|old| old.same_as(s)) {
@@ -408,12 +391,11 @@ impl<S: Structure, T: Table> Ledger<S, T> {
                         dead.extend(left.remove(va));
                     }
                     Step::Tlas(tlas_va, table, at_recording) => {
-                        match pending.iter_mut().find(|e| e.recorded == *at_recording) {
+                        let same = |e: &&mut Entry<S, T>| e.cmd == cmd && e.turn == r.turn && e.step == k;
+                        match pending.iter_mut().find(same) {
                             // Sent again while the card may still read the table: it stays as
                             // it is, and this execution counts into the same tail, read after it.
-                            Some(e) if *running.get_or_insert_with(|| {
-                                e.readers.unclocked || !e.readers.passed(|l| card.reached(l))
-                            }) => e.readers.sent(lane, point),
+                            Some(e) if e.at.is_some_and(|(l, p)| card.reached(l) < p) => e.at = at,
                             Some(e) => {
                                 // The last execution finished and was not collected yet: its
                                 // tail is read now, before the fill zeroes it.
@@ -421,7 +403,7 @@ impl<S: Structure, T: Table> Ledger<S, T> {
                                 let resolved = cache.fill(visible, left, unplaced, table);
                                 let old = std::mem::replace(&mut e.resolved, resolved);
                                 dead_snapshots.push(old);
-                                e.readers = readers;
+                                e.at = at;
                                 *clock += 1;
                                 e.filled = *clock;
                                 (e.given, e.waited_us, e.held) = Given::at_fill(r.given, card);
@@ -433,9 +415,10 @@ impl<S: Structure, T: Table> Ledger<S, T> {
                                     tlas_va: *tlas_va,
                                     cmd,
                                     turn: r.turn,
+                                    step: k,
                                     table: table.clone(),
                                     resolved: cache.fill(visible, left, unplaced, table),
-                                    readers,
+                                    at,
                                     recorded: *at_recording,
                                     filled: *clock,
                                     given,
@@ -465,21 +448,32 @@ impl<S: Structure, T: Table> Ledger<S, T> {
         self.dead.clear();
         self.dead_snapshots.clear();
         self.recorded.retain(|&cmd, r| card.current(cmd) == r.turn);
-        let mut stood = [None; sync::LANES];
-        let mut reached = |lane: usize| *stood[lane].get_or_insert_with(|| card.reached(lane));
+        let mut stood: Vec<(usize, u64)> = Vec::new();
+        let mut reached = |lane: usize| match stood.iter().find(|(l, _)| *l == lane) {
+            Some(&(_, v)) => v,
+            None => {
+                let v = card.reached(lane);
+                stood.push((lane, v));
+                v
+            }
+        };
         let mut read = std::mem::take(&mut self.read);
         let mut tables = Vec::new();
-        let finished = self.pending.extract_if(.., |e| {
-            if e.turn == 0 {
-                e.table.alone()
+        let mut i = 0;
+        while i < self.pending.len() {
+            let e = &self.pending[i];
+            let done = match (e.turn, e.at) {
+                (0, _) => e.table.alone(),
+                (_, Some((lane, point))) => reached(lane) >= point,
+                (_, None) => card.current(e.cmd) != e.turn,
+            };
+            if done {
+                let e = self.pending.remove(i);
+                read.push(e.tail());
+                tables.push(e.table);
             } else {
-                e.readers.passed(&mut reached)
-                    && (!e.readers.unclocked || (card.current(e.cmd) != e.turn && e.table.alone()))
+                i += 1;
             }
-        });
-        for e in finished {
-            read.push(e.tail());
-            tables.push(e.table);
         }
         (read, tables)
     }

@@ -1,133 +1,123 @@
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use pengvin_probe::Mutex;
 
-use super::pipeline::CodeBlob;
+use pengvin_shader::gfx10::exec::Program;
 use pengvin_shader::native::HwStage;
 
-pub(super) enum Shaders {
+#[derive(Clone)]
+pub(crate) enum Shaders {
     Compute(Arc<super::pipeline::CompactCompute>),
     Graphics(super::pipeline::GraphicsPrograms),
 }
 
-pub(super) struct Offsets {
-    pub id: u64,
-    pub words: Box<[u32]>,
-}
-
-#[derive(Default)]
-pub(super) struct Tables {
-    queued: AtomicBool,
-    slots: OnceLock<Box<[(u8, Offsets)]>>,
-}
-
-impl Tables {
-    pub(super) fn get(self: &Arc<Self>, user: u8, shaders: impl FnOnce() -> Shaders) -> Option<&Offsets> {
-        if let Some(slots) = self.slots.get() {
-            return slots.iter().find_map(|(sgpr, offsets)| (*sgpr == user).then_some(offsets));
-        }
-        if !self.queued.load(Ordering::Relaxed) && !self.queued.swap(true, Ordering::Relaxed) {
-            let tables = Arc::clone(self);
-            let shaders = shaders();
-            crate::d3d12x::compiler::submit_later(move || {
-                let _ = tables.slots.set(fixed(&shaders));
-            });
-        }
-        None
+pub(crate) fn key(shaders: &Shaders) -> usize {
+    match shaders {
+        Shaders::Compute(program) => Arc::as_ptr(program) as usize,
+        Shaders::Graphics(stages) => Arc::as_ptr(stages).cast::<u8>() as usize,
     }
 }
 
-fn scan(code: &[u8], wave64: bool, mut load: impl FnMut(u8, u32)) {
-    use pengvin_shader::gfx10::{Fields, NULL, Operand, decode};
-    let Ok(insts) = decode(code) else {
-        return;
-    };
-    let Some(last) = insts.iter().rposition(|i| i.name().is_some_and(|n| n.starts_with("s_load_dword"))) else {
-        return;
-    };
-    let mut origin: [Option<u8>; 128] = std::array::from_fn(|r| Some(r as u8));
-    for inst in &insts[..=last] {
-        let name = inst.name().unwrap_or("");
-        let fields = inst.fields(wave64);
-        if let Fields::Smem {
-            base: Operand::Scalar { code: base, .. },
-            data: Some(Operand::Scalar { dwords, .. }),
-            offset,
-            soffset: Operand::Scalar { code: NULL, .. },
-            ..
-        } = fields
-            && name.starts_with("s_load_dword")
-            && (0..0x1_0000).contains(&offset)
-            && let Some(user) = origin.get(base as usize).copied().flatten()
-        {
-            let offset = offset as u32;
-            for slot in ((offset & !31)..offset + 4 * u32::from(dwords)).step_by(32) {
-                load(user, slot);
-            }
-        }
-        let (dst, carry) = match fields {
-            Fields::Sop { dst: Some(Operand::Scalar { code: to, .. }), src, .. } if name == "s_mov_b32" => {
-                let from = match src.first() {
-                    Some(Operand::Scalar { code, .. }) => origin.get(*code as usize).copied().flatten(),
+pub(crate) struct Cold;
+
+pub(crate) fn table_slots_parsed(shaders: &Shaders, user: u8) -> Result<Option<Arc<Vec<u32>>>, Cold> {
+    if let Some(by) = parsed(key(shaders)) {
+        return Ok(by.get(&user).cloned());
+    }
+    static QUEUED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+    if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key(shaders)) {
+        let shaders = shaders.clone();
+        crate::d3d12x::compiler::submit_later(move || {
+            fixed(&shaders);
+        });
+    }
+    Err(Cold)
+}
+
+static FIXED: Mutex<Option<HashMap<usize, (Shaders, Arc<HashMap<u8, Arc<Vec<u32>>>>)>>> = Mutex::new(None);
+
+fn parsed(at: usize) -> Option<Arc<HashMap<u8, Arc<Vec<u32>>>>> {
+    FIXED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|slots| slots.get(&at)).map(|(_, made)| Arc::clone(made))
+}
+
+fn fixed(shaders: &Shaders) -> Arc<HashMap<u8, Arc<Vec<u32>>>> {
+    use pengvin_shader::gfx10::{Fields, NULL, Operand};
+    let at = key(shaders);
+    if let Some(made) = parsed(at) {
+        return made;
+    }
+    let new: Arc<HashMap<u8, Arc<Vec<u32>>>> = {
+        let codes: Vec<(std::borrow::Cow<'_, [u8]>, bool, u8)> = match shaders {
+            Shaders::Compute(program) => vec![(program.code.bytes(), program.wave64, 0)],
+            Shaders::Graphics(stages) => stages
+                .iter()
+                .filter_map(|(stage, code, opts)| match stage {
+                    HwStage::Ps => Some((code.bytes(), opts.wave64, 0)),
+                    HwStage::Ms => Some((code.bytes(), opts.wave64, if opts.ngg_es_verts != 0 { 8 } else { 0 })),
+                    _ => None,
+                })
+                .collect(),
+        };
+        let mut by: HashMap<u8, Vec<u32>> = HashMap::new();
+        for (code, wave64, first) in codes {
+            let Ok(program) = Program::new(&code, wave64) else {
+                continue;
+            };
+            let mut origin: [Option<u8>; 128] = std::array::from_fn(|r| Some(r as u8));
+            for (inst, fields) in program.insts.iter().zip(&program.fields) {
+                let name = inst.name().unwrap_or("");
+                if let Fields::Smem { base: Operand::Scalar { code: base, .. }, offset, soffset: Operand::Scalar { code: NULL, .. }, .. } = fields
+                    && name.starts_with("s_load_dword")
+                    && (0..0x1_0000).contains(offset)
+                    && let Some(user) = origin.get(*base as usize).copied().flatten().and_then(|r| r.checked_sub(first))
+                {
+                    let dwords = name.rsplit_once('x').and_then(|(_, n)| n.parse().ok()).unwrap_or(1u32);
+                    let offset = *offset as u32;
+                    by.entry(user).or_default().extend(((offset & !31)..offset + 4 * dwords).step_by(32));
+                }
+                let moved = match fields {
+                    Fields::Sop { dst: Some(Operand::Scalar { code: to, .. }), src, .. } if name == "s_mov_b32" => match src.first() {
+                        Some(Operand::Scalar { code: from, .. }) => Some((*to, origin.get(*from as usize).copied().flatten())),
+                        _ => None,
+                    },
                     _ => None,
                 };
-                if let Some(o) = origin.get_mut(to as usize) {
-                    *o = from;
-                }
-                continue;
-            }
-            Fields::Sop { dst, .. } | Fields::Flat { dst, .. } => (dst, None),
-            Fields::Smem { data, .. } => (data, None),
-            Fields::Valu(v) => (v.dst, v.carry),
-            _ => continue,
-        };
-        for op in [dst, carry] {
-            if let Some(Operand::Scalar { code, dwords }) = op {
-                for r in code..code.saturating_add(dwords) {
-                    if let Some(o) = origin.get_mut(r as usize) {
-                        *o = None;
+                let written: Vec<&Operand> = match fields {
+                    Fields::Sop { dst, .. } => dst.iter().collect(),
+                    Fields::Smem { data, .. } => data.iter().collect(),
+                    Fields::Valu(v) => v.dst.iter().chain(v.carry.iter()).collect(),
+                    Fields::Flat { dst, .. } => dst.iter().collect(),
+                    _ => Vec::new(),
+                };
+                for op in written {
+                    if let Operand::Scalar { code, dwords } = *op {
+                        for r in code..code.saturating_add(dwords) {
+                            if let Some(o) = origin.get_mut(r as usize) {
+                                *o = None;
+                            }
+                        }
                     }
                 }
-            }
-        }
-    }
-}
-
-pub(super) fn stage_loads(code: &[u8], wave64: bool) -> Box<[(u8, u32)]> {
-    let mut slots = Vec::new();
-    scan(code, wave64, |user, offset| slots.push((user, offset)));
-    slots.into_boxed_slice()
-}
-
-fn fixed(shaders: &Shaders) -> Box<[(u8, Offsets)]> {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let mut by = HashMap::<u8, Vec<u32>>::new();
-    let mut add = |code: &CodeBlob, wave64: bool, first: u8| {
-        for &(user, offset) in code.table_loads(wave64) {
-            if let Some(user) = user.checked_sub(first) {
-                by.entry(user).or_default().push(offset);
-            }
-        }
-    };
-    match shaders {
-        Shaders::Compute(program) => add(&program.code, program.wave64, 0),
-        Shaders::Graphics(stages) => {
-            for (stage, code, opts) in stages.iter() {
-                match stage {
-                    HwStage::Ps => add(code, opts.wave64, 0),
-                    HwStage::Ms => add(code, opts.wave64, if opts.ngg_es_verts != 0 { 8 } else { 0 }),
-                    _ => {}
+                if let Some((to, from)) = moved
+                    && let Some(o) = origin.get_mut(to as usize)
+                {
+                    *o = from;
                 }
             }
         }
-    }
-    by.into_iter()
-        .map(|(user, mut words)| {
-            words.sort_unstable();
-            words.dedup();
-            (user, Offsets { id: NEXT.fetch_add(1, Ordering::Relaxed), words: words.into_boxed_slice() })
-        })
-        .collect()
+        let by = by
+            .into_iter()
+            .map(|(user, mut offsets)| {
+                offsets.sort_unstable();
+                offsets.dedup();
+                (user, Arc::new(offsets))
+            })
+            .collect();
+        Arc::new(by)
+    };
+    let mut slots = FIXED.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, made) = slots.get_or_insert_with(HashMap::new).entry(at).or_insert_with(|| (shaders.clone(), new));
+    Arc::clone(made)
 }
 
 #[inline]

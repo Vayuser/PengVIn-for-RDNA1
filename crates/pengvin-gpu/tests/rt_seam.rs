@@ -1,3 +1,5 @@
+//! Card tests need the patched RADV: run with `--ignored --test-threads=1`.
+
 mod common;
 
 use common::*;
@@ -38,6 +40,7 @@ fn callback_accepts(prim: u32) -> bool {
     prim & 1 == 0
 }
 
+#[derive(Clone)]
 struct Instance {
     /// `None`: the instance names title memory where no BLAS was built.
     blas: Option<usize>,
@@ -46,11 +49,13 @@ struct Instance {
     mask: u8,
 }
 
+#[derive(Clone)]
 struct Scene {
     blases: Vec<BlasSpec>,
     instances: Vec<Instance>,
 }
 
+#[derive(Clone)]
 struct Placement {
     tlas: u64,
     blases: Vec<u64>,
@@ -567,12 +572,9 @@ fn decode(record: &[u32]) -> Option<Hit> {
     })
 }
 
-const T_TOLERANCE: f32 = 1e-4;
-
-fn oracle(scene: &Scene, ray: &RayInput, callback: bool) -> (Option<Hit>, bool) {
-    let mut best = None;
-    let mut best_t = f64::INFINITY;
-    let mut second = f64::INFINITY;
+fn oracle(scene: &Scene, ray: &RayInput, callback: bool) -> Option<Hit> {
+    let mut best: Option<Hit> = None;
+    let mut best_t = f64::from(ray.tmax);
     for (i, inst) in scene.instances.iter().enumerate() {
         let Some(b) = inst.blas else { continue };
         if u32::from(inst.mask) & ray.cull_mask == 0 {
@@ -583,17 +585,12 @@ fn oracle(scene: &Scene, ray: &RayInput, callback: bool) -> (Option<Hit>, bool) 
         let d = transform_dir(&inv, ray.dir);
         for (g, geom) in scene.blases[b].geoms.iter().enumerate() {
             for (p, tri) in geom.tris.iter().enumerate() {
-                let Some((t, ..)) = intersect_tri_f64(o, d, tri, f64::from(ray.tmin), f64::from(ray.tmax)) else {
+                let Some((t, ..)) = intersect_tri_f64(o, d, tri, f64::from(ray.tmin), best_t) else {
                     continue;
                 };
                 if callback && !geom.opaque && !callback_accepts(p as u32) {
                     continue;
                 }
-                if t > best_t {
-                    second = second.min(t);
-                    continue;
-                }
-                second = best_t;
                 best_t = t;
                 best = Some(Hit {
                     t: t as f32,
@@ -606,8 +603,112 @@ fn oracle(scene: &Scene, ray: &RayInput, callback: bool) -> (Option<Hit>, bool) 
             }
         }
     }
-    let tie = best.is_some_and(|h| (second - f64::from(h.t)).abs() <= f64::from(T_TOLERANCE));
-    (best, tie)
+    best
+}
+
+/// A ray whose closest hit lies this close to another candidate's t is left out of the exact
+/// comparison of which triangle won (f32 walks and the f64 oracle may order them either way).
+const T_TOLERANCE: f32 = 1e-4;
+
+fn near_tie(scene: &Scene, ray: &RayInput, callback: bool, best: Option<Hit>) -> bool {
+    let Some(best) = best else { return false };
+    for (i, inst) in scene.instances.iter().enumerate() {
+        let Some(b) = inst.blas else { continue };
+        if u32::from(inst.mask) & ray.cull_mask == 0 {
+            continue;
+        }
+        let inv = invert_affine_3x4(&inst.transform);
+        let o = transform_point(&inv, ray.origin);
+        let d = transform_dir(&inv, ray.dir);
+        for (g, geom) in scene.blases[b].geoms.iter().enumerate() {
+            for (p, tri) in geom.tris.iter().enumerate() {
+                if (i as u32, g as u32, p as u32) == (best.instance_index, best.geometry, best.primitive) {
+                    continue;
+                }
+                let Some((t, ..)) = intersect_tri_f64(o, d, tri, f64::from(ray.tmin), f64::from(ray.tmax)) else {
+                    continue;
+                };
+                if callback && !geom.opaque && !callback_accepts(p as u32) {
+                    continue;
+                }
+                if (t - f64::from(best.t)).abs() <= f64::from(T_TOLERANCE) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn same_hit(label: &str, lane: usize, got: Option<Hit>, want: Option<Hit>, tie: bool) -> Result<(), String> {
+    match (got, want) {
+        (None, None) => Ok(()),
+        (Some(g), Some(w)) if tie => {
+            if !near(g.t, w.t, T_TOLERANCE) {
+                return Err(format!("{label} lane {lane}: t {} want {} (a near tie)", g.t, w.t));
+            }
+            Ok(())
+        }
+        (Some(g), Some(w)) => {
+            let attrs = (g.instance_id, g.instance_index, g.geometry, g.primitive);
+            let want_attrs = (w.instance_id, w.instance_index, w.geometry, w.primitive);
+            if attrs != want_attrs {
+                return Err(format!("{label} lane {lane}: (InstanceID, InstanceIndex, GeometryIndex, PrimitiveIndex) {attrs:?}, want {want_attrs:?}; got {g:?} want {w:?}"));
+            }
+            if !near(g.t, w.t, T_TOLERANCE) {
+                return Err(format!("{label} lane {lane}: t {} want {}", g.t, w.t));
+            }
+            for k in 0..12 {
+                if !near(g.object_to_world[k], w.object_to_world[k], 1e-6) {
+                    return Err(format!("{label} lane {lane}: object-to-world[{k}] {} want {}", g.object_to_world[k], w.object_to_world[k]));
+                }
+            }
+            Ok(())
+        }
+        (g, w) => Err(format!("{label} lane {lane}: hit {:?}, want {:?}", g.is_some(), w.is_some())),
+    }
+}
+
+struct Compared {
+    hits: usize,
+    left_out: usize,
+    errors: Vec<String>,
+}
+
+impl Compared {
+    fn agree(&self, label: &str, lanes: usize) -> String {
+        format!(
+            "{label}: {lanes} lanes agree, {} hits, {} left out of the exact comparison (a second candidate within {T_TOLERANCE} of the hit)",
+            self.hits, self.left_out
+        )
+    }
+}
+
+fn compare(label: &str, got: &[Option<Hit>], want: &[Option<Hit>], ties: Option<&[bool]>) -> Compared {
+    assert_eq!(got.len(), want.len());
+    let tie = |lane: usize| ties.is_some_and(|t| t[lane]);
+    let errors: Vec<String> = got
+        .iter()
+        .zip(want)
+        .enumerate()
+        .filter_map(|(lane, (&g, &w))| same_hit(label, lane, g, w, tie(lane)).err())
+        .collect();
+    Compared {
+        hits: want.iter().filter(|h| h.is_some()).count(),
+        left_out: (0..want.len()).filter(|&lane| tie(lane)).count(),
+        errors,
+    }
+}
+
+fn assert_same(label: &str, got: &[Option<Hit>], want: &[Option<Hit>], ties: &[bool]) {
+    let c = compare(label, got, want, Some(ties));
+    if !c.errors.is_empty() {
+        for e in c.errors.iter().take(12) {
+            eprintln!("{e}");
+        }
+        panic!("{label}: {} of {} lanes differ ({} hits expected)", c.errors.len(), want.len(), c.hits);
+    }
+    eprintln!("{}", c.agree(label, want.len()));
 }
 
 struct Guest(Vec<(u64, Vec<u8>)>);
@@ -643,7 +744,9 @@ fn run_cpu(code: &[u8], tlas: [u64; 2], walks: usize, structures: Vec<(u64, Vec<
     let program = Program::new(code, true).expect("decode the console program");
     let mut mem = structures;
     mem.push((RAYS, round_page(pack_ray_bytes(rays))));
-    mem.push((OUT, round_page(vec![0; rays.len() * RECORD_BYTES as usize])));
+    mem.push((OUT, vec![0; (rays.len() as u64 * RECORD_BYTES) as usize].into_iter().collect::<Vec<u8>>()));
+    let last = mem.len() - 1;
+    mem[last].1 = round_page(std::mem::take(&mut mem[last].1));
     let guest = Guest(mem);
     let mut shadow = Shadow::new(|page, dst: &mut [u8]| guest.read(page, dst));
     let push = push_words(tlas, rays.len() as u32);
@@ -661,8 +764,9 @@ fn run_cpu(code: &[u8], tlas: [u64; 2], walks: usize, structures: Vec<(u64, Vec<
         .map(|w| {
             (0..rays.len())
                 .map(|lane| {
-                    let start = OUT + lane as u64 * RECORD_BYTES + 4 * w as u64 * u64::from(WALK_DWORDS);
-                    let rec: [u32; WALK_DWORDS as usize] = std::array::from_fn(|d| word(start + 4 * d as u64));
+                    let rec: Vec<u32> = (0..WALK_DWORDS)
+                        .map(|d| word(OUT + lane as u64 * RECORD_BYTES + u64::from(w as u32 * WALK_DWORDS + d) * 4))
+                        .collect();
                     decode(&rec)
                 })
                 .collect()
@@ -772,54 +876,110 @@ fn rays_toward(seed: u64, count: usize, cull_masks: &[u32]) -> Vec<RayInput> {
 
 const RAY_COUNT: usize = 512;
 
-const PRIMARY: Walk = Walk { tlas: 4, callback: false };
-const CALLBACK: Walk = Walk { tlas: 4, callback: true };
-const SECONDARY: Walk = Walk { tlas: 6, callback: false };
+struct Case {
+    label: &'static str,
+    region: u64,
+    walks: Vec<Walk>,
+    scenes: Vec<Option<Scene>>,
+    rays: Vec<RayInput>,
+}
 
-fn check_walks(region: u64, inputs: &[(Walk, &Scene)], rays: &[RayInput]) -> Vec<Vec<Option<Hit>>> {
-    let mut mem = Vec::new();
-    let mut tlas = [0; 2];
-    let mut walks = Vec::new();
-    for (slot, &(walk, scene)) in inputs.iter().enumerate() {
-        let place = Placement::new(region, slot as u64, scene.blases.len());
-        tlas[slot] = place.tlas;
-        mem.extend(console_memory(scene, &place));
-        walks.push(walk);
+impl Case {
+    fn places(&self) -> Vec<Option<Placement>> {
+        self.scenes
+            .iter()
+            .enumerate()
+            .map(|(k, s)| s.as_ref().map(|s| Placement::new(self.region, k as u64, s.blases.len())))
+            .collect()
     }
-    let got = run_cpu(&assemble_program(&walks), tlas, walks.len(), mem, rays);
-    assert_eq!(got.len(), inputs.len());
-    let mut expected = Vec::new();
-    for (w, &(walk, scene)) in inputs.iter().enumerate() {
-        assert_eq!(got[w].len(), rays.len());
-        let mut hits = Vec::new();
-        for (lane, ray) in rays.iter().enumerate() {
-            let (want, tie) = oracle(scene, ray, walk.callback);
-            hits.push(want);
-            let actual = got[w][lane];
-            let context = || format!("region {region} walk {w} lane {lane}: got {actual:?}, want {want:?}");
-            match (actual, want) {
-                (None, None) => {}
-                (Some(g), Some(h)) => {
-                    assert!(near(g.t, h.t, T_TOLERANCE), "{}", context());
-                    if !tie {
-                        assert_eq!(
-                            (g.instance_id, g.instance_index, g.geometry, g.primitive),
-                            (h.instance_id, h.instance_index, h.geometry, h.primitive),
-                            "{}", context()
-                        );
-                        for k in 0..12 {
-                            assert!(near(g.object_to_world[k], h.object_to_world[k], 1e-6), "{}", context());
-                        }
-                    }
-                }
-                _ => panic!("{}", context()),
+
+    fn tlas_addresses(&self) -> [u64; 2] {
+        let p = self.places();
+        let at = |k: usize| p.get(k).and_then(|p| p.as_ref()).map_or(0, |p| p.tlas);
+        [at(0), at(1)]
+    }
+
+    fn code(&self) -> Vec<u8> {
+        assemble_program(&self.walks)
+    }
+
+    fn expected(&self) -> Vec<Vec<Option<Hit>>> {
+        self.scenes
+            .iter()
+            .zip(&self.walks)
+            .map(|(s, w)| {
+                self.rays
+                    .iter()
+                    .map(|r| s.as_ref().and_then(|s| oracle(s, r, w.callback)))
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn ties(&self) -> Vec<Vec<bool>> {
+        self.scenes
+            .iter()
+            .zip(&self.walks)
+            .map(|(s, w)| {
+                self.rays
+                    .iter()
+                    .map(|r| s.as_ref().is_some_and(|s| near_tie(s, r, w.callback, oracle(s, r, w.callback))))
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn cpu(&self) -> Vec<Option<Vec<Option<Hit>>>> {
+        let places = self.places();
+        let mut mem = Vec::new();
+        for (s, p) in self.scenes.iter().zip(&places) {
+            if let (Some(s), Some(p)) = (s, p) {
+                mem.extend(console_memory(s, p));
             }
         }
-        let count = hits.iter().flatten().count();
-        assert!(count >= RAY_COUNT / 8, "region {region} walk {w}: only {count} hits");
-        expected.push(hits);
+        if self.scenes.iter().any(Option::is_none) {
+            return self.scenes.iter().map(|_| None).collect();
+        }
+        run_cpu(&self.code(), self.tlas_addresses(), self.walks.len(), mem, &self.rays).into_iter().map(Some).collect()
     }
-    expected
+}
+
+fn case_one() -> Case {
+    Case { label: "case 1 (one BLAS, one instance)", region: 0, walks: vec![Walk { tlas: 4, callback: false }], scenes: vec![Some(scene_one())], rays: rays_toward(0xc1, RAY_COUNT, &[0xff]) }
+}
+
+fn case_many() -> Case {
+    Case {
+        label: "case 2 (instances, transforms, masks)", region: 1,
+        walks: vec![Walk { tlas: 4, callback: false }],
+        scenes: vec![Some(scene_many())],
+        rays: rays_toward(0xc2, RAY_COUNT, &[0xff, 0x01, 0x02, 0x04, 0x05]),
+    }
+}
+
+fn case_callback() -> Case {
+    Case { label: "case 3 (non-opaque, candidate callback)", region: 2, walks: vec![Walk { tlas: 4, callback: true }], scenes: vec![Some(scene_non_opaque())], rays: rays_toward(0xc3, RAY_COUNT, &[0xff]) }
+}
+
+fn case_two() -> Case {
+    Case {
+        label: "case 4 (two walks, two TLASes)", region: 3,
+        walks: vec![Walk { tlas: 4, callback: false }, Walk { tlas: 6, callback: false }],
+        scenes: vec![Some(scene_one()), Some(scene_many())],
+        rays: rays_toward(0xc4, RAY_COUNT, &[0xff, 0x01, 0x06]),
+    }
+}
+
+fn case_null() -> Case {
+    Case { label: "case 5 (TLAS address 0)", region: 4, walks: vec![Walk { tlas: 4, callback: false }], scenes: vec![None], rays: rays_toward(0xc5, RAY_COUNT, &[0xff]) }
+}
+
+fn case_unbuilt() -> Case {
+    Case { label: "case 6 (instance over an unbuilt BLAS)", region: 5, walks: vec![Walk { tlas: 4, callback: false }], scenes: vec![Some(scene_unbuilt())], rays: rays_toward(0xc6, RAY_COUNT, &[0xff]) }
+}
+
+fn all_cases() -> Vec<Case> {
+    vec![case_one(), case_many(), case_callback(), case_two(), case_null(), case_unbuilt()]
 }
 
 const OP_CONVERT_U_TO_AS: u32 = 4447;
@@ -830,60 +990,60 @@ fn count_op(words: &[u32], op: u32) -> usize {
     let mut n = 0;
     while at < words.len() {
         let len = (words[at] >> 16) as usize;
-        assert!((1..=words.len() - at).contains(&len));
         n += usize::from(words[at] & 0xffff == op);
-        at += len;
+        at += len.max(1);
     }
     n
 }
 
 #[test]
 fn offline_every_case_program_lifts_under_structures() {
-    for walks in [&[PRIMARY][..], &[CALLBACK], &[PRIMARY, SECONDARY]] {
-        let compiled = translate_gfx10_to_spirv(&assemble_program(walks), &shader_options(structures_target()))
-            .unwrap_or_else(|e| panic!("{walks:?}: the lifter refuses the program: {e}"));
-        assert!(!compiled.uses_bvh64, "{walks:?}: a walk was left on the console nodes");
-        assert_eq!(count_op(&compiled.words, OP_RAY_QUERY_INITIALIZE), walks.len(), "{walks:?}: one ray query per walk");
-        assert_eq!(count_op(&compiled.words, OP_CONVERT_U_TO_AS), walks.len(), "{walks:?}: one TLAS bound per walk");
+    for case in all_cases() {
+        let compiled = translate_gfx10_to_spirv(&case.code(), &shader_options(structures_target()))
+            .unwrap_or_else(|e| panic!("{}: the lifter refuses the program: {e}", case.label));
+        assert!(!compiled.uses_bvh64, "{}: a walk was left on the console nodes", case.label);
+        let walks = case.walks.len();
+        assert_eq!(count_op(&compiled.words, OP_RAY_QUERY_INITIALIZE), walks, "{}: one ray query per walk", case.label);
+        assert_eq!(count_op(&compiled.words, OP_CONVERT_U_TO_AS), walks, "{}: one TLAS bound per walk", case.label);
     }
 }
 
 #[test]
 fn offline_interpreter_walk_matches_exact_oracle() {
-    let one = scene_one();
-    std::thread::scope(|scope| {
-        scope.spawn(|| check_walks(0, &[(PRIMARY, &one)], &rays_toward(0xc1, RAY_COUNT, &[0xff])));
-        scope.spawn(|| check_walks(3, &[(PRIMARY, &one), (SECONDARY, &scene_many())], &rays_toward(0xc4, RAY_COUNT, &[0xff, 1, 6])));
-        scope.spawn(check_callback);
-        scope.spawn(check_unbuilt);
-        check_masks();
-    });
+    for case in all_cases() {
+        let want = case.expected();
+        let ties = case.ties();
+        for (w, got) in case.cpu().into_iter().enumerate() {
+            let Some(got) = got else { continue };
+            let hits = want[w].iter().filter(|h| h.is_some()).count();
+            assert!(hits >= RAY_COUNT / 8, "{} walk {w}: only {hits} hits, the scene misses its rays", case.label);
+            assert_same(&format!("{} walk {w}: interpreter vs oracle", case.label), &got, &want[w], &ties[w]);
+        }
+    }
+
+    let many = case_many();
+    let want = &many.expected()[0];
+    assert!(want.iter().flatten().any(|h| h.instance_index > 2), "case 2: no hit past the masked-out instance");
+    let unmasked: Vec<_> = many.rays.iter().map(|r| oracle(&scene_many_unmasked(), r, false)).collect();
+    assert!(unmasked.iter().flatten().any(|h| h.instance_index == 2), "case 2: the masked-out instance would be hit");
+
+    let cb = case_callback();
+    let with: Vec<_> = cb.rays.iter().map(|r| oracle(&cb.scenes[0].clone().unwrap(), r, true)).collect();
+    let without: Vec<_> = cb.rays.iter().map(|r| oracle(&cb.scenes[0].clone().unwrap(), r, false)).collect();
+    let changed = with.iter().zip(&without).filter(|(a, b)| a != b).count();
+    assert!(changed >= 32, "case 3: the callback changes only {changed} answers");
+    assert!(with.iter().flatten().any(|h| h.geometry == 0), "case 3: no non-opaque commit");
+
+    let unbuilt = case_unbuilt();
+    let mut front = unbuilt.scenes[0].clone().unwrap();
+    front.instances[1].blas = Some(0);
+    let would: Vec<_> = unbuilt.rays.iter().map(|r| oracle(&front, r, false)).collect();
+    let behind = would.iter().flatten().filter(|h| h.instance_index == 1).count();
+    assert!(behind >= 32, "case 6: only {behind} rays reach the unbuilt instance");
 }
 
-fn check_masks() {
-    let mut many = scene_many();
-    let rays = rays_toward(0xc2, RAY_COUNT, &[0xff, 1, 2, 4, 5]);
-    let masked = check_walks(1, &[(PRIMARY, &many)], &rays);
-    assert!(masked[0].iter().flatten().any(|h| h.instance_index > 2));
-    many.instances[2].mask = 0xff;
-    assert!(rays.iter().any(|r| oracle(&many, r, false).0.is_some_and(|h| h.instance_index == 2)));
-}
-
-fn check_callback() {
-    let scene = scene_non_opaque();
-    let rays = rays_toward(0xc3, RAY_COUNT, &[0xff]);
-    let with = check_walks(2, &[(CALLBACK, &scene)], &rays);
-    let without = rays.iter().map(|r| oracle(&scene, r, false).0);
-    let changed = with[0].iter().copied().zip(without).filter(|(a, b)| a != b).count();
-    assert!(changed >= 32, "the callback changes only {changed} answers");
-    assert!(with[0].iter().flatten().any(|h| h.geometry == 0), "no non-opaque commit");
-}
-
-fn check_unbuilt() {
-    let mut unbuilt = scene_unbuilt();
-    let rays = rays_toward(0xc6, RAY_COUNT, &[0xff]);
-    check_walks(5, &[(PRIMARY, &unbuilt)], &rays);
-    unbuilt.instances[1].blas = Some(0);
-    let behind = rays.iter().filter_map(|r| oracle(&unbuilt, r, false).0).filter(|h| h.instance_index == 1).count();
-    assert!(behind >= 32, "only {behind} rays reach the unbuilt instance");
+fn scene_many_unmasked() -> Scene {
+    let mut s = scene_many();
+    s.instances[2].mask = 0xff;
+    s
 }

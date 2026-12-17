@@ -87,8 +87,6 @@ const FLAG_THICK: u32 = 1 << 1;
 /// universal Vulkan push-constant minimum).
 pub const MULTI_MAX_MIPS: usize = 6;
 
-const MULTI_MAX_WGS: u32 = 65_535;
-
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct RetileMultiMip {
@@ -170,7 +168,6 @@ pub struct GpuRetiler {
     fast_multi_pipelines: [AtomicU64; 5],
     pipelines: Mutex<HashMap<(RetileDim, ElementSize), VkPipeline>>,
     multi_pipelines: Mutex<HashMap<ElementSize, VkPipeline>>,
-    flips_ready: [AtomicU64; 2 * 2 * 28 * 5],
     flips_cache: Mutex<HashMap<FlipsKey, VkBufferAlloc>>,
 }
 
@@ -334,7 +331,6 @@ impl GpuRetiler {
             fast_multi_pipelines: [const { AtomicU64::new(VK_NULL_HANDLE) }; 5],
             pipelines: Mutex::new(HashMap::new()),
             multi_pipelines: Mutex::new(HashMap::new()),
-            flips_ready: [const { AtomicU64::new(0) }; 2 * 2 * 28 * 5],
             flips_cache: Mutex::new(HashMap::new()),
         })
     }
@@ -509,24 +505,6 @@ impl GpuRetiler {
         element_bytes: u32,
         pipes: Pipes,
     ) -> Result<u64, VkError> {
-        let family = match pipes {
-            Pipes::SERIES_X => Some(0),
-            Pipes::SERIES_S => Some(1),
-            _ => None,
-        };
-        let fast = match (family, ElementSize::from_bytes(element_bytes)) {
-            (Some(family), Some(elem)) if swizzle.0 < 28 => {
-                let kind = 2 * family + usize::from(thick);
-                Some(&self.flips_ready[(kind * 28 + swizzle.0 as usize) * 5 + elem_slot(elem)])
-            }
-            _ => None,
-        };
-        if let Some(slot) = fast {
-            let va = slot.load(Ordering::Acquire);
-            if va != 0 {
-                return Ok(va);
-            }
-        }
         let key = FlipsKey {
             swizzle: swizzle.0,
             thick,
@@ -542,8 +520,7 @@ impl GpuRetiler {
         }
 
         let table = extract_flips_table(swizzle, thick, element_bytes, pipes)?;
-        let table = split_flips(&table);
-        let bytes = size_of_val(&table) as u64;
+        let bytes = (FLIPS_WORDS * 4) as u64;
         let buf = self.ctx.create_buffer(
             bytes,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -554,7 +531,7 @@ impl GpuRetiler {
             std::ptr::copy_nonoverlapping(
                 table.as_ptr().cast::<u8>(),
                 buf.mapped,
-                size_of_val(&table),
+                FLIPS_WORDS * 4,
             );
         }
         let va = buf.device_address;
@@ -567,9 +544,6 @@ impl GpuRetiler {
             return Ok(existing_va);
         }
         map.insert(key, buf);
-        if let Some(slot) = fast {
-            slot.store(va, Ordering::Release);
-        }
         Ok(va)
     }
 
@@ -710,7 +684,7 @@ impl GpuRetiler {
         Ok(())
     }
 
-    fn multi_2d_mip_wgs(layout: &Layout, mip: u32) -> Option<u32> {
+    pub fn multi_2d_mip_wgs(layout: &Layout, mip: u32) -> Option<u32> {
         let m = layout.mips.get(mip as usize)?;
         if m.width == 0 || m.height == 0 || m.width > u32::from(u16::MAX) || m.height > u32::from(u16::MAX) {
             return None;
@@ -734,7 +708,7 @@ impl GpuRetiler {
         let gx = m.width.div_ceil(8);
         let gy = m.height.div_ceil(8);
         let wgs = gx.checked_mul(gy)?;
-        (wgs > 0 && wgs <= MULTI_MAX_WGS).then_some(wgs)
+        (wgs > 0 && wgs <= 65_535).then_some(wgs)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -743,7 +717,7 @@ impl GpuRetiler {
         cmd: VkCommandBuffer,
         src_va: u64,
         dst: &NativeImage,
-        levels: &[(u32, u32)],
+        mips: &[u32],
         layout: &Layout,
         flips_va: &mut Option<u64>,
         last_pipeline: &mut VkPipeline,
@@ -751,10 +725,10 @@ impl GpuRetiler {
         if src_va == 0 {
             return Err(VkError::InvalidArgument("src_va must be non-zero".into()));
         }
-        if levels.is_empty() || levels.len() > MULTI_MAX_MIPS {
+        if mips.is_empty() || mips.len() > MULTI_MAX_MIPS {
             return Err(VkError::InvalidArgument(format!(
                 "multi-mip batch length {} out of 1..={MULTI_MAX_MIPS}",
-                levels.len()
+                mips.len()
             )));
         }
         let elem = ElementSize::from_bytes(dst.format_info.element_bytes).ok_or_else(|| {
@@ -802,7 +776,7 @@ impl GpuRetiler {
             (va, xor_base, packed_meta)
         };
 
-        let first_view = dst.storage_view_for_retile(levels[0].1)?;
+        let first_view = dst.storage_view_for_retile(mips[0])?;
         let mut img_infos = [VkDescriptorImageInfo {
             sampler: VK_NULL_HANDLE,
             imageView: first_view,
@@ -810,9 +784,9 @@ impl GpuRetiler {
         }; MULTI_MAX_MIPS];
         let mut mip_entries = [RetileMultiMip::default(); MULTI_MAX_MIPS];
         let mut total_wgs = 0u32;
-        for (slot, &(mip, dst_mip)) in levels.iter().enumerate() {
+        for (slot, &mip) in mips.iter().enumerate() {
             if slot > 0 {
-                img_infos[slot].imageView = dst.storage_view_for_retile(dst_mip)?;
+                img_infos[slot].imageView = dst.storage_view_for_retile(mip)?;
             }
             let m = layout.mips.get(mip as usize).ok_or_else(|| {
                 VkError::InvalidArgument(format!("mip {mip} out of range for layout"))
@@ -836,7 +810,7 @@ impl GpuRetiler {
                 wg_end: total_wgs,
             };
         }
-        for entry in mip_entries.iter_mut().skip(levels.len()) {
+        for entry in mip_entries.iter_mut().skip(mips.len()) {
             entry.wg_end = total_wgs;
         }
 
@@ -1009,7 +983,7 @@ impl GpuRetiler {
         last_pipeline: &mut VkPipeline,
     ) -> Result<(), VkError> {
         // One layer per view: NVIDIA 620.73.04 reports `blockTexelViewCompatibleMultipleLayers` yet writes to layers past the first land in layer 0's other levels.
-        if views_per_layer(dst) {
+        if dst.format_info.is_compressed && matches!(dim, RetileDim::D1Array | RetileDim::D2Array) {
             let single = if dim == RetileDim::D1Array { RetileDim::D1 } else { RetileDim::D2 };
             for i in 0..layer_count {
                 let view = dst.storage_view(dst_mip, dst_layer + i)?;
@@ -1301,62 +1275,6 @@ pub fn extract_flips_table(
     Ok(table)
 }
 
-pub(crate) struct MultiBatch {
-    levels: [(u32, u32); MULTI_MAX_MIPS],
-    len: usize,
-}
-
-impl MultiBatch {
-    pub fn gather(layout: &Layout, levels: impl IntoIterator<Item = Option<(u32, u32)>>) -> Self {
-        let mut batch = Self {
-            levels: [(0, 0); MULTI_MAX_MIPS],
-            len: 0,
-        };
-        let mut wgs = 0;
-        for level in levels.into_iter().take(MULTI_MAX_MIPS) {
-            let Some((mip, dst_mip)) = level else {
-                break;
-            };
-            let Some(more) = GpuRetiler::multi_2d_mip_wgs(layout, mip) else {
-                break;
-            };
-            if wgs + more > MULTI_MAX_WGS {
-                break;
-            }
-            batch.levels[batch.len] = (mip, dst_mip);
-            batch.len += 1;
-            wgs += more;
-        }
-        batch
-    }
-
-    pub fn levels(&self) -> &[(u32, u32)] {
-        &self.levels[..self.len]
-    }
-}
-
-fn views_per_layer(dst: &NativeImage) -> bool {
-    dst.format_info.is_compressed
-        && dst.desc.image_type != VK_IMAGE_TYPE_3D
-        && dst.desc.array_layers > 1
-}
-
-pub(crate) fn make_retile_views(
-    dst: &NativeImage,
-    mip: u32,
-    layer: u32,
-    count: u32,
-) -> Result<(), VkError> {
-    if views_per_layer(dst) {
-        for layer in layer..layer + count {
-            dst.storage_view(mip, layer)?;
-        }
-    } else {
-        dst.storage_view_for_retile(mip)?;
-    }
-    Ok(())
-}
-
 pub fn writes_directly(image: &NativeImage) -> bool {
     image.effective_usage & VK_IMAGE_USAGE_STORAGE_BIT != 0
 }
@@ -1389,31 +1307,7 @@ pub fn cmd_transition_image(
     dst_stage: VkFlags64,
     dst_access: VkFlags64,
 ) {
-    let barrier = image_transition(
-        image,
-        aspect_mask,
-        old_layout,
-        new_layout,
-        src_stage,
-        src_access,
-        dst_stage,
-        dst_access,
-    );
-    cmd_image_barriers(ctx, cmd, &[barrier]);
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn image_transition(
-    image: VkImage,
-    aspect_mask: VkFlags,
-    old_layout: VkImageLayout,
-    new_layout: VkImageLayout,
-    src_stage: VkFlags64,
-    src_access: VkFlags64,
-    dst_stage: VkFlags64,
-    dst_access: VkFlags64,
-) -> VkImageMemoryBarrier2 {
-    VkImageMemoryBarrier2 {
+    let barrier = VkImageMemoryBarrier2 {
         sType: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
         pNext: std::ptr::null(),
         srcStageMask: src_stage,
@@ -1432,17 +1326,7 @@ pub(crate) fn image_transition(
             baseArrayLayer: 0,
             layerCount: VK_REMAINING_ARRAY_LAYERS,
         },
-    }
-}
-
-pub(crate) fn cmd_image_barriers(
-    ctx: &VkContext,
-    cmd: VkCommandBuffer,
-    barriers: &[VkImageMemoryBarrier2],
-) {
-    if barriers.is_empty() {
-        return;
-    }
+    };
     let dep = VkDependencyInfo {
         sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
         pNext: std::ptr::null(),
@@ -1451,8 +1335,8 @@ pub(crate) fn cmd_image_barriers(
         pMemoryBarriers: std::ptr::null(),
         bufferMemoryBarrierCount: 0,
         pBufferMemoryBarriers: std::ptr::null(),
-        imageMemoryBarrierCount: barriers.len() as u32,
-        pImageMemoryBarriers: barriers.as_ptr(),
+        imageMemoryBarrierCount: 1,
+        pImageMemoryBarriers: &barrier,
     };
     unsafe { (ctx.dev.cmd_pipeline_barrier2)(cmd, &dep) };
 }
@@ -1809,57 +1693,6 @@ pub(crate) mod spv {
     }
 }
 
-const HALF_BITS: usize = COORD_BITS / 2;
-const HALF_SIZE: usize = 1 << HALF_BITS;
-const _: () = assert!(HALF_BITS * 2 == COORD_BITS);
-
-fn split_flips(basis: &[u32; FLIPS_WORDS]) -> [[u32; HALF_SIZE]; 6] {
-    let mut table = [[0; HALF_SIZE]; 6];
-    for (values, bits) in table.iter_mut().zip(basis.chunks_exact(HALF_BITS)) {
-        for (i, &flip) in bits.iter().enumerate() {
-            let at = 1 << i;
-            for j in 0..at {
-                values[at + j] = values[j] ^ flip;
-            }
-        }
-    }
-    table
-}
-
-struct FlipTable {
-    word: u32,
-    wide: u32,
-    block_ptr: u32,
-    word_ptr: u32,
-}
-
-impl FlipTable {
-    fn address(&self, b: &mut spv::Builder, base: u32, mut offset: u32, coords: &[u32]) -> u32 {
-        use spv::*;
-        let ty = self.word;
-        let zero = b.const_u32(ty, 0);
-        let word_shift = b.const_u32(ty, 2);
-        let bits = b.const_u32(ty, HALF_BITS as u32);
-        let mask = b.const_u32(ty, (HALF_SIZE - 1) as u32);
-        for (i, &coord) in coords.iter().enumerate() {
-            let high = b.op_res(OP_SHIFT_RIGHT_LOGICAL, ty, &[coord, bits]);
-            for (part, raw) in [coord, high].into_iter().enumerate() {
-                let row = b.const_u32(ty, ((2 * i + part) * HALF_SIZE) as u32);
-                let col = b.op_res(OP_BITWISE_AND, ty, &[raw, mask]);
-                let index = b.op_res(OP_IADD, ty, &[row, col]);
-                let byte = b.op_res(OP_SHIFT_LEFT_LOGICAL, ty, &[index, word_shift]);
-                let delta = b.op_res(OP_UCONVERT, self.wide, &[byte]);
-                let addr = b.op_res(OP_IADD, self.wide, &[base, delta]);
-                let block = b.op_res(OP_CONVERT_UTOPTR, self.block_ptr, &[addr]);
-                let ptr = b.op_res(OP_ACCESS_CHAIN, self.word_ptr, &[block, zero]);
-                let flip = b.op_res(OP_LOAD, ty, &[ptr, MEM_ACCESS_ALIGNED, 4]);
-                offset = b.op_res(OP_BITWISE_XOR, ty, &[offset, flip]);
-            }
-        }
-        offset
-    }
-}
-
 pub fn generate_retile_spirv(dim: RetileDim, elem: ElementSize) -> Vec<u32> {
     use spv::*;
 
@@ -1970,9 +1803,12 @@ pub fn generate_retile_spirv(dim: RetileDim, elem: ElementSize) -> Vec<u32> {
     let c_u32: Vec<u32> = (0u32..=18).map(|v| b.const_u32(t_u32, v)).collect();
     let c_u32_0 = c_u32[0];
     let c_u32_1 = c_u32[1];
+    let c_u32_2 = c_u32[2];
     let c_u32_3 = c_u32[3];
     let c_u32_4 = c_u32[4];
     let c_u32_8 = c_u32[8];
+    let c_u32_14 = c_u32[14];
+    let c_u32_28 = b.const_u32(t_u32, 28);
     let c_u32_mask8 = b.const_u32(t_u32, 0xFF);
     let c_u32_mask16 = b.const_u32(t_u32, 0xFFFF);
     let c_u64_elem = b.const_u64(t_u64, u64::from(elem.bytes()));
@@ -2074,20 +1910,73 @@ pub fn generate_retile_spirv(dim: RetileDim, elem: ElementSize) -> Vec<u32> {
     let by_pitch = b.op_res(OP_IMUL, t_u32, &[by, pitch]);
     let block_idx = b.op_res(OP_IADD, t_u32, &[by_pitch, bx]);
 
-    let flips = FlipTable {
-        word: t_u32,
-        wide: t_u64,
-        block_ptr: t_ptr_psb_s_u32,
-        word_ptr: t_ptr_psb_u32,
+    let lbl_loop_hdr = b.id();
+    let lbl_loop_body = b.id();
+    let lbl_loop_cont = b.id();
+    let lbl_loop_exit = b.id();
+
+    let phi_i = b.id();
+    let phi_acc = b.id();
+    let next_i = b.id();
+    let next_acc = b.id();
+
+    b.inst(OP_BRANCH, &[lbl_loop_hdr]);
+    b.inst(OP_LABEL, &[lbl_loop_hdr]);
+    b.inst(OP_PHI, &[t_u32, phi_i, c_u32_0, lbl_tiled, next_i, lbl_loop_cont]);
+    b.inst(
+        OP_PHI,
+        &[t_u32, phi_acc, xor_base, lbl_tiled, next_acc, lbl_loop_cont],
+    );
+    let cond_loop = b.op_res(OP_ULESS_THAN, t_bool, &[phi_i, c_u32_14]);
+    b.inst(OP_LOOP_MERGE, &[lbl_loop_exit, lbl_loop_cont, 0]);
+    b.inst(OP_BRANCH_CONDITIONAL, &[cond_loop, lbl_loop_body, lbl_loop_exit]);
+
+    b.inst(OP_LABEL, &[lbl_loop_body]);
+    let load_flip = |b: &mut Builder, idx_u32: u32| -> u32 {
+        let byte_off_u32 = b.op_res(OP_SHIFT_LEFT_LOGICAL, t_u32, &[idx_u32, c_u32_2]);
+        let byte_off_u64 = b.op_res(OP_UCONVERT, t_u64, &[byte_off_u32]);
+        let addr = b.op_res(OP_IADD, t_u64, &[flips_va, byte_off_u64]);
+        let sptr = b.op_res(OP_CONVERT_UTOPTR, t_ptr_psb_s_u32, &[addr]);
+        let mptr = b.op_res(OP_ACCESS_CHAIN, t_ptr_psb_u32, &[sptr, c_u32_0]);
+        b.op_res(OP_LOAD, t_u32, &[mptr, MEM_ACCESS_ALIGNED, 4])
     };
-    let in_block = flips.address(&mut b, flips_va, xor_base, &[tx, ty, z]);
+
+    let fx = load_flip(&mut b, phi_i);
+    let tx_sh = b.op_res(OP_SHIFT_RIGHT_LOGICAL, t_u32, &[tx, phi_i]);
+    let tx_bit = b.op_res(OP_BITWISE_AND, t_u32, &[tx_sh, c_u32_1]);
+    let tx_mask = b.op_res(OP_ISUB, t_u32, &[c_u32_0, tx_bit]);
+    let fx_masked = b.op_res(OP_BITWISE_AND, t_u32, &[fx, tx_mask]);
+    let acc1 = b.op_res(OP_BITWISE_XOR, t_u32, &[phi_acc, fx_masked]);
+
+    let iy = b.op_res(OP_IADD, t_u32, &[phi_i, c_u32_14]);
+    let fy = load_flip(&mut b, iy);
+    let ty_sh = b.op_res(OP_SHIFT_RIGHT_LOGICAL, t_u32, &[ty, phi_i]);
+    let ty_bit = b.op_res(OP_BITWISE_AND, t_u32, &[ty_sh, c_u32_1]);
+    let ty_mask = b.op_res(OP_ISUB, t_u32, &[c_u32_0, ty_bit]);
+    let fy_masked = b.op_res(OP_BITWISE_AND, t_u32, &[fy, ty_mask]);
+    let acc2 = b.op_res(OP_BITWISE_XOR, t_u32, &[acc1, fy_masked]);
+
+    let iz = b.op_res(OP_IADD, t_u32, &[phi_i, c_u32_28]);
+    let fz = load_flip(&mut b, iz);
+    let tz_sh = b.op_res(OP_SHIFT_RIGHT_LOGICAL, t_u32, &[z, phi_i]);
+    let tz_bit = b.op_res(OP_BITWISE_AND, t_u32, &[tz_sh, c_u32_1]);
+    let tz_mask = b.op_res(OP_ISUB, t_u32, &[c_u32_0, tz_bit]);
+    let fz_masked = b.op_res(OP_BITWISE_AND, t_u32, &[fz, tz_mask]);
+    b.inst(OP_BITWISE_XOR, &[t_u32, next_acc, acc2, fz_masked]);
+
+    b.inst(OP_BRANCH, &[lbl_loop_cont]);
+    b.inst(OP_LABEL, &[lbl_loop_cont]);
+    b.inst(OP_IADD, &[t_u32, next_i, phi_i, c_u32_1]);
+    b.inst(OP_BRANCH, &[lbl_loop_hdr]);
+
+    b.inst(OP_LABEL, &[lbl_loop_exit]);
     let slice64 = b.op_res(OP_UCONVERT, t_u64, &[slice_idx]);
     let slice_off = b.op_res(OP_IMUL, t_u64, &[slice64, slice_size]);
     let base_tiled = b.op_res(OP_IADD, t_u64, &[slice_off, mip_offset]);
     let blk_idx64 = b.op_res(OP_UCONVERT, t_u64, &[block_idx]);
     let blk_log2_64 = b.op_res(OP_UCONVERT, t_u64, &[block_log2]);
     let blk_byte_off = b.op_res(OP_SHIFT_LEFT_LOGICAL, t_u64, &[blk_idx64, blk_log2_64]);
-    let in_blk64 = b.op_res(OP_UCONVERT, t_u64, &[in_block]);
+    let in_blk64 = b.op_res(OP_UCONVERT, t_u64, &[phi_acc]);
     let tiled_rel = b.op_res(OP_IADD, t_u64, &[blk_byte_off, in_blk64]);
     let off_tiled = b.op_res(OP_IADD, t_u64, &[base_tiled, tiled_rel]);
     b.inst(OP_BRANCH, &[lbl_merge_addr]);
@@ -2096,7 +1985,7 @@ pub fn generate_retile_spirv(dim: RetileDim, elem: ElementSize) -> Vec<u32> {
     let byte_off = b.op_res(
         OP_PHI,
         t_u64,
-        &[off_linear, lbl_linear, off_tiled, lbl_tiled],
+        &[off_linear, lbl_linear, off_tiled, lbl_loop_exit],
     );
     let elem_va = b.op_res(OP_IADD, t_u64, &[src_va, byte_off]);
 
@@ -2212,6 +2101,7 @@ pub fn generate_retile_multi_2d_spirv(elem: ElementSize) -> Vec<u32> {
     let c_u32_6 = c_u32[MULTI_MAX_MIPS];
     let c_u32_7 = c_u32[7];
     let c_u32_8 = c_u32[8];
+    let c_u32_14 = c_u32[14];
     let c_u32_16 = c_u32[16];
     let c_u32_24 = c_u32[24];
     let c_u32_mask8 = b.const_u32(t_u32, 0xFF);
@@ -2400,17 +2290,62 @@ pub fn generate_retile_multi_2d_spirv(elem: ElementSize) -> Vec<u32> {
     let by_pitch = b.op_res(OP_IMUL, t_u32, &[by, pitch]);
     let block_idx = b.op_res(OP_IADD, t_u32, &[by_pitch, bx]);
 
-    let flips = FlipTable {
-        word: t_u32,
-        wide: t_u64,
-        block_ptr: t_ptr_psb_s_u32,
-        word_ptr: t_ptr_psb_u32,
+    let lbl_loop_hdr = b.id();
+    let lbl_loop_body = b.id();
+    let lbl_loop_cont = b.id();
+    let lbl_loop_exit = b.id();
+
+    let phi_i = b.id();
+    let phi_acc = b.id();
+    let next_i = b.id();
+    let next_acc = b.id();
+
+    b.inst(OP_BRANCH, &[lbl_loop_hdr]);
+    b.inst(OP_LABEL, &[lbl_loop_hdr]);
+    b.inst(OP_PHI, &[t_u32, phi_i, c_u32_0, lbl_tiled, next_i, lbl_loop_cont]);
+    b.inst(
+        OP_PHI,
+        &[t_u32, phi_acc, xor_base, lbl_tiled, next_acc, lbl_loop_cont],
+    );
+    let cond_loop = b.op_res(OP_ULESS_THAN, t_bool, &[phi_i, c_u32_14]);
+    b.inst(OP_LOOP_MERGE, &[lbl_loop_exit, lbl_loop_cont, 0]);
+    b.inst(OP_BRANCH_CONDITIONAL, &[cond_loop, lbl_loop_body, lbl_loop_exit]);
+
+    b.inst(OP_LABEL, &[lbl_loop_body]);
+    let load_flip = |b: &mut Builder, idx_u32: u32| -> u32 {
+        let byte_off_u32 = b.op_res(OP_SHIFT_LEFT_LOGICAL, t_u32, &[idx_u32, c_u32_2]);
+        let byte_off_u64 = b.op_res(OP_UCONVERT, t_u64, &[byte_off_u32]);
+        let addr = b.op_res(OP_IADD, t_u64, &[flips_va, byte_off_u64]);
+        let sptr = b.op_res(OP_CONVERT_UTOPTR, t_ptr_psb_s_u32, &[addr]);
+        let mptr = b.op_res(OP_ACCESS_CHAIN, t_ptr_psb_u32, &[sptr, c_u32_0]);
+        b.op_res(OP_LOAD, t_u32, &[mptr, MEM_ACCESS_ALIGNED, 4])
     };
-    let in_block = flips.address(&mut b, flips_va, xor_base, &[tx, ty]);
+
+    let fx = load_flip(&mut b, phi_i);
+    let tx_sh = b.op_res(OP_SHIFT_RIGHT_LOGICAL, t_u32, &[tx, phi_i]);
+    let tx_bit = b.op_res(OP_BITWISE_AND, t_u32, &[tx_sh, c_u32_1]);
+    let tx_mask = b.op_res(OP_ISUB, t_u32, &[c_u32_0, tx_bit]);
+    let fx_masked = b.op_res(OP_BITWISE_AND, t_u32, &[fx, tx_mask]);
+    let acc1 = b.op_res(OP_BITWISE_XOR, t_u32, &[phi_acc, fx_masked]);
+
+    let iy = b.op_res(OP_IADD, t_u32, &[phi_i, c_u32_14]);
+    let fy = load_flip(&mut b, iy);
+    let ty_sh = b.op_res(OP_SHIFT_RIGHT_LOGICAL, t_u32, &[ty, phi_i]);
+    let ty_bit = b.op_res(OP_BITWISE_AND, t_u32, &[ty_sh, c_u32_1]);
+    let ty_mask = b.op_res(OP_ISUB, t_u32, &[c_u32_0, ty_bit]);
+    let fy_masked = b.op_res(OP_BITWISE_AND, t_u32, &[fy, ty_mask]);
+    b.inst(OP_BITWISE_XOR, &[t_u32, next_acc, acc1, fy_masked]);
+
+    b.inst(OP_BRANCH, &[lbl_loop_cont]);
+    b.inst(OP_LABEL, &[lbl_loop_cont]);
+    b.inst(OP_IADD, &[t_u32, next_i, phi_i, c_u32_1]);
+    b.inst(OP_BRANCH, &[lbl_loop_hdr]);
+
+    b.inst(OP_LABEL, &[lbl_loop_exit]);
     let blk_idx64 = b.op_res(OP_UCONVERT, t_u64, &[block_idx]);
     let blk_log2_64 = b.op_res(OP_UCONVERT, t_u64, &[block_log2]);
     let blk_byte_off = b.op_res(OP_SHIFT_LEFT_LOGICAL, t_u64, &[blk_idx64, blk_log2_64]);
-    let in_blk64 = b.op_res(OP_UCONVERT, t_u64, &[in_block]);
+    let in_blk64 = b.op_res(OP_UCONVERT, t_u64, &[phi_acc]);
     let tiled_rel = b.op_res(OP_IADD, t_u64, &[blk_byte_off, in_blk64]);
     let off_tiled = b.op_res(OP_IADD, t_u64, &[mip_offset, tiled_rel]);
     b.inst(OP_BRANCH, &[lbl_merge_addr]);
@@ -2419,7 +2354,7 @@ pub fn generate_retile_multi_2d_spirv(elem: ElementSize) -> Vec<u32> {
     let byte_off = b.op_res(
         OP_PHI,
         t_u64,
-        &[off_linear, lbl_linear, off_tiled, lbl_tiled],
+        &[off_linear, lbl_linear, off_tiled, lbl_loop_exit],
     );
     let elem_va = b.op_res(OP_IADD, t_u64, &[src_va, byte_off]);
 

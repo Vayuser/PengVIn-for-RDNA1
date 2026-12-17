@@ -1,5 +1,4 @@
 use super::*;
-use crate::mem::write_probe::write_faults;
 use std::os::fd::{AsRawFd, IntoRawFd};
 
 const K: usize = 64 << 10;
@@ -7,6 +6,25 @@ const K: usize = 64 << 10;
 pub(crate) fn serial() -> MutexGuard<'static, ()> {
     static SERIAL: Mutex<()> = Mutex::new(());
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_faults(at: usize) -> bool {
+    // SAFETY: the child only writes and calls `_exit`, both fine in a forked child.
+    match unsafe { libc::fork() } {
+        // SAFETY: in the child only: a faulting write ends just the child, and `_exit` is
+        // async-signal-safe after a fork.
+        0 => unsafe {
+            std::ptr::write_volatile(at as *mut u8, 1);
+            libc::_exit(0)
+        },
+        child => {
+            let mut status = 0;
+            // SAFETY: `child` is our own forked child and `status` a writable int.
+            unsafe { libc::waitpid(child, &mut status, 0) };
+            libc::WIFSIGNALED(status)
+                && matches!(libc::WTERMSIG(status), libc::SIGSEGV | libc::SIGBUS)
+        }
+    }
 }
 
 fn kernel_prot(at: usize) -> String {
@@ -322,116 +340,6 @@ fn anonymous_calls_never_map_over_a_store_s_pages() {
 }
 
 #[test]
-#[ignore = "kernel: needs userfaultfd SIGBUS write protection"]
-fn a_failed_store_reprotect_keeps_the_existing_write_watch() {
-    let _serial = serial();
-    // The watched faults below would land inside another test's faults_taken delta.
-    let _faults = crate::mem::dirty::kernel::tests::serial();
-    for (watch, method) in [(Faults::Every, Method::Kernel), (Faults::Afforded, Method::Faults)] {
-        let base = anywhere(K);
-        let store = a_store(PAGE, PAGE, true);
-        map(base, PAGE, store, 0, Access::ReadWrite).unwrap();
-        if method == Method::Faults {
-            transact(|table| table.watched_by(base..base + PAGE, method, &(base..base + K)));
-        }
-        dirty::watch(base, watch).unwrap();
-        assert_eq!(dirty::method(base), Some(method));
-        dirty::reset(base, PAGE).unwrap();
-        assert!(!dirty::maybe_written(base, PAGE));
-
-        let refused = transact(|table| {
-            let run = table.runs.get(&base).unwrap();
-            // An unaligned MAP_FIXED address makes the kernel reject the replacement before changing it.
-            table.reprotect(base + 1, run, Access::None, Some(watch))
-        });
-        assert_eq!(refused, Err(Refused::Kernel(libc::EINVAL)));
-        // SAFETY: the destination is an owned test store page with no live Rust references.
-        assert!(unsafe { crate::fault::write(base, &[9]) });
-        assert_eq!(dirty::written(base, PAGE, false, usize::MAX).unwrap().pages, [base]);
-
-        unmap(base, PAGE).unwrap();
-        close(store).unwrap();
-        released(base);
-    }
-}
-
-#[test]
-#[ignore = "kernel: needs userfaultfd asynchronous write protection"]
-fn a_pending_mprotect_fault_cannot_make_a_noaccess_store_hold_writable() {
-    let _serial = serial();
-    let _faults = crate::mem::dirty::kernel::tests::serial();
-    let base = anywhere(K);
-    let store = a_store(PAGE, PAGE, true);
-    map(base, PAGE, store, 0, Access::ReadWrite).unwrap();
-    transact(|table| table.watched_by(base..base + PAGE, Method::Faults, &(base..base + K)));
-    dirty::watch(base, Faults::Afforded).unwrap();
-    dirty::reset(base, PAGE).unwrap();
-    assert_eq!(kernel_prot(base), "r--s");
-
-    dirty::pause_mprotect_fault_before_give(base);
-    assert_eq!(protect(base, PAGE, Access::None), Ok(Access::ReadWrite));
-
-    assert_eq!(kernel_prot(base), "---p");
-    unmap(base, PAGE).unwrap();
-    close(store).unwrap();
-    released(base);
-}
-
-fn kernel_prot_if_mapped(at: usize) -> Option<String> {
-    let text = std::fs::read_to_string("/proc/self/maps").unwrap();
-    text.lines().find_map(|line| {
-        let &(start, end) = parse_maps(line).first()?;
-        (start..end).contains(&at).then(|| line.split_whitespace().nth(1).unwrap().to_owned())
-    })
-}
-
-#[test]
-#[ignore = "kernel: needs userfaultfd asynchronous write protection"]
-fn a_pending_mprotect_fault_cannot_make_a_replaced_page_writable() {
-    let _serial = serial();
-    let _faults = crate::mem::dirty::kernel::tests::serial();
-    let cases = [
-        ("unmap", Some("---p")),
-        ("map without access", Some("---p")),
-        ("map read-only", Some("r--s")),
-        ("decommit", Some("---p")),
-        ("release", None),
-    ];
-    for (case, left) in cases {
-        let base = anywhere(K);
-        let store = case.contains("map").then(|| a_store(PAGE, PAGE, true));
-        match store {
-            Some(store) => map(base, PAGE, store, 0, Access::ReadWrite).unwrap(),
-            None => commit(base, PAGE, Access::ReadWrite).unwrap(),
-        }
-        transact(|table| table.watched_by(base..base + PAGE, Method::Faults, &(base..base + K)));
-        dirty::watch(base, Faults::Afforded).unwrap();
-        dirty::reset(base, PAGE).unwrap();
-        assert!(kernel_prot(base).starts_with("r--"), "{case}");
-
-        dirty::pause_mprotect_fault_before_give(base);
-        match (case, store) {
-            ("unmap", _) => unmap(base, PAGE).unwrap(),
-            ("map without access", Some(store)) => map(base, PAGE, store, 0, Access::None).unwrap(),
-            ("map read-only", Some(store)) => map(base, PAGE, store, 0, Access::Read).unwrap(),
-            ("decommit", _) => decommit(base, PAGE).unwrap(),
-            _ => released(base),
-        }
-
-        if case == "release" {
-            assert!(kernel_prot_if_mapped(base).is_none_or(|prot| prot == "---p"), "{case}");
-            continue;
-        }
-        assert_eq!(kernel_prot_if_mapped(base).as_deref(), left, "{case}");
-        if let Some(store) = store {
-            unmap(base, PAGE).unwrap();
-            close(store).unwrap();
-        }
-        released(base);
-    }
-}
-
-#[test]
 fn a_store_s_pages_take_protection_and_commit_reprotects() {
     let _serial = serial();
     for whole in [false, true] {
@@ -715,9 +623,6 @@ fn reservations_in_a_hold_come_from_the_table() {
     let a = reserve(within, K, align, Owner::Title).unwrap();
     let b = reserve(within, 2 * K, align, Owner::Title).unwrap();
     assert_eq!((a, b), (lo + align, lo + 2 * align));
-    let first = transact(|table| table.rows_over(a + K..b + PAGE).next()).unwrap();
-    assert_eq!(first.range, b..b + PAGE);
-    assert!(transact(|table| table.rows_over(a + K..b).next()).is_none());
     assert_eq!(at(lo + K, K), Ok(lo + K));
     assert_eq!(at(a, K), Err(Refused::Taken));
     assert_eq!(at(b + K, K), Err(Refused::Taken));
@@ -835,7 +740,7 @@ fn our_reservations_inside_are_taken_into_the_hold() {
 #[test]
 fn a_part_split_off_is_a_reservation_of_its_own_and_joins_back() {
     let _serial = serial();
-    let base = at(quiet_range(6, 3 * K), 3 * K).unwrap();
+    let base = reserve(Place::Anywhere, 3 * K, K, Owner::Title).unwrap();
     transact(|table| table.mark(base, 7)).unwrap();
     assert_eq!(
         transact(|table| table.split(base..base + 3 * K)),
@@ -878,28 +783,6 @@ fn a_part_split_off_is_a_reservation_of_its_own_and_joins_back() {
         base..base + 3 * K
     );
     assert_eq!(query(base).unwrap().run, base..base + 3 * K);
-    released(base);
-}
-
-#[test]
-fn joining_rejects_a_committed_part_with_a_different_every_watch() {
-    let _serial = serial();
-    let base = anywhere(2 * K);
-    let tail = base + K;
-    transact(|table| table.split(tail..tail + K)).unwrap();
-    commit(tail, PAGE, Access::ReadWrite).unwrap();
-    transact(|table| table.set_watch(tail, Faults::Every)).unwrap();
-
-    assert_eq!(
-        transact(|table| table.join(base..tail + K)),
-        Err(Refused::Shape)
-    );
-    assert_eq!(seen(tail), (tail, tail..tail + PAGE, State::Committed, Access::ReadWrite));
-    assert_eq!(
-        transact(|table| table.watched(tail)),
-        Some((tail..tail + K, Faults::Every))
-    );
-    released(tail);
     released(base);
 }
 

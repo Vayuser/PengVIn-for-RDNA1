@@ -136,15 +136,12 @@ pub(super) fn enter(
     names: &[u64],
     all: bool,
     alertable: bool,
-    now: Duration,
 ) -> Asleep {
     let Some(s) = slot() else {
         UNSHOWN.fetch_add(1, Ordering::Relaxed);
         return Asleep(None);
     };
-    let seq = s.seq.load(Ordering::Relaxed);
-    s.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
-    std::sync::atomic::fence(Ordering::Release);
+    s.seq.fetch_add(1, Ordering::AcqRel);
     s.all.store(all, Ordering::Relaxed);
     s.alertable.store(alertable, Ordering::Relaxed);
     s.ready_asleep.store(false, Ordering::Relaxed);
@@ -154,8 +151,9 @@ pub(super) fn enter(
         s.kinds[i].store(o.kind() as u8, Ordering::Relaxed);
         s.words[i].store(o.word().as_ptr() as u64, Ordering::Relaxed);
     }
-    s.since.store(now.as_nanos() as u64 + 1, Ordering::Relaxed);
-    s.seq.store(seq.wrapping_add(2), Ordering::Release);
+    s.since
+        .store(clock::monotonic().as_nanos() as u64 + 1, Ordering::Relaxed);
+    s.seq.fetch_add(1, Ordering::AcqRel);
     Asleep(Some(s))
 }
 

@@ -1,7 +1,7 @@
 #![allow(non_snake_case)]
 
 use std::ffi::{CStr, OsStr, c_char, c_void};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use pengvin_probe::Mutex;
 
@@ -61,51 +61,6 @@ struct Window {
 
 static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
 static SHOWN: AtomicBool = AtomicBool::new(false);
-static FULLSCREEN: Mutex<FullscreenMode> = Mutex::new(FullscreenMode { boot: None, now: None });
-
-/// The mode the window opened in and the one last sent to the compositor; None before the window opens.
-struct FullscreenMode {
-    boot: Option<bool>,
-    now: Option<bool>,
-}
-
-#[derive(Clone, Copy)]
-enum ModeChange {
-    Open(bool),
-    Set(bool),
-    Toggle,
-}
-
-/// Records the new mode and sends it in one step, so the last request sent is always the one recorded.
-fn change_mode(mode: &Mutex<FullscreenMode>, change: ModeChange, send: impl FnOnce(bool)) -> Option<bool> {
-    let mut mode = mode.lock().unwrap_or_else(|e| e.into_inner());
-    let fullscreen = match change {
-        ModeChange::Open(fullscreen) => {
-            mode.boot = Some(fullscreen);
-            fullscreen
-        }
-        ModeChange::Set(fullscreen) => fullscreen,
-        ModeChange::Toggle => !mode.now?,
-    };
-    mode.now = Some(fullscreen);
-    send(fullscreen);
-    Some(fullscreen)
-}
-
-pub fn fullscreen() -> Option<bool> {
-    FULLSCREEN.lock().unwrap_or_else(|e| e.into_inner()).now
-}
-
-/// Whether the window left the mode it opened in, by the menu or by Alt+Enter.
-pub fn fullscreen_changed() -> bool {
-    FULLSCREEN.lock().unwrap_or_else(|e| e.into_inner()).changed()
-}
-
-impl FullscreenMode {
-    fn changed(&self) -> bool {
-        self.boot.zip(self.now).is_some_and(|(boot, now)| boot != now)
-    }
-}
 
 /// X11: the back and forward buttons held (bits 0 and 1) and the wheel's notches not yet taken
 /// (+ up), from the window's button events; the server's pointer query has neither.
@@ -217,17 +172,14 @@ pub fn title_window() -> Option<NativeWindow> {
     }
 }
 
-/// A window or surface of the display, not the title's, for `f` to ask a Vulkan surface of it what it offers.
-pub fn with_probe_surface<R>(f: impl FnOnce(NativeWindow) -> R) -> Option<R> {
-    let made = match display().ok()? {
-        DisplayServer::Wayland(d) => d.with_bare_surface(|surface| {
-            f(NativeWindow::Wayland { display: d.raw_display(), surface })
-        }),
-        DisplayServer::X11(d) => d.with_bare_window(|window| {
-            f(NativeWindow::X11 { connection: d.connection(), window })
-        }),
-    };
-    made.map_err(|error| tracing::warn!(%error, "no probe surface")).ok()
+pub fn with_probe_surface<R>(f: impl FnOnce(*mut c_void, *mut c_void) -> R) -> Option<R> {
+    match display().ok()? {
+        DisplayServer::Wayland(d) => d
+            .with_bare_surface(|surface| f(d.raw_display(), surface))
+            .map_err(|error| tracing::warn!(%error, "no Wayland probe surface"))
+            .ok(),
+        DisplayServer::X11(_) => None,
+    }
 }
 
 pub fn screen_size() -> Option<(u32, u32)> {
@@ -236,14 +188,15 @@ pub fn screen_size() -> Option<(u32, u32)> {
 }
 
 pub fn set_fullscreen(fullscreen: bool) {
-    // Read before the mode's lock: window creation records the mode under the window's lock.
-    let handle = title_handle();
-    let Ok(display) = display() else { return };
-    change_mode(&FULLSCREEN, ModeChange::Set(fullscreen), |fullscreen| match (display, handle) {
-        (DisplayServer::Wayland(d), _) => d.set_fullscreen(fullscreen),
-        (DisplayServer::X11(d), Some(WindowHandle::X11(w))) => d.set_fullscreen(w, fullscreen),
-        (DisplayServer::X11(_), _) => {}
-    });
+    match display() {
+        Ok(DisplayServer::Wayland(d)) => d.set_fullscreen(fullscreen),
+        Ok(DisplayServer::X11(d)) => {
+            if let Some(Window { handle: WindowHandle::X11(w), .. }) = *WINDOW.lock().unwrap() {
+                d.set_fullscreen(w, fullscreen);
+            }
+        }
+        Err(_) => {}
+    }
 }
 
 pub fn client_size() -> Option<(u32, u32)> {
@@ -611,7 +564,6 @@ pub unsafe extern "win64" fn CreateWindowExA(
         handle,
         thread: crate::thread::GetCurrentThreadId(),
     });
-    change_mode(&FULLSCREEN, ModeChange::Open(fullscreen), |_| {});
     drop(slot);
     pump_events(display, handle);
     TITLE_HWND
@@ -628,11 +580,9 @@ fn pump_events(display: &'static DisplayServer, handle: WindowHandle) {
                     while let Some(event) = display.wait_event() {
                         match event {
                             wayland::Event::Close => crate::psm::end_title("window closed"),
-                            wayland::Event::ToggleFullscreen => {
-                                let fullscreen = change_mode(&FULLSCREEN, ModeChange::Toggle, |fullscreen| {
-                                    display.set_fullscreen(fullscreen)
-                                });
-                                tracing::info!(?fullscreen, "native Wayland window toggled fullscreen");
+                            wayland::Event::ToggleFullscreen(fullscreen) => {
+                                display.set_fullscreen(fullscreen);
+                                tracing::info!(fullscreen, "native Wayland window toggled fullscreen");
                             }
                         }
                     }
@@ -663,10 +613,8 @@ fn pump_events(display: &'static DisplayServer, handle: WindowHandle) {
                                 if !return_down && last_return_release_time != Some(time) {
                                     return_down = true;
                                     if (state & x11::MOD1_MASK) != 0 {
-                                        let fullscreen = change_mode(&FULLSCREEN, ModeChange::Toggle, |fullscreen| {
-                                            display.set_fullscreen(xid, fullscreen)
-                                        });
-                                        tracing::info!(?fullscreen, "native X11 window toggled fullscreen");
+                                        display.toggle_fullscreen(xid);
+                                        tracing::info!("native X11 window toggled fullscreen");
                                     }
                                 }
                             }
@@ -722,8 +670,10 @@ pub extern "win64" fn PeekMessageA(
     _max: u32,
     _remove: u32,
 ) -> i32 {
-    static TOLD: std::sync::Once = std::sync::Once::new();
-    TOLD.call_once(|| tracing::info!("PeekMessageA: the native queue is always empty"));
+    static PEEKS: AtomicU64 = AtomicU64::new(0);
+    if PEEKS.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::info!("PeekMessageA: the native queue is always empty");
+    }
     0
 }
 
@@ -974,52 +924,4 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         _ => return None,
     };
     Some(addr)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn opened(fullscreen: bool) -> Mutex<FullscreenMode> {
-        let mode = Mutex::new(FullscreenMode { boot: None, now: None });
-        change_mode(&mode, ModeChange::Open(fullscreen), |_| {});
-        mode
-    }
-
-    #[test]
-    fn alt_enter_after_a_menu_change_toggles_from_the_mode_the_menu_set() {
-        // Arrange: opened fullscreen, then the menu picked windowed.
-        let mode = opened(true);
-        change_mode(&mode, ModeChange::Set(false), |_| {});
-        let left_boot = mode.lock().unwrap().changed();
-
-        // Act
-        let mut sent = None;
-        change_mode(&mode, ModeChange::Toggle, |fullscreen| sent = Some(fullscreen));
-
-        // Assert: Alt+Enter goes back to fullscreen, which is the boot mode again.
-        assert!(left_boot, "windowed after a fullscreen boot is a change");
-        assert_eq!(sent, Some(true));
-        assert!(!mode.lock().unwrap().changed());
-    }
-
-    #[test]
-    fn a_mode_change_records_and_sends_before_alt_enter_can_read_it() {
-        // Arrange: opened fullscreen; the menu's windowed request is being sent.
-        let mode = opened(true);
-        let mut sent = Vec::new();
-        let mut toggle_could_run = None;
-
-        // Act: while the menu's request is on its way, see whether Alt+Enter could take the mode.
-        change_mode(&mode, ModeChange::Set(false), |fullscreen| {
-            toggle_could_run = Some(mode.try_lock().is_ok());
-            sent.push(fullscreen);
-        });
-        change_mode(&mode, ModeChange::Toggle, |fullscreen| sent.push(fullscreen));
-
-        // Assert: Alt+Enter waits for the send, so the recorded mode is the last one sent.
-        assert_eq!(toggle_could_run, Some(false), "the record and its send are one step");
-        assert_eq!(sent, [false, true]);
-        assert_eq!(mode.lock().unwrap().now, sent.last().copied());
-    }
 }

@@ -57,10 +57,10 @@ pub(crate) fn names_handle(view: &[u32; 16]) -> bool {
 }
 
 pub(crate) fn decode(resource: &[u32; 14], view: &[u32; 16], uav: bool) -> Decoded {
-    if !is_handle(u64::from(view[10]) | u64::from(view[11]) << 32) {
+    let (address, desc, words) = views::placed_parts(resource, view);
+    if !is_handle(address) {
         return Decoded::Address;
     }
-    let (address, desc, words) = views::placed_parts(resource, view);
     match parts(address) {
         Some((_, generation)) if generation != 0 => {}
         _ => return Decoded::Refused(Refused::Shape),

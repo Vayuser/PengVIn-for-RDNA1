@@ -344,73 +344,6 @@ impl Plan {
     }
 }
 
-/// The arena's pieces (64 KiB each) by list. `held` has one `(title address, stale)` for each held
-/// piece: a piece shared by pool pages is told once, at its lowest address; `stale` means the
-/// title unmapped it and it waits out the idle window.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Footprint {
-    pub chunks: u64,
-    pub free: u64,
-    pub leaving: u64,
-    pub pooled: u64,
-    pub held: Vec<(u64, bool)>,
-    pub wait: Duration,
-    pub copy: Duration,
-}
-
-impl Footprint {
-    pub fn in_no_list(&self) -> u64 {
-        self.chunks.saturating_sub(self.held.len() as u64 + self.free + self.leaving)
-    }
-
-    /// `[held, stale]` for each of `buckets` buckets of title addresses.
-    pub fn by_bucket(&self, buckets: usize, bucket: impl Fn(u64) -> usize) -> Vec<[u64; 2]> {
-        let mut rows = vec![[0; 2]; buckets];
-        for &(at, stale) in &self.held {
-            let row = &mut rows[bucket(at).min(buckets.saturating_sub(1))];
-            row[0] += 1;
-            row[1] += u64::from(stale);
-        }
-        rows
-    }
-}
-
-/// What `Table::footprint` copies under the lock: each held page as `(title address, pool page,
-/// stale)`, in address order. `split` groups the pool-backed ones outside it.
-pub struct Counted {
-    chunks: u64,
-    free: u64,
-    leaving: u64,
-    pooled: u64,
-    pages: Vec<(u64, Option<PoolPage>, bool)>,
-}
-
-impl Counted {
-    pub fn split(self) -> Footprint {
-        let mut held = Vec::with_capacity(self.pages.len());
-        let mut shared: HashMap<PoolPage, (u64, bool)> = HashMap::new();
-        for (at, pool, stale) in self.pages {
-            match pool {
-                None => held.push((at, stale)),
-                Some(pool) => {
-                    let piece = shared.entry(pool).or_insert((at, true));
-                    piece.1 &= stale;
-                }
-            }
-        }
-        held.extend(shared.into_values());
-        Footprint {
-            chunks: self.chunks,
-            free: self.free,
-            leaving: self.leaving,
-            pooled: self.pooled,
-            held,
-            wait: Duration::ZERO,
-            copy: Duration::ZERO,
-        }
-    }
-}
-
 pub(super) struct Table {
     span: u64,
     page: u64,
@@ -454,21 +387,6 @@ impl Table {
 
     pub fn page(&self) -> u64 {
         self.page
-    }
-
-    pub fn footprint(&self) -> Counted {
-        let pages = self
-            .held
-            .iter()
-            .map(|(page, held)| (page * self.page, held.pool, held.stale.is_some()))
-            .collect();
-        Counted {
-            chunks: self.chunks.values().sum::<usize>() as u64,
-            free: self.free.len() as u64,
-            leaving: self.leaving.len() as u64,
-            pooled: self.shared.len() as u64,
-            pages,
-        }
     }
 
     fn pages(&self, at: u64, len: u64) -> std::ops::Range<u64> {
@@ -1129,35 +1047,6 @@ struct Inner<C> {
     value: u64,
 }
 
-#[derive(Default)]
-pub(crate) struct FeedState {
-    changes: Vec<Change>,
-    generation: u64,
-    fed_through: u64,
-}
-
-impl FeedState {
-    /// None means a successful scan already covered this submission.
-    pub(crate) fn begin(&self, given: Option<u64>) -> Option<u64> {
-        if given.is_some_and(|n| n != 0 && n <= self.fed_through) {
-            return None;
-        }
-        Some(self.generation)
-    }
-
-    pub(crate) fn ready(&mut self, generation: u64, covered: u64) {
-        // Other lanes can finish out of order or race a mapping change during the scan.
-        if generation == self.generation {
-            self.fed_through = self.fed_through.max(covered);
-        }
-    }
-
-    pub(crate) fn invalidate(&mut self) {
-        self.generation += 1;
-        self.fed_through = 0;
-    }
-}
-
 pub struct Arena<C: Card = VkCard> {
     base: u64,
     origin: u64,
@@ -1166,9 +1055,9 @@ pub struct Arena<C: Card = VkCard> {
     clock: VkSemaphore,
     last: AtomicU64,
     inner: Mutex<Inner<C>>,
-    /// Pending binds and the last queued issue covered by a scan. A generation change
-    /// invalidates completed and in-flight scans. Taken after inner, never with it by the feed.
-    pub(crate) feed: Mutex<FeedState>,
+    /// What the binds since the feed last asked did, in order. Taken after `inner`, and never
+    /// with it by the feed.
+    changes: Mutex<Vec<Change>>,
     pub(super) copies: Option<super::feed::Point>,
 }
 
@@ -1194,7 +1083,7 @@ impl<C: Card> Arena<C> {
                 card,
                 value: 0,
             }),
-            feed: Mutex::new(FeedState::default()),
+            changes: Mutex::new(Vec::new()),
             copies: None,
         }
     }
@@ -1223,16 +1112,8 @@ impl<C: Card> Arena<C> {
         at.checked_add(len).is_some_and(|end| end <= self.span)
     }
 
-    fn feed_state(&self) -> pengvin_probe::MutexGuard<'_, FeedState> {
-        self.feed.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub(crate) fn invalidate_feed(&self) {
-        self.feed_state().invalidate();
-    }
-
     pub fn changes(&self) -> Vec<Change> {
-        std::mem::take(&mut self.feed_state().changes)
+        std::mem::take(&mut *self.changes.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// `table` keeps `plan`, and `shown` publishes the bind's views with the bytes of pieces it
@@ -1257,12 +1138,11 @@ impl<C: Card> Arena<C> {
             .collect();
         table.done(plan, value);
         shown(table.in_use() as u64 * table.page());
-        let mut feed = self.feed_state();
-        feed.invalidate();
         if let Some(last) = last {
             self.last.store(last, Ordering::Release);
         }
-        feed.changes.extend(told);
+        let mut changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        changes.extend(told);
     }
 
     pub fn wait(&self) -> Option<(VkSemaphore, u64)> {
@@ -1284,9 +1164,10 @@ impl<C: Card> Arena<C> {
     }
 
     pub(super) fn invalidate(&self, change: Change) {
-        let mut feed = self.feed_state();
-        feed.invalidate();
-        feed.changes.push(change);
+        self.changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(change);
     }
 
     pub fn replaced(&self, at: u64, len: u64) {
@@ -1410,16 +1291,6 @@ impl<C: Card> Arena<C> {
 
     pub fn counts(&self) -> (usize, usize, usize) {
         self.inner().table.counts()
-    }
-
-    pub fn footprint(&self) -> Footprint {
-        let asked = Instant::now();
-        let (counted, wait, copy) = {
-            let inner = self.inner();
-            let locked = Instant::now();
-            (inner.table.footprint(), locked - asked, locked.elapsed())
-        };
-        Footprint { wait, copy, ..counted.split() }
     }
 
     #[cfg(test)]
@@ -1686,7 +1557,6 @@ impl Card for VkCard {
             memoryTypeIndex: self.memory_type,
         };
         let mut memory = VK_NULL_HANDLE;
-        crate::footprint::site(crate::footprint::Site::ArenaChunk);
         let made =
             unsafe { (self.allocate_memory)(self.device, &info, std::ptr::null(), &mut memory) };
         if made != VK_SUCCESS {
@@ -1722,9 +1592,7 @@ impl Card for VkCard {
             pSemaphores: &self.clock,
             pValues: &value,
         };
-        let waited = super::context::wait_gpu(u64::MAX, "VK_ERROR_DEVICE_LOST waiting for the arena", |ns| {
-            unsafe { (self.wait_semaphores)(self.device, &info, ns) }
-        });
+        let waited = unsafe { (self.wait_semaphores)(self.device, &info, u64::MAX) };
         if waited != VK_SUCCESS {
             return Err(waited);
         }
@@ -1963,11 +1831,8 @@ impl Arena<VkCard> {
                 VK_ERROR_INITIALIZATION_FAILED,
             ));
         }
-        let address = address_of(buffer);
-        let base = address.wrapping_sub(origin);
-        // Out-of-range ray nodes read a uvec4 at the base with Aligned 16.
-        // Subtracting the page-aligned origin preserves that alignment.
-        if address == 0 || !address.is_multiple_of(16) {
+        let base = address_of(buffer).wrapping_sub(origin);
+        if address_of(buffer) == 0 {
             return give_up(failed(
                 "vkGetBufferDeviceAddress",
                 VK_ERROR_INITIALIZATION_FAILED,
@@ -2093,49 +1958,6 @@ pub(super) mod tests {
         let out = (plan.binds(PAGE), plan.behind_lanes);
         table.done(plan, value);
         out
-    }
-
-    #[test]
-    fn held_free_and_leaving_pieces_add_up_to_the_chunks_and_the_held_split_by_bucket() {
-        let mut t = table();
-        let now = Instant::now();
-        t.map(0, 8 * PAGE);
-        give(&mut t, &[(0, 8 * PAGE)], now, 1);
-        t.unmap(0, 2 * PAGE, now);
-        let split = t.footprint().split();
-        assert_eq!(split.by_bucket(2, |at| usize::from(at >= 4 * PAGE)), [[4, 2], [4, 0]]);
-        assert_eq!(split.held.len(), t.pieces());
-        assert_eq!(split.held.len() as u64 + split.free + split.leaving, split.chunks);
-        assert_eq!(split.in_no_list(), 0);
-    }
-
-    #[test]
-    fn a_piece_shared_by_two_pool_addresses_is_held_once_under_the_lowest() {
-        let mut t = table();
-        let now = Instant::now();
-        let pool = PoolPage { pool: 7, offset: 2 * PAGE };
-        let (a, b) = (PAGE, 5 * PAGE);
-        t.map(a, PAGE);
-        t.map(b, PAGE);
-        let mut next = 100u64;
-        let mut more = |_| {
-            next += 1;
-            Ok(next)
-        };
-        for (at, id) in [(a, 1), (b, 5)] {
-            let plan = t.plan_aliased(&[(at, PAGE)], &HashMap::from([(id, pool)]), now, &mut more).unwrap();
-            t.done(plan, 1);
-        }
-        let split = t.footprint().split();
-        assert_eq!((split.held.len(), split.pooled), (1, 1));
-        let rows = split.by_bucket(2, |at| usize::from(at >= 3 * PAGE));
-        assert_eq!(rows, [[1, 0], [0, 0]]);
-        assert_eq!(rows.iter().map(|row| row[0]).sum::<u64>(), t.pieces() as u64);
-        assert_eq!(split.in_no_list(), 0);
-        t.unmap(a, PAGE, now);
-        assert_eq!(t.footprint().split().held, [(a, false)]);
-        t.unmap(b, PAGE, now);
-        assert_eq!(t.footprint().split().held, [(a, true)]);
     }
 
     #[test]
@@ -2508,10 +2330,9 @@ pub(super) mod tests {
         Arena::with(card, CLOCK, 0x7f00_0000_0000, 0, SMALL, PAGE, IDLE)
     }
 
-    /// What runs with the lanes' waits.
-    pub type Then<'a> = dyn FnMut(&[(VkSemaphore, u64)]) + 'a;
-
-    pub fn lanes(stops: &std::cell::Cell<u32>) -> impl Fn(&mut Then<'_>) -> Result<(), VkResult> + '_ {
+    pub fn lanes(
+        stops: &std::cell::Cell<u32>,
+    ) -> impl Fn(&mut dyn FnMut(&[(VkSemaphore, u64)])) -> Result<(), VkResult> + '_ {
         move |then| {
             stops.set(stops.get() + 1);
             then(&LANES);
@@ -2710,13 +2531,9 @@ pub(super) mod tests {
             ]
         );
         assert!(arena.changes().is_empty(), "each change is told once");
-        let scan = arena.feed_state().begin(Some(1)).unwrap();
-        arena.feed_state().ready(scan, 2);
         arena.map(PAGE + 4096, 4096);
         arena.flush(&[(PAGE + 4096, 4096)], &lanes(&stops)).unwrap();
         assert_eq!(arena.changes(), [Change::Given(PAGE + 4096, 4096)]);
-        arena.feed_state().ready(scan, 3);
-        assert!(arena.feed_state().begin(Some(2)).is_some(), "a late scan restored stale coverage");
         arena.unmap(0, PAGE);
         arena.map(0, PAGE);
         arena.flush(&[(0, PAGE)], &lanes(&stops)).unwrap();

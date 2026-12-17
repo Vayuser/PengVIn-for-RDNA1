@@ -1,5 +1,6 @@
 
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
+#![allow(clippy::missing_safety_doc)]
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -92,7 +93,7 @@ unsafe fn wide_slice<'a>(ptr: *const u16, len: c_int) -> Option<&'a [u16]> {
 }
 
 
-pub(crate) unsafe extern "win64" fn MultiByteToWideChar(
+pub unsafe extern "win64" fn MultiByteToWideChar(
     code_page: u32,
     _flags: u32,
     src: *const c_char,
@@ -139,7 +140,7 @@ pub(crate) unsafe extern "win64" fn MultiByteToWideChar(
     wide.len() as c_int
 }
 
-pub(crate) unsafe extern "win64" fn WideCharToMultiByte(
+pub unsafe extern "win64" fn WideCharToMultiByte(
     _code_page: u32,
     _flags: u32,
     src: *const u16,
@@ -182,7 +183,7 @@ pub(crate) unsafe extern "win64" fn WideCharToMultiByte(
     out.len() as c_int
 }
 
-pub(crate) unsafe extern "win64" fn CompareStringOrdinal(
+pub unsafe extern "win64" fn CompareStringOrdinal(
     s1: *const u16,
     c1: c_int,
     s2: *const u16,
@@ -217,7 +218,7 @@ pub(crate) unsafe extern "win64" fn CompareStringOrdinal(
     }
 }
 
-pub(crate) unsafe extern "win64" fn CompareStringEx(
+pub unsafe extern "win64" fn CompareStringEx(
     _locale: *const u16,
     flags: u32,
     s1: *const u16,
@@ -249,36 +250,36 @@ fn locale_text(text: &str, buf: *mut u16, cap: c_int) -> c_int {
     wide.len() as c_int
 }
 
-pub(crate) unsafe extern "win64" fn GetUserDefaultLocaleName(buf: *mut u16, cap: c_int) -> c_int {
+pub unsafe extern "win64" fn GetUserDefaultLocaleName(buf: *mut u16, cap: c_int) -> c_int {
     locale_text("en-US", buf, cap)
 }
 
-pub(crate) unsafe extern "win64" fn GetUserDefaultGeoName(buf: *mut u16, cap: c_int) -> c_int {
+pub unsafe extern "win64" fn GetUserDefaultGeoName(buf: *mut u16, cap: c_int) -> c_int {
     locale_text("US", buf, cap)
 }
 
-pub(crate) unsafe extern "win64" fn GetSystemDefaultLocaleName(buf: *mut u16, cap: c_int) -> c_int {
+pub unsafe extern "win64" fn GetSystemDefaultLocaleName(buf: *mut u16, cap: c_int) -> c_int {
     // SAFETY: forwarded.
     unsafe { GetUserDefaultLocaleName(buf, cap) }
 }
 
-pub(crate) unsafe extern "win64" fn IsValidLocaleName(locale: *const u16) -> BOOL {
+pub unsafe extern "win64" fn IsValidLocaleName(locale: *const u16) -> BOOL {
     BOOL::from(!locale.is_null())
 }
 
-pub(crate) unsafe extern "win64" fn LocaleNameToLCID(_locale: *const u16, _flags: u32) -> u32 {
+pub unsafe extern "win64" fn LocaleNameToLCID(_locale: *const u16, _flags: u32) -> u32 {
     0x0409 // en-US
 }
 
-pub(crate) unsafe extern "win64" fn GetACP() -> u32 {
+pub unsafe extern "win64" fn GetACP() -> u32 {
     CP_UTF8
 }
 
-pub(crate) unsafe extern "win64" fn GetOEMCP() -> u32 {
+pub unsafe extern "win64" fn GetOEMCP() -> u32 {
     CP_UTF8
 }
 
-pub(crate) unsafe extern "win64" fn lstrlenW(s: *const u16) -> c_int {
+pub unsafe extern "win64" fn lstrlenW(s: *const u16) -> c_int {
     if s.is_null() {
         return 0;
     }
@@ -286,7 +287,7 @@ pub(crate) unsafe extern "win64" fn lstrlenW(s: *const u16) -> c_int {
     unsafe { crate::crt::wcslen(s) as c_int }
 }
 
-pub(crate) unsafe extern "win64" fn lstrlenA(s: *const c_char) -> c_int {
+pub unsafe extern "win64" fn lstrlenA(s: *const c_char) -> c_int {
     if s.is_null() {
         return 0;
     }
@@ -294,7 +295,7 @@ pub(crate) unsafe extern "win64" fn lstrlenA(s: *const c_char) -> c_int {
     unsafe { libc::strlen(s) as c_int }
 }
 
-pub(crate) unsafe extern "win64" fn lstrcpynW(dst: *mut u16, src: *const u16, max: c_int) -> *mut u16 {
+pub unsafe extern "win64" fn lstrcpynW(dst: *mut u16, src: *const u16, max: c_int) -> *mut u16 {
     if dst.is_null() || src.is_null() || max <= 0 {
         return null_mut();
     }
@@ -308,7 +309,7 @@ pub(crate) unsafe extern "win64" fn lstrcpynW(dst: *mut u16, src: *const u16, ma
     dst
 }
 
-pub(crate) unsafe extern "win64" fn lstrcpynA(
+pub unsafe extern "win64" fn lstrcpynA(
     dst: *mut c_char,
     src: *const c_char,
     max: c_int,
@@ -328,7 +329,7 @@ pub(crate) unsafe extern "win64" fn lstrcpynA(
 
 /// Windows' `lstrcmpW`: `CompareStringW` in the user's locale (not ordinal), as -1/0/1; a NULL
 /// string sorts before any other.
-pub(crate) unsafe extern "win64" fn lstrcmpW(s1: *const u16, s2: *const u16) -> c_int {
+pub unsafe extern "win64" fn lstrcmpW(s1: *const u16, s2: *const u16) -> c_int {
     match (s1.is_null(), s2.is_null()) {
         (true, true) => 0,
         (true, false) => -1,
@@ -721,7 +722,7 @@ unsafe fn store_message<T: Copy>(out: &[T], allocate: bool, buffer: *mut T, size
     out.len() as u32
 }
 
-pub(crate) unsafe extern "win64" fn FormatMessageA(
+pub unsafe extern "win64" fn FormatMessageA(
     flags: u32,
     source: *const c_void,
     msg_id: u32,
@@ -753,7 +754,7 @@ pub(crate) unsafe extern "win64" fn FormatMessageA(
     }
 }
 
-pub(crate) unsafe extern "win64" fn FormatMessageW(
+pub unsafe extern "win64" fn FormatMessageW(
     flags: u32,
     source: *const c_void,
     msg_id: u32,
@@ -816,7 +817,7 @@ fn code_page_info(code_page: u32) -> Option<(u32, &'static [u8])> {
     })
 }
 
-pub(crate) unsafe extern "win64" fn GetCPInfo(code_page: u32, info: *mut CPINFO) -> BOOL {
+pub unsafe extern "win64" fn GetCPInfo(code_page: u32, info: *mut CPINFO) -> BOOL {
     let Some((max, lead)) = code_page_info(code_page).filter(|_| !info.is_null()) else {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
@@ -909,7 +910,7 @@ fn sort_key(units: &[u16], ignore_case: bool) -> Vec<u8> {
     key
 }
 
-pub(crate) unsafe extern "win64" fn LCMapStringEx(
+pub unsafe extern "win64" fn LCMapStringEx(
     locale: *const u16,
     flags: u32,
     src: *const u16,
@@ -1109,7 +1110,7 @@ fn locale_value(locale: Locale, lctype: u32) -> Option<LocaleValue> {
     })
 }
 
-pub(crate) unsafe extern "win64" fn GetLocaleInfoEx(
+pub unsafe extern "win64" fn GetLocaleInfoEx(
     name: *const u16,
     lctype: u32,
     buf: *mut u16,
@@ -1397,7 +1398,7 @@ fn ctype3(u: u16) -> u16 {
     }
 }
 
-pub(crate) unsafe extern "win64" fn GetStringTypeW(
+pub unsafe extern "win64" fn GetStringTypeW(
     info_type: u32,
     src: *const u16,
     count: c_int,
@@ -1447,7 +1448,7 @@ fn fill_random(mut out: &mut [u8]) -> bool {
     true
 }
 
-pub(crate) unsafe extern "win64" fn BCryptGenRandom(
+pub unsafe extern "win64" fn BCryptGenRandom(
     _alg: HANDLE,
     buf: *mut u8,
     len: u32,
@@ -1599,7 +1600,7 @@ static BCRYPT_ALGS: LazyLock<Mutex<HashMap<usize, BcryptAlg>>> =
 static BCRYPT_HASHES: LazyLock<Mutex<HashMap<usize, Sha256>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub(crate) unsafe extern "win64" fn BCryptOpenAlgorithmProvider(
+pub unsafe extern "win64" fn BCryptOpenAlgorithmProvider(
     out: *mut HANDLE,
     alg_id: *const u16,
     _impl: *const u16,
@@ -1627,7 +1628,7 @@ pub(crate) unsafe extern "win64" fn BCryptOpenAlgorithmProvider(
     STATUS_SUCCESS
 }
 
-pub(crate) unsafe extern "win64" fn BCryptCloseAlgorithmProvider(alg: HANDLE, _flags: u32) -> NTSTATUS {
+pub unsafe extern "win64" fn BCryptCloseAlgorithmProvider(alg: HANDLE, _flags: u32) -> NTSTATUS {
     let removed = BCRYPT_ALGS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1639,7 +1640,7 @@ pub(crate) unsafe extern "win64" fn BCryptCloseAlgorithmProvider(alg: HANDLE, _f
     }
 }
 
-pub(crate) unsafe extern "win64" fn BCryptGetProperty(
+pub unsafe extern "win64" fn BCryptGetProperty(
     obj: HANDLE,
     prop: *const u16,
     out: *mut u8,
@@ -1676,7 +1677,7 @@ pub(crate) unsafe extern "win64" fn BCryptGetProperty(
     STATUS_SUCCESS
 }
 
-pub(crate) unsafe extern "win64" fn BCryptCreateHash(
+pub unsafe extern "win64" fn BCryptCreateHash(
     alg: HANDLE,
     out: *mut HANDLE,
     _obj_buf: *mut u8,
@@ -1705,7 +1706,7 @@ pub(crate) unsafe extern "win64" fn BCryptCreateHash(
     STATUS_SUCCESS
 }
 
-pub(crate) unsafe extern "win64" fn BCryptHashData(
+pub unsafe extern "win64" fn BCryptHashData(
     hash: HANDLE,
     input: *const u8,
     len: u32,
@@ -1725,7 +1726,7 @@ pub(crate) unsafe extern "win64" fn BCryptHashData(
     STATUS_SUCCESS
 }
 
-pub(crate) unsafe extern "win64" fn BCryptFinishHash(
+pub unsafe extern "win64" fn BCryptFinishHash(
     hash: HANDLE,
     out: *mut u8,
     len: u32,
@@ -1744,7 +1745,7 @@ pub(crate) unsafe extern "win64" fn BCryptFinishHash(
     STATUS_SUCCESS
 }
 
-pub(crate) unsafe extern "win64" fn BCryptDestroyHash(hash: HANDLE) -> NTSTATUS {
+pub unsafe extern "win64" fn BCryptDestroyHash(hash: HANDLE) -> NTSTATUS {
     BCRYPT_HASHES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1762,23 +1763,23 @@ pub struct GUID {
     pub data4: [u8; 8],
 }
 
-pub(crate) unsafe extern "win64" fn CoInitialize(_reserved: *mut c_void) -> HRESULT {
+pub unsafe extern "win64" fn CoInitialize(_reserved: *mut c_void) -> HRESULT {
     S_OK
 }
 
-pub(crate) unsafe extern "win64" fn CoInitializeEx(_reserved: *mut c_void, _coinit: u32) -> HRESULT {
+pub unsafe extern "win64" fn CoInitializeEx(_reserved: *mut c_void, _coinit: u32) -> HRESULT {
     S_OK
 }
 
-pub(crate) unsafe extern "win64" fn CoUninitialize() {}
+pub unsafe extern "win64" fn CoUninitialize() {}
 
-pub(crate) unsafe extern "win64" fn RoInitialize(_init_type: c_int) -> HRESULT {
+pub unsafe extern "win64" fn RoInitialize(_init_type: c_int) -> HRESULT {
     S_OK
 }
 
-pub(crate) unsafe extern "win64" fn RoUninitialize() {}
+pub unsafe extern "win64" fn RoUninitialize() {}
 
-pub(crate) unsafe extern "win64" fn CoCreateGuid(out: *mut GUID) -> HRESULT {
+pub unsafe extern "win64" fn CoCreateGuid(out: *mut GUID) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -1800,7 +1801,7 @@ pub(crate) unsafe extern "win64" fn CoCreateGuid(out: *mut GUID) -> HRESULT {
     S_OK
 }
 
-pub(crate) unsafe extern "win64" fn StringFromGUID2(
+pub unsafe extern "win64" fn StringFromGUID2(
     guid: *const GUID,
     out: *mut u16,
     cap: c_int,
@@ -1830,17 +1831,17 @@ pub(crate) unsafe extern "win64" fn StringFromGUID2(
     units.len() as c_int
 }
 
-pub(crate) unsafe extern "win64" fn CoTaskMemAlloc(size: usize) -> *mut c_void {
+pub unsafe extern "win64" fn CoTaskMemAlloc(size: usize) -> *mut c_void {
     // SAFETY: standard allocator.
     unsafe { crate::crt::malloc(size) }
 }
 
-pub(crate) unsafe extern "win64" fn CoTaskMemRealloc(ptr: *mut c_void, size: usize) -> *mut c_void {
+pub unsafe extern "win64" fn CoTaskMemRealloc(ptr: *mut c_void, size: usize) -> *mut c_void {
     // SAFETY: standard allocator.
     unsafe { crate::crt::realloc(ptr, size) }
 }
 
-pub(crate) unsafe extern "win64" fn CoTaskMemFree(ptr: *mut c_void) {
+pub unsafe extern "win64" fn CoTaskMemFree(ptr: *mut c_void) {
     // SAFETY: standard allocator.
     unsafe { crate::crt::free(ptr) }
 }
@@ -1900,7 +1901,7 @@ unsafe fn release(obj: *mut c_void) {
 /// VT_EMPTY). An unknown type is zeroed too, with STG_E_INVALIDPARAMETER, as Windows does.
 /// BSTRs and SAFEARRAYs are left alone: nothing here allocates them (no `SysAllocString` or
 /// `SafeArrayCreate`), so there is no allocator to give them back to.
-pub(crate) unsafe extern "win64" fn PropVariantClear(pv: *mut PROPVARIANT) -> HRESULT {
+pub unsafe extern "win64" fn PropVariantClear(pv: *mut PROPVARIANT) -> HRESULT {
     if pv.is_null() {
         return S_OK;
     }
@@ -1959,7 +1960,7 @@ pub(crate) unsafe extern "win64" fn PropVariantClear(pv: *mut PROPVARIANT) -> HR
 }
 
 
-pub(crate) unsafe extern "win64" fn EventRegister(
+pub unsafe extern "win64" fn EventRegister(
     _provider: *const GUID,
     _cb: *const c_void,
     _ctx: *mut c_void,
@@ -1972,11 +1973,11 @@ pub(crate) unsafe extern "win64" fn EventRegister(
     ERROR_SUCCESS
 }
 
-pub(crate) unsafe extern "win64" fn EventUnregister(_handle: u64) -> u32 {
+pub unsafe extern "win64" fn EventUnregister(_handle: u64) -> u32 {
     ERROR_SUCCESS
 }
 
-pub(crate) unsafe extern "win64" fn EventWrite(
+pub unsafe extern "win64" fn EventWrite(
     _handle: u64,
     _desc: *const c_void,
     _count: u32,
@@ -1985,7 +1986,7 @@ pub(crate) unsafe extern "win64" fn EventWrite(
     ERROR_SUCCESS
 }
 
-pub(crate) unsafe extern "win64" fn EventWriteTransfer(
+pub unsafe extern "win64" fn EventWriteTransfer(
     _handle: u64,
     _desc: *const c_void,
     _act: *const GUID,
@@ -1996,15 +1997,15 @@ pub(crate) unsafe extern "win64" fn EventWriteTransfer(
     ERROR_SUCCESS
 }
 
-pub(crate) unsafe extern "win64" fn EventEnabled(_handle: u64, _desc: *const c_void) -> u8 {
+pub unsafe extern "win64" fn EventEnabled(_handle: u64, _desc: *const c_void) -> u8 {
     0
 }
 
-pub(crate) unsafe extern "win64" fn EventProviderEnabled(_handle: u64, _level: u8, _kw: u64) -> u8 {
+pub unsafe extern "win64" fn EventProviderEnabled(_handle: u64, _level: u8, _kw: u64) -> u8 {
     0
 }
 
-pub(crate) unsafe extern "win64" fn EventSetInformation(
+pub unsafe extern "win64" fn EventSetInformation(
     _handle: u64,
     _class: u32,
     _info: *const c_void,
@@ -2013,7 +2014,7 @@ pub(crate) unsafe extern "win64" fn EventSetInformation(
     ERROR_SUCCESS
 }
 
-pub(crate) unsafe extern "win64" fn GetAdaptersAddresses(
+pub unsafe extern "win64" fn GetAdaptersAddresses(
     _family: u32,
     _flags: u32,
     _reserved: *mut c_void,
@@ -2073,7 +2074,7 @@ fn winhttp_once(what: &str, detail: String) {
     }
 }
 
-pub(crate) unsafe extern "win64" fn WinHttpOpen(
+pub unsafe extern "win64" fn WinHttpOpen(
     _agent: *const u16,
     access: u32,
     _proxy: *const u16,
@@ -2090,7 +2091,7 @@ pub(crate) unsafe extern "win64" fn WinHttpOpen(
 
 /// No server is reachable: `ERROR_WINHTTP_CANNOT_CONNECT`, as the Wine path gives for any
 /// server that is not loopback (nothing answers on loopback natively).
-pub(crate) unsafe extern "win64" fn WinHttpConnect(
+pub unsafe extern "win64" fn WinHttpConnect(
     session: HANDLE,
     server: *const u16,
     port: u16,
@@ -2111,7 +2112,7 @@ pub(crate) unsafe extern "win64" fn WinHttpConnect(
     null_mut()
 }
 
-pub(crate) unsafe extern "win64" fn WinHttpOpenRequest(
+pub unsafe extern "win64" fn WinHttpOpenRequest(
     connect: HANDLE,
     _verb: *const u16,
     _object: *const u16,
@@ -2124,7 +2125,7 @@ pub(crate) unsafe extern "win64" fn WinHttpOpenRequest(
     null_mut()
 }
 
-pub(crate) unsafe extern "win64" fn WinHttpSendRequest(
+pub unsafe extern "win64" fn WinHttpSendRequest(
     request: HANDLE,
     _headers: *const u16,
     _headers_len: u32,
@@ -2136,14 +2137,14 @@ pub(crate) unsafe extern "win64" fn WinHttpSendRequest(
     winhttp_bad_handle(request)
 }
 
-pub(crate) unsafe extern "win64" fn WinHttpReceiveResponse(
+pub unsafe extern "win64" fn WinHttpReceiveResponse(
     request: HANDLE,
     _reserved: *mut c_void,
 ) -> BOOL {
     winhttp_bad_handle(request)
 }
 
-pub(crate) unsafe extern "win64" fn WinHttpReadData(
+pub unsafe extern "win64" fn WinHttpReadData(
     request: HANDLE,
     _buf: *mut c_void,
     _to_read: u32,
@@ -2152,7 +2153,7 @@ pub(crate) unsafe extern "win64" fn WinHttpReadData(
     winhttp_bad_handle(request)
 }
 
-pub(crate) unsafe extern "win64" fn WinHttpWriteData(
+pub unsafe extern "win64" fn WinHttpWriteData(
     request: HANDLE,
     _buf: *const c_void,
     _to_write: u32,
@@ -2161,14 +2162,14 @@ pub(crate) unsafe extern "win64" fn WinHttpWriteData(
     winhttp_bad_handle(request)
 }
 
-pub(crate) unsafe extern "win64" fn WinHttpQueryDataAvailable(
+pub unsafe extern "win64" fn WinHttpQueryDataAvailable(
     request: HANDLE,
     _available: *mut u32,
 ) -> BOOL {
     winhttp_bad_handle(request)
 }
 
-pub(crate) unsafe extern "win64" fn WinHttpQueryHeaders(
+pub unsafe extern "win64" fn WinHttpQueryHeaders(
     request: HANDLE,
     _level: u32,
     _name: *const u16,
@@ -2182,7 +2183,7 @@ pub(crate) unsafe extern "win64" fn WinHttpQueryHeaders(
 /// A session's option as `WinHttpSetOption` set it; one it never set is
 /// `ERROR_INVALID_PARAMETER`. Too small a buffer is `ERROR_INSUFFICIENT_BUFFER` with the size
 /// it needs. NULL is no session (Wine takes no global option on it).
-pub(crate) unsafe extern "win64" fn WinHttpQueryOption(
+pub unsafe extern "win64" fn WinHttpQueryOption(
     handle: HANDLE,
     option: u32,
     buf: *mut c_void,
@@ -2214,7 +2215,7 @@ pub(crate) unsafe extern "win64" fn WinHttpQueryOption(
     1
 }
 
-pub(crate) unsafe extern "win64" fn WinHttpSetOption(
+pub unsafe extern "win64" fn WinHttpSetOption(
     handle: HANDLE,
     option: u32,
     buf: *mut c_void,
@@ -2245,7 +2246,7 @@ pub(crate) unsafe extern "win64" fn WinHttpSetOption(
     1
 }
 
-pub(crate) unsafe extern "win64" fn WinHttpSetTimeouts(
+pub unsafe extern "win64" fn WinHttpSetTimeouts(
     handle: HANDLE,
     resolve: c_int,
     connect: c_int,
@@ -2262,7 +2263,7 @@ pub(crate) unsafe extern "win64" fn WinHttpSetTimeouts(
     winhttp_bad_handle(handle)
 }
 
-pub(crate) unsafe extern "win64" fn WinHttpAddRequestHeaders(
+pub unsafe extern "win64" fn WinHttpAddRequestHeaders(
     request: HANDLE,
     headers: *const u16,
     len: u32,
@@ -2277,7 +2278,7 @@ pub(crate) unsafe extern "win64" fn WinHttpAddRequestHeaders(
 
 /// Closes a session; a callback that asked for `HANDLE_CLOSING` hears of it first, on this
 /// thread, with the session's context value.
-pub(crate) unsafe extern "win64" fn WinHttpCloseHandle(handle: HANDLE) -> BOOL {
+pub unsafe extern "win64" fn WinHttpCloseHandle(handle: HANDLE) -> BOOL {
     let Some(session) = http_sessions().remove(&(handle as usize)) else {
         set_last_error(ERROR_INVALID_HANDLE);
         return 0;
@@ -2318,7 +2319,7 @@ fn websocket_bad_handle(handle: HANDLE) -> u32 {
     }
 }
 
-pub(crate) unsafe extern "win64" fn WinHttpWebSocketCompleteUpgrade(
+pub unsafe extern "win64" fn WinHttpWebSocketCompleteUpgrade(
     request: HANDLE,
     _context: usize,
 ) -> HANDLE {
@@ -2326,7 +2327,7 @@ pub(crate) unsafe extern "win64" fn WinHttpWebSocketCompleteUpgrade(
     null_mut()
 }
 
-pub(crate) unsafe extern "win64" fn WinHttpWebSocketSend(
+pub unsafe extern "win64" fn WinHttpWebSocketSend(
     socket: HANDLE,
     _kind: u32,
     _buffer: *const c_void,
@@ -2335,7 +2336,7 @@ pub(crate) unsafe extern "win64" fn WinHttpWebSocketSend(
     websocket_bad_handle(socket)
 }
 
-pub(crate) unsafe extern "win64" fn WinHttpWebSocketReceive(
+pub unsafe extern "win64" fn WinHttpWebSocketReceive(
     socket: HANDLE,
     _buffer: *mut c_void,
     _len: u32,
@@ -2345,7 +2346,7 @@ pub(crate) unsafe extern "win64" fn WinHttpWebSocketReceive(
     websocket_bad_handle(socket)
 }
 
-pub(crate) unsafe extern "win64" fn WinHttpWebSocketShutdown(
+pub unsafe extern "win64" fn WinHttpWebSocketShutdown(
     socket: HANDLE,
     _status: u16,
     _reason: *const c_void,
@@ -2354,7 +2355,7 @@ pub(crate) unsafe extern "win64" fn WinHttpWebSocketShutdown(
     websocket_bad_handle(socket)
 }
 
-pub(crate) unsafe extern "win64" fn WinHttpWebSocketClose(
+pub unsafe extern "win64" fn WinHttpWebSocketClose(
     socket: HANDLE,
     _status: u16,
     _reason: *const c_void,
@@ -2363,7 +2364,7 @@ pub(crate) unsafe extern "win64" fn WinHttpWebSocketClose(
     websocket_bad_handle(socket)
 }
 
-pub(crate) unsafe extern "win64" fn WinHttpWebSocketQueryCloseStatus(
+pub unsafe extern "win64" fn WinHttpWebSocketQueryCloseStatus(
     socket: HANDLE,
     _status: *mut u16,
     _reason: *mut c_void,
@@ -2375,7 +2376,7 @@ pub(crate) unsafe extern "win64" fn WinHttpWebSocketQueryCloseStatus(
 
 const WINHTTP_INVALID_STATUS_CALLBACK: *mut c_void = usize::MAX as *mut c_void;
 
-pub(crate) unsafe extern "win64" fn WinHttpSetStatusCallback(
+pub unsafe extern "win64" fn WinHttpSetStatusCallback(
     handle: HANDLE,
     callback: *mut c_void,
     flags: u32,
@@ -2653,7 +2654,7 @@ fn crack_url(c: &mut CrackedUrl, uc: &mut URL_COMPONENTS, colon: usize) -> Resul
     Ok(scheme)
 }
 
-pub(crate) unsafe extern "win64" fn WinHttpCrackUrl(
+pub unsafe extern "win64" fn WinHttpCrackUrl(
     url: *const u16,
     len: u32,
     flags: u32,
@@ -2719,7 +2720,7 @@ static CERT_STORE_IDS: LazyLock<Mutex<HashSet<usize>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 static NEXT_CERT_STORE: AtomicUsize = AtomicUsize::new(0x5300_0000);
 
-pub(crate) unsafe extern "win64" fn CertOpenSystemStoreW(_prov: usize, protocol: *const u16) -> HANDLE {
+pub unsafe extern "win64" fn CertOpenSystemStoreW(_prov: usize, protocol: *const u16) -> HANDLE {
     if protocol.is_null() {
         set_last_error(E_INVALIDARG as u32);
         return null_mut();
@@ -2733,7 +2734,7 @@ pub(crate) unsafe extern "win64" fn CertOpenSystemStoreW(_prov: usize, protocol:
 }
 
 // An empty store holds no chain; Wine's is a bare stub that returns NULL.
-pub(crate) unsafe extern "win64" fn CertFindChainInStore(
+pub unsafe extern "win64" fn CertFindChainInStore(
     _store: HANDLE,
     _encoding: u32,
     _find_flags: u32,
@@ -2745,9 +2746,9 @@ pub(crate) unsafe extern "win64" fn CertFindChainInStore(
     std::ptr::null()
 }
 
-pub(crate) unsafe extern "win64" fn CertFreeCertificateChain(_chain: *const c_void) {}
+pub unsafe extern "win64" fn CertFreeCertificateChain(_chain: *const c_void) {}
 
-pub(crate) unsafe extern "win64" fn CertCloseStore(store: HANDLE, _flags: u32) -> BOOL {
+pub unsafe extern "win64" fn CertCloseStore(store: HANDLE, _flags: u32) -> BOOL {
     if store.is_null() {
         return 1;
     }
@@ -2758,32 +2759,32 @@ pub(crate) unsafe extern "win64" fn CertCloseStore(store: HANDLE, _flags: u32) -
     BOOL::from(closed)
 }
 
-pub(crate) unsafe extern "win64" fn OutputDebugStringA(s: *const c_char) {
+pub unsafe extern "win64" fn OutputDebugStringA(s: *const c_char) {
     if !s.is_null() {
         // SAFETY: NUL-terminated C string.
         let _ = unsafe { CStr::from_ptr(s) };
     }
 }
 
-pub(crate) unsafe extern "win64" fn OutputDebugStringW(s: *const u16) {
+pub unsafe extern "win64" fn OutputDebugStringW(s: *const u16) {
     if !s.is_null() {
         // SAFETY: NUL-terminated UTF-16 string.
         let _ = unsafe { wide_to_string(s) };
     }
 }
 
-pub(crate) unsafe extern "win64" fn IsDebuggerPresent() -> BOOL {
+pub unsafe extern "win64" fn IsDebuggerPresent() -> BOOL {
     0
 }
 
 /// `DebugBreak`: a breakpoint exception where it was called, as on Windows; with no debugger the
 /// title's handlers see it, then the process ends on it.
-pub(crate) unsafe extern "win64" fn DebugBreak() {
+pub unsafe extern "win64" fn DebugBreak() {
     // SAFETY: raises SIGTRAP, which the native exception dispatch reports as `STATUS_BREAKPOINT`.
     unsafe { std::arch::asm!("int3", options(nomem, nostack)) };
 }
 
-pub(crate) unsafe extern "win64" fn CheckRemoteDebuggerPresent(_proc: HANDLE, out: *mut BOOL) -> BOOL {
+pub unsafe extern "win64" fn CheckRemoteDebuggerPresent(_proc: HANDLE, out: *mut BOOL) -> BOOL {
     if !out.is_null() {
         // SAFETY: caller's writable pointer.
         unsafe { *out = 0 };
@@ -2793,11 +2794,11 @@ pub(crate) unsafe extern "win64" fn CheckRemoteDebuggerPresent(_proc: HANDLE, ou
 
 const POINTER_COOKIE: usize = 0x5A3C_96E1_74D2_B805;
 
-pub(crate) unsafe extern "win64" fn EncodePointer(ptr: *mut c_void) -> *mut c_void {
+pub unsafe extern "win64" fn EncodePointer(ptr: *mut c_void) -> *mut c_void {
     ((ptr as usize) ^ POINTER_COOKIE) as *mut c_void
 }
 
-pub(crate) unsafe extern "win64" fn DecodePointer(ptr: *mut c_void) -> *mut c_void {
+pub unsafe extern "win64" fn DecodePointer(ptr: *mut c_void) -> *mut c_void {
     ((ptr as usize) ^ POINTER_COOKIE) as *mut c_void
 }
 
@@ -2840,7 +2841,7 @@ fn set_env_var(key: &str, value: Option<String>) -> bool {
     true
 }
 
-pub(crate) unsafe extern "win64" fn SetEnvironmentVariableA(name: *const c_char, value: *const c_char) -> BOOL {
+pub unsafe extern "win64" fn SetEnvironmentVariableA(name: *const c_char, value: *const c_char) -> BOOL {
     // SAFETY: NUL-terminated C strings or null.
     let (key, value) = unsafe { (narrow_to_string(name), narrow_to_string(value)) };
     if key.is_some_and(|key| set_env_var(&key, value)) {
@@ -2850,7 +2851,7 @@ pub(crate) unsafe extern "win64" fn SetEnvironmentVariableA(name: *const c_char,
     0
 }
 
-pub(crate) unsafe extern "win64" fn SetEnvironmentVariableW(name: *const u16, value: *const u16) -> BOOL {
+pub unsafe extern "win64" fn SetEnvironmentVariableW(name: *const u16, value: *const u16) -> BOOL {
     // SAFETY: NUL-terminated UTF-16 strings or null.
     let (key, value) = unsafe { (wide_to_string(name), wide_to_string(value)) };
     if key.is_some_and(|key| set_env_var(&key, value)) {
@@ -2860,7 +2861,7 @@ pub(crate) unsafe extern "win64" fn SetEnvironmentVariableW(name: *const u16, va
     0
 }
 
-pub(crate) unsafe extern "win64" fn _putenv_s(name: *const c_char, value: *const c_char) -> c_int {
+pub unsafe extern "win64" fn _putenv_s(name: *const c_char, value: *const c_char) -> c_int {
     // SAFETY: NUL-terminated C strings or null.
     let (key, value) = unsafe { (narrow_to_string(name), narrow_to_string(value)) };
     if let (Some(key), Some(value)) = (key, value)
@@ -2875,14 +2876,14 @@ pub(crate) unsafe extern "win64" fn _putenv_s(name: *const c_char, value: *const
 /// The CRT's `getenv_s` over the title's environment: the value and its NUL into `buffer`, and
 /// `*required` its size with the NUL (0 and "" for a variable that is not set); `ERANGE` with ""
 /// when `count` is short, `EINVAL` for a null name or `required`.
-pub(crate) unsafe extern "win64" fn getenv_s(required: *mut usize, buffer: *mut c_char, count: usize, name: *const c_char) -> c_int {
+pub unsafe extern "win64" fn getenv_s(required: *mut usize, buffer: *mut c_char, count: usize, name: *const c_char) -> c_int {
     // SAFETY: a NUL-terminated C string or null.
     let value = unsafe { narrow_to_string(name) }.and_then(|key| env_var(&key));
     // SAFETY: the caller's contract.
     unsafe { copy_env(value.map(String::into_bytes), name.is_null(), required, buffer.cast(), count) }
 }
 
-pub(crate) unsafe extern "win64" fn _wgetenv_s(required: *mut usize, buffer: *mut u16, count: usize, name: *const u16) -> c_int {
+pub unsafe extern "win64" fn _wgetenv_s(required: *mut usize, buffer: *mut u16, count: usize, name: *const u16) -> c_int {
     // SAFETY: a NUL-terminated UTF-16 string or null.
     let value = unsafe { wide_to_string(name) }.and_then(|key| env_var(&key));
     let value = value.map(|v| v.encode_utf16().collect());
@@ -2916,7 +2917,7 @@ unsafe fn copy_env<T: Copy + Default>(value: Option<Vec<T>>, no_name: bool, requ
     0
 }
 
-pub(crate) unsafe extern "win64" fn GetEnvironmentVariableW(
+pub unsafe extern "win64" fn GetEnvironmentVariableW(
     name: *const u16,
     buf: *mut u16,
     size: u32,
@@ -2942,7 +2943,7 @@ pub(crate) unsafe extern "win64" fn GetEnvironmentVariableW(
     units.len() as u32
 }
 
-pub(crate) unsafe extern "win64" fn GetEnvironmentVariableA(
+pub unsafe extern "win64" fn GetEnvironmentVariableA(
     name: *const c_char,
     buf: *mut c_char,
     size: u32,
@@ -2983,7 +2984,7 @@ pub struct SYSTEM_INFO {
     pub wProcessorRevision: u16,
 }
 
-pub(crate) unsafe extern "win64" fn GetSystemInfo(out: *mut SYSTEM_INFO) {
+pub unsafe extern "win64" fn GetSystemInfo(out: *mut SYSTEM_INFO) {
     if out.is_null() {
         return;
     }
@@ -3011,7 +3012,7 @@ pub(crate) unsafe extern "win64" fn GetSystemInfo(out: *mut SYSTEM_INFO) {
     }
 }
 
-pub(crate) unsafe extern "win64" fn SymInitialize(
+pub unsafe extern "win64" fn SymInitialize(
     _proc: HANDLE,
     _search_path: *const c_char,
     _invade: BOOL,
@@ -3019,7 +3020,7 @@ pub(crate) unsafe extern "win64" fn SymInitialize(
     1
 }
 
-pub(crate) unsafe extern "win64" fn SymCleanup(_proc: HANDLE) -> BOOL {
+pub unsafe extern "win64" fn SymCleanup(_proc: HANDLE) -> BOOL {
     1
 }
 
@@ -3030,10 +3031,6 @@ const RRF_NOEXPAND: u32 = 0x1000_0000;
 
 /// No key has a value, as in the Wine path's prefix (`ERROR_FILE_NOT_FOUND`); arguments Wine's
 /// kernelbase refuses before opening the key are `ERROR_INVALID_PARAMETER`.
-///
-/// # Safety
-///
-/// Nothing is dereferenced; the arguments are those of Windows' `RegGetValueW`.
 pub unsafe extern "win64" fn RegGetValueW(
     _key: HANDLE,
     _sub_key: *const u16,
@@ -3056,10 +3053,6 @@ pub unsafe extern "win64" fn RegGetValueW(
 /// `GetPackagesByPackageFamily`: no package of any family is installed, as in the Wine path's
 /// prefix: no names and no buffer needed. Only missing counts are refused, as in Wine's
 /// kernelbase.
-///
-/// # Safety
-///
-/// `count` and `buffer_len` are each null or valid to write.
 pub unsafe extern "win64" fn GetPackagesByPackageFamily(
     _family: *const u16,
     count: *mut u32,
@@ -3083,11 +3076,11 @@ const APPMODEL_ERROR_NO_PACKAGE: u32 = 15700;
 /// `GetCurrentPackageId`: the process has no package identity, as in the Wine path's prefix.
 /// `msvcp140` looks it up by name to ask whether it runs packaged; natively `GetProcAddress`
 /// gave it NULL. Neither count nor buffer is touched.
-pub(crate) unsafe extern "win64" fn GetCurrentPackageId(_buffer_len: *mut u32, _buffer: *mut u8) -> u32 {
+pub unsafe extern "win64" fn GetCurrentPackageId(_buffer_len: *mut u32, _buffer: *mut u8) -> u32 {
     APPMODEL_ERROR_NO_PACKAGE
 }
 
-pub(crate) unsafe extern "win64" fn MiniDumpWriteDump(
+pub unsafe extern "win64" fn MiniDumpWriteDump(
     _proc: HANDLE,
     _pid: u32,
     _file: HANDLE,

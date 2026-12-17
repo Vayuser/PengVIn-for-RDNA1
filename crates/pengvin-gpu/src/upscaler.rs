@@ -1,41 +1,6 @@
 //! The upscaler the title's upscaling runs on, as the performance HUD names it.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-// Snapshot the three independent Vulkan presentation paths at scene boundaries.
-// A title present can go through a replacement swapchain, so count its output
-// only at the actual Vulkan call. A paced batch may span a sample boundary.
-static RENDERED: AtomicU64 = AtomicU64::new(0);
-static DIRECT: AtomicU64 = AtomicU64::new(0);
-static PACED: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn rendered(direct: bool) {
-    if direct {
-        DIRECT.fetch_add(1, Ordering::Relaxed);
-    }
-    RENDERED.fetch_add(1, Ordering::Relaxed);
-}
-
-pub(crate) fn paced() {
-    PACED.fetch_add(1, Ordering::Relaxed);
-}
-
-pub(crate) fn generation_state() -> (crate::vk::framegen::FrameGen, u64) {
-    crate::vk::dlssg::state().unwrap_or_else(crate::vk::framegen::state)
-}
-
-pub fn scene_stamp() -> String {
-    let rendered = RENDERED.load(Ordering::Relaxed);
-    let direct = DIRECT.load(Ordering::Relaxed);
-    let paced = PACED.load(Ordering::Relaxed);
-    let amd = pengvin_win32::vk_thunk::dll_presents();
-    let generated = generation_state().1;
-    let dispatches = crate::external::upscaler_dispatches();
-    let provider = runs().map_or_else(|| "none".into(), |r| r.name.replace(' ', "_"));
-    format!(" rendered={rendered} direct={direct} paced={paced} amd={amd} generated={generated} dispatches={dispatches} provider={provider}")
-}
-
 
 use pengvin_loader::resolution::Fsr4Preset;
 
@@ -52,84 +17,23 @@ static RUNS: Mutex<Option<Runs>> = Mutex::new(None);
 
 /// An upscaler context was made on AMD's DLL: `provider` is its version ("4.1.2"), `model` the network it runs
 /// ("fp8", "int8", "none").
-pub fn created(provider: &str, model: &str) -> Provider {
-    fsr(provider, model, Fsr4Preset::asked())
-}
-
-pub fn fsr(provider: &str, model: &str, preset: Option<Fsr4Preset>) -> Provider {
-    let runs = describe(provider, model, preset);
+pub fn created(provider: &str, model: &str) {
+    let runs = describe(provider, model, Fsr4Preset::asked());
     *RUNS.lock().unwrap_or_else(|e| e.into_inner()) = Some(runs);
-    match provider.split('.').next() {
-        Some("3") => Provider::Fsr3,
-        Some("4") => Provider::Fsr4,
-        _ => Provider::Unknown,
-    }
 }
 
-pub fn xess(version: &str, quality: Fsr4Preset) {
-    let mut runs = describe("", "none", Some(quality));
-    runs.name = format!("XeSS {version}");
-    *RUNS.lock().unwrap_or_else(|e| e.into_inner()) = Some(runs);
-    dispatched(Provider::Xess);
-}
-
+/// The last upscaler context on AMD's DLL was destroyed: the title upscales on nothing of AMD's until the next.
 pub fn destroyed() {
-    dispatched(Provider::Unknown);
     *RUNS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Provider {
-    Unknown,
-    Fsr3,
-    Fsr4,
-    Dlss,
-    Xess,
-}
-
-static ACTIVE: AtomicU64 = AtomicU64::new(0);
-
-pub fn dispatched(provider: Provider) {
-    let tag = provider as u64;
-    let _ = ACTIVE.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
-        (old & 0xff != tag).then(|| (old & !0xff).wrapping_add(256) | tag)
-    });
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Dispatch(u64);
-
-pub fn dispatch() -> Dispatch {
-    Dispatch(ACTIVE.load(Ordering::Relaxed))
-}
-
-impl Dispatch {
-    pub fn provider(self) -> Provider {
-        match self.0 as u8 {
-            n if n == Provider::Fsr3 as u8 => Provider::Fsr3,
-            n if n == Provider::Fsr4 as u8 => Provider::Fsr4,
-            n if n == Provider::Dlss as u8 => Provider::Dlss,
-            n if n == Provider::Xess as u8 => Provider::Xess,
-            _ => Provider::Unknown,
-        }
-    }
-}
-
 pub(crate) fn runs() -> Option<Runs> {
-    match dispatch().provider() {
-        Provider::Dlss => Some(Runs { name: "DLSS".into(), note: "Preset M".into() }),
-        _ => RUNS.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-    }
+    RUNS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// The frame generation AMD's DLL runs, as the HUD names it: "FSR 4.0.1" and "ML" for the
 /// machine-learned generation FSR 4 brings, "FSR 3.1.5" and "Optical flow" before it.
 pub(crate) fn frame_generation() -> Option<Runs> {
-    if let Some((mode, shown)) = crate::vk::dlssg::current() {
-        let name = if mode == crate::vk::dlssg::Mode::Xefg { "XeFG".into() } else { format!("DLSS {mode:?}") };
-        return Some(Runs { name, note: format!("{shown}×") });
-    }
     crate::vk::framegen::provider().map(|provider| describe_frame_generation(&provider))
 }
 

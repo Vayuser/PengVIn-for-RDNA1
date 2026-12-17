@@ -30,24 +30,6 @@ impl Registry {
         }
     }
 
-    fn vacant(&self) -> Option<(usize, &Slot)> {
-        let i = self.filled.load(Ordering::Relaxed).trailing_ones() as usize;
-        self.slots.get(i).map(|slot| (i, slot))
-    }
-
-    #[inline]
-    fn occupied(&self) -> impl Iterator<Item = &Slot> {
-        let mut mask = self.filled.load(Ordering::Acquire);
-        std::iter::from_fn(move || {
-            if mask == 0 {
-                return None;
-            }
-            let i = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            Some(&self.slots[i])
-        })
-    }
-
     pub(crate) fn add(&self, at: usize, len: usize) -> bool {
         let Some(end) = at.checked_add(len).filter(|_| at != 0 && len != 0) else {
             return false;
@@ -56,12 +38,12 @@ impl Registry {
         if self.touches(at, len) {
             return false;
         }
-        let Some((i, slot)) = self.vacant() else {
+        let Some(slot) = self.slots.iter().find(|s| s.start.load(Ordering::Acquire) == 0) else {
             return false;
         };
         slot.end.store(end, Ordering::Relaxed);
         slot.start.store(at, Ordering::Release);
-        self.filled.fetch_or(1 << i, Ordering::Release);
+        self.filled.fetch_add(1, Ordering::Release);
         true
     }
 
@@ -73,13 +55,13 @@ impl Registry {
         let cut_end = at.saturating_add(len);
         let mut gone = Vec::new();
         let mut keep = Vec::new();
-        for (i, slot) in self.slots.iter().enumerate() {
+        for slot in &self.slots {
             let start = slot.start.load(Ordering::Acquire);
             let slot_end = slot.end.load(Ordering::Relaxed);
             if start != 0 && start < cut_end && at < slot_end {
                 slot.start.store(0, Ordering::Release);
                 slot.end.store(0, Ordering::Relaxed);
-                self.filled.fetch_and(!(1 << i), Ordering::Release);
+                self.filled.fetch_sub(1, Ordering::Release);
                 let ov_start = start.max(at);
                 let ov_end = slot_end.min(cut_end);
                 gone.push((ov_start, ov_end - ov_start));
@@ -92,10 +74,10 @@ impl Registry {
             }
         }
         for (s, e) in keep {
-            if let Some((i, slot)) = self.vacant() {
+            if let Some(slot) = self.slots.iter().find(|slot| slot.start.load(Ordering::Acquire) == 0) {
                 slot.end.store(e, Ordering::Relaxed);
                 slot.start.store(s, Ordering::Release);
-                self.filled.fetch_or(1 << i, Ordering::Release);
+                self.filled.fetch_add(1, Ordering::Release);
             } else {
                 gone.push((s, e - s));
             }
@@ -104,29 +86,24 @@ impl Registry {
     }
 
     pub(crate) fn holds(&self, at: usize, len: usize) -> bool {
+        if self.filled.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let Some(end) = at.checked_add(len) else {
             return false;
         };
-        self.occupied().any(|slot| {
+        self.slots.iter().any(|slot| {
             let start = slot.start.load(Ordering::Acquire);
             start != 0 && start <= at && end <= slot.end.load(Ordering::Relaxed)
         })
     }
 
-    /// Whether `[at, at + len)` is exactly one registered range, no more and no less.
-    pub(crate) fn is(&self, at: usize, len: usize) -> bool {
-        let Some(end) = at.checked_add(len).filter(|_| at != 0 && len != 0) else {
-            return false;
-        };
-        self.occupied().any(|slot| {
-            slot.start.load(Ordering::Acquire) == at && slot.end.load(Ordering::Relaxed) == end
-        })
-    }
-
-    /// Whether any byte of `[at, at + len)` (at least one byte) is in a registered range.
     pub(crate) fn touches(&self, at: usize, len: usize) -> bool {
+        if self.filled.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let end = at.saturating_add(len.max(1));
-        self.occupied().any(|slot| {
+        self.slots.iter().any(|slot| {
             let start = slot.start.load(Ordering::Acquire);
             start != 0 && start < end && at < slot.end.load(Ordering::Relaxed)
         })
@@ -156,9 +133,6 @@ pub(crate) fn card_step(cpu_only: bool, defer: bool, changed: bool) -> CardStep 
 static LEFT_OUT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 pub(crate) fn left_out(shown: bool, len: usize) {
-    if !pengvin_probe::ON {
-        return;
-    }
     let n = LEFT_OUT[usize::from(!shown)].fetch_add(1, Ordering::Relaxed) + 1;
     let bytes = LEFT_OUT[2].fetch_add(len as u64, Ordering::Relaxed) + len as u64;
     if n.is_power_of_two() {
@@ -210,13 +184,6 @@ mod tests {
         assert!(!r.holds(CPU - PAGE, 2 * PAGE));
         assert!(!r.holds(CPU + RES - PAGE, 2 * PAGE));
         assert!(r.touches(CPU - PAGE, 2 * PAGE));
-        // Only the whole reservation is it.
-        assert!(r.is(CPU, RES));
-        assert!(!r.is(CPU, RES - PAGE));
-        assert!(!r.is(CPU + PAGE, RES - PAGE));
-        assert!(!r.is(CPU - PAGE, RES + PAGE));
-        assert!(!r.is(CPU, 0));
-        // The card's twin reservation is not held.
         assert!(!r.holds(GPU, PAGE));
         assert!(!r.touches(GPU, RES));
         assert!(!r.touches(CPU + RES, PAGE));

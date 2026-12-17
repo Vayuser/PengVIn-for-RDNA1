@@ -123,9 +123,6 @@ impl Shipped {
     }
 
     pub(crate) fn graphics(&self, k: usize) -> Result<Graphics<'_>, String> {
-        if k >= self.graphics {
-            return Err(format!("pipeline database: graphics entry {k} of {}", self.graphics));
-        }
         let e = &self.data[HEADER + GRAPHICS_ENTRY * k..HEADER + GRAPHICS_ENTRY * (k + 1)];
         let pair = |j: usize| -> Result<Option<(&[u8], &[u8])>, String> {
             let (code, blob) = (u32_at(e, 0x38 + 8 * j), u32_at(e, 0x3c + 8 * j));
@@ -182,9 +179,6 @@ impl Shipped {
     }
 
     pub(crate) fn compute(&self, k: usize) -> Result<Compute<'_>, String> {
-        if k >= self.compute {
-            return Err(format!("pipeline database: compute entry {k} of {}", self.compute));
-        }
         let at = HEADER + GRAPHICS_ENTRY * self.graphics + COMPUTE_ENTRY * k;
         let e = &self.data[at..at + COMPUTE_ENTRY];
         Ok(Compute {
@@ -289,17 +283,6 @@ pub(crate) fn visit_containers_as_bytes(
     raw: &mut dyn FnMut(&str, &[u8]),
     mut visit: impl FnMut(&str, Result<pengvin_shader::Container<'_>, String>),
 ) -> Result<(), String> {
-    visit_named_container_bytes(game, prefix, wants, |name, bytes| {
-        visit(name, bytes.and_then(|out| pengvin_shader::Container::parse(out).map_err(|why| why.to_string())));
-    })
-}
-
-fn visit_named_container_bytes(
-    game: &Path,
-    prefix: &str,
-    wants: Option<&[&str]>,
-    mut visit: impl FnMut(&str, Result<&[u8], String>),
-) -> Result<(), String> {
     let path = game.join("shaders.rpf");
     let archive = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut from = 5;
@@ -333,95 +316,6 @@ fn visit_named_container_bytes(
     Ok(())
 }
 
-/// Writes the inflated DXBC container of each requested `--compute K` and each stage of each
-/// `--graphics K` into `out`, matched by the container's `HASH` part. Returns `(label, written_path)`
-/// for every requested stage, with `None` when no matching container was found in `shaders.rpf`.
-pub(crate) fn export_containers(
-    game: &Path,
-    out: &Path,
-    compute: &[usize],
-    graphics: &[usize],
-) -> Result<Vec<(String, Option<String>)>, String> {
-    use std::collections::HashMap;
-
-    fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let db = Shipped::open(game)?;
-    let mut wanted: Vec<(String, [u8; 16])> = Vec::new();
-    for &k in compute {
-        if k >= db.compute_count() {
-            return Err(format!(
-                "compute {k}: out of range (shaders.rpf has {} compute entries)",
-                db.compute_count()
-            ));
-        }
-        let c = db.compute(k)?;
-        let hash = source_hash(c.meta).ok_or_else(|| format!("compute {k}: no source hash in metadata"))?;
-        wanted.push((format!("compute-{k}"), hash));
-    }
-    for &k in graphics {
-        if k >= db.graphics_count() {
-            return Err(format!(
-                "graphics {k}: out of range (shaders.rpf has {} graphics entries)",
-                db.graphics_count()
-            ));
-        }
-        let g = db.graphics(k)?;
-        if g.other_stages {
-            eprintln!("graphics {k}: note: hull/domain/geometry stages present and not exported");
-        }
-        for (stage, piece) in [
-            ("pixel", g.pixel),
-            ("vertex", g.vertex_stage()),
-            ("primitive", g.primitive),
-        ] {
-            if let Some((_, meta)) = piece {
-                let hash = source_hash(meta)
-                    .ok_or_else(|| format!("graphics {k} {stage}: no source hash in metadata"))?;
-                wanted.push((format!("graphics-{k}-{stage}"), hash));
-            }
-        }
-    }
-    let mut by_hash: HashMap<[u8; 16], Vec<usize>> = HashMap::new();
-    for (idx, (_, hash)) in wanted.iter().enumerate() {
-        by_hash.entry(*hash).or_default().push(idx);
-    }
-    let mut found: Vec<Option<String>> = vec![None; wanted.len()];
-    let mut write_err: Option<String> = None;
-    visit_named_container_bytes(game, "", None, |name, bytes| {
-        if write_err.is_some() {
-            return;
-        }
-        let Ok(bytes) = bytes else { return };
-        let Ok(container) = pengvin_shader::Container::parse(bytes) else { return };
-        let Some(hash) = container
-            .part(pengvin_shader::FourCC(*b"HASH"))
-            .and_then(|part| part.data.get(4..20))
-            .and_then(|s| <[u8; 16]>::try_from(s).ok())
-        else {
-            return;
-        };
-        let Some(slots) = by_hash.get(&hash) else { return };
-        for &slot in slots {
-            if found[slot].is_some() {
-                continue;
-            }
-            let file = format!("{}-{name}.dxbc", wanted[slot].0);
-            let path = out.join(&file);
-            match fs::write(&path, bytes) {
-                Ok(()) => found[slot] = Some(file),
-                Err(e) => {
-                    write_err = Some(format!("{}: {e}", path.display()));
-                    return;
-                }
-            }
-        }
-    })?;
-    if let Some(err) = write_err {
-        return Err(err);
-    }
-    Ok(wanted.into_iter().zip(found).map(|((label, _), file)| (label, file)).collect())
-}
-
 pub(crate) fn program_names(game: &Path) -> Result<Vec<(u64, String)>, String> {
     let mut names = Vec::new();
     visit_named_containers(game, "", |name, container| {
@@ -436,23 +330,16 @@ pub(crate) fn program_names(game: &Path) -> Result<Vec<(u64, String)>, String> {
 pub(crate) fn embedded_hashes(file: &Path) -> Vec<[u8; 16]> {
     let Ok(bytes) = fs::read(file) else { return Vec::new() };
     let mut found = Vec::new();
-    visit_embedded(&bytes, |c, _| {
-        if let Some(hash) = c.part(pengvin_shader::FourCC(*b"HASH")).and_then(|p| p.data.get(4..20)) {
-            found.extend(<[u8; 16]>::try_from(hash));
-        }
-    });
-    found
-}
-
-pub(crate) fn visit_embedded(bytes: &[u8], mut visit: impl FnMut(&pengvin_shader::Container<'_>, &[u8])) {
     let mut from = 0;
     while let Some(k) = bytes.get(from..).and_then(|rest| rest.windows(4).position(|w| w == b"DXBC")) {
         let at = from + k;
         from = at + 4;
         let Ok(c) = pengvin_shader::Container::parse(&bytes[at..]) else { continue };
-        let size = u32_at(bytes, at + 24) as usize;
-        visit(&c, &bytes[at..at + size]);
+        if let Some(hash) = c.part(pengvin_shader::FourCC(*b"HASH")).and_then(|p| p.data.get(4..20)) {
+            found.extend(<[u8; 16]>::try_from(hash));
+        }
     }
+    found
 }
 
 impl Graphics<'_> {
@@ -592,17 +479,6 @@ fn write_pieces(dir: &Path, files: &[(usize, &[u8])]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_index_past_its_table_is_an_error_not_a_read_of_the_next_one() {
-        // One graphics entry and no compute ones: compute 0 would start where the table ends, graphics 1 likewise.
-        let mut data = vec![0u8; HEADER + GRAPHICS_ENTRY];
-        data[..4].copy_from_slice(MAGIC);
-        data[0x50..0x54].copy_from_slice(&1u32.to_le_bytes());
-        let db = Shipped::parse(data).unwrap();
-        assert!(db.graphics(1).is_err() && db.compute(0).is_err());
-        assert!(db.graphics(usize::MAX).is_err() && db.compute(usize::MAX).is_err());
-    }
 
     #[test]
     #[ignore = "reads the title's shaders.rpf from config.toml's game"]

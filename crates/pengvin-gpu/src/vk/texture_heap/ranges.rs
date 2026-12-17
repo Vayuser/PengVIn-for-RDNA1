@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
-pub const BLOCK: u64 = 16 << 20;
+pub const BLOCK: u64 = 64 << 20;
 
 /// Texture-block size for a card budget: 32 MiB under 10 GiB, 128 MiB over 12 GiB,
 /// 64 MiB between (and when the budget is unknown). `PENGVIN_TEX_BLOCK_MB` overrides,
@@ -71,18 +71,9 @@ pub struct Stats {
     pub small_blocks: u64,
     pub block_bytes: u64,
     pub used_bytes: u64,
-    pub empty_bytes: u64,
-    pub reclaimable_bytes: u64,
-    pub trimmed_bytes: u64,
     pub largest_free: u64,
     pub own: u64,
     pub own_bytes: u64,
-}
-
-struct Gap {
-    start: u64,
-    len: u64,
-    at: u64,
 }
 
 struct Block {
@@ -116,20 +107,11 @@ impl Block {
         self.by_size.remove(&(len, start));
     }
 
-    fn gap(&self, size: u64, align: u64) -> Option<Gap> {
-        self.by_size.range((size, 0)..).find_map(|&(len, start)| {
-            let at = start.next_multiple_of(align);
-            (at + size <= start + len).then_some(Gap { start, len, at })
-        })
-    }
-
     fn take(&mut self, size: u64, align: u64) -> Option<u64> {
-        let gap = self.gap(size, align)?;
-        Some(self.occupy(gap, size))
-    }
-
-    fn occupy(&mut self, gap: Gap, size: u64) -> u64 {
-        let Gap { start, len, at } = gap;
+        let (start, len, at) = self.by_size.range((size, 0)..).find_map(|&(len, start)| {
+            let at = start.next_multiple_of(align);
+            (at + size <= start + len).then_some((start, len, at))
+        })?;
         self.remove(start, len);
         if at > start {
             self.insert(start, at - start);
@@ -139,14 +121,13 @@ impl Block {
             self.insert(end, start + len - end);
         }
         self.used += size;
-        at
+        Some(at)
     }
 }
 
 pub struct Ranges {
     block: u64,
     blocks: Vec<Block>,
-    trimmed_bytes: u64,
     own: u64,
     own_bytes: u64,
 }
@@ -156,7 +137,6 @@ impl Ranges {
         Self {
             block,
             blocks: Vec::new(),
-            trimmed_bytes: 0,
             own: 0,
             own_bytes: 0,
         }
@@ -175,14 +155,10 @@ impl Ranges {
     }
 
     pub fn empty_blocks(&self) -> usize {
-        self.empty().count()
-    }
-
-    pub(super) fn empty(&self) -> impl Iterator<Item = (usize, Key)> {
         self.blocks
             .iter()
-            .enumerate()
-            .filter_map(|(i, b)| (!b.retired && b.used == 0).then_some((i, b.key)))
+            .filter(|b| !b.retired && b.used == 0)
+            .count()
     }
 
     pub fn retire(&mut self, block: usize) {
@@ -190,28 +166,9 @@ impl Ranges {
         assert!(!b.retired, "block {block} is retired already");
         assert_eq!(b.used, 0, "block {block} holds ranges");
         b.retired = true;
-        self.trimmed_bytes += self.block;
     }
 
     pub fn fit(&mut self, memory_type: u32, size: u64, align: u64) -> Fit {
-        self.place(memory_type, size, align, false)
-    }
-
-    pub(super) fn pack(&mut self, memory_type: u32, size: u64, align: u64) -> Fit {
-        self.place(memory_type, size, align, true)
-    }
-
-    pub(super) fn pack_any_class(&mut self, memory_type: u32, size: u64, align: u64) -> Option<Place> {
-        self.blocks.iter_mut().enumerate().find_map(|(block, b)| {
-            if b.retired || b.key.memory_type != memory_type {
-                return None;
-            }
-            let offset = b.take(size, align.max(1))?;
-            Some(Place { block, offset, size })
-        })
-    }
-
-    fn place(&mut self, memory_type: u32, size: u64, align: u64, pack: bool) -> Fit {
         if size > self.block {
             return Fit::Own;
         }
@@ -220,33 +177,19 @@ impl Ranges {
             class: Class::of(size),
         };
         let align = align.max(1);
-        let mut best = None;
-        let mut fullest = 0;
-        for (block, b) in self.blocks.iter().enumerate() {
-            if b.retired || b.key.memory_type != memory_type || self.block - b.used < size {
-                continue;
-            }
-            if b.key.class != key.class && !(pack && b.used == 0) {
-                continue;
-            }
-            if best.is_some() && b.used <= fullest {
-                continue;
-            }
-            if let Some(gap) = b.gap(size, align) {
-                best = Some((block, gap));
-                fullest = b.used;
-                if !pack || fullest + size == self.block {
-                    break;
-                }
+        for (block, b) in self.blocks.iter_mut().enumerate() {
+            if b.key == key
+                && !b.retired
+                && let Some(offset) = b.take(size, align)
+            {
+                return Fit::Placed(Place {
+                    block,
+                    offset,
+                    size,
+                });
             }
         }
-        let Some((block, gap)) = best else {
-            return Fit::NewBlock(key);
-        };
-        let b = &mut self.blocks[block];
-        b.key = key;
-        let offset = b.occupy(gap, size);
-        Fit::Placed(Place { block, offset, size })
+        Fit::NewBlock(key)
     }
 
     pub fn add_block(&mut self, key: Key) -> usize {
@@ -314,9 +257,6 @@ impl Ranges {
             small_blocks: small_blocks as u64,
             block_bytes: blocks * self.block,
             used_bytes: live().map(|b| b.used).sum(),
-            empty_bytes: self.empty_blocks() as u64 * self.block,
-            reclaimable_bytes: 0,
-            trimmed_bytes: self.trimmed_bytes,
             largest_free: live()
                 .filter_map(|b| b.by_size.last().map(|&(len, _)| len))
                 .max()

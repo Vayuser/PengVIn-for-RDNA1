@@ -265,7 +265,7 @@ pub fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
     if !ok {
         return Vec::new();
     }
-    raw.into_iter().filter_map(|g| OwnedGeometry::from_raw(&g)).collect()
+    raw.iter().filter_map(OwnedGeometry::from_raw).collect()
 }
 
 pub fn read_postbuild(count: u32, ptr: *const XboxPostbuildDesc) -> Vec<(u64, u32)> {

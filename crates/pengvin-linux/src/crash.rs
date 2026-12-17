@@ -2,7 +2,7 @@
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use libc::{SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP, c_int, siginfo_t, ucontext_t};
 
@@ -24,19 +24,10 @@ static INSTALL_LOCK: pengvin_probe::Mutex<()> = pengvin_probe::Mutex::new(());
 /// Ensures concurrent or nested crashes do not interleave or recurse in the signal handler.
 static REPORTING: AtomicBool = AtomicBool::new(false);
 
-/// `/proc/self/maps`, opened at [`install`]: a dump does not depend on an `open` in the signal handler,
-/// which came back empty in the dumps of #2172 (no errno was written then).
-static MAPS_FD: AtomicI32 = AtomicI32::new(-1);
-
 pub fn install(log_path: Option<&Path>) -> Result<(), String> {
     let _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(path) = log_path {
         store_log_path(path.as_os_str())?;
-    }
-    if MAPS_FD.load(Ordering::Acquire) < 0 {
-        // SAFETY: NUL-terminated static path.
-        let fd = unsafe { libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        MAPS_FD.store(fd, Ordering::Release);
     }
     fault::register(Order::Crash, &SIGNALS, on_crash)
 }
@@ -246,68 +237,10 @@ impl RawSink {
     }
 }
 
-fn errno() -> i64 {
-    // SAFETY: reading this thread's `errno` is async-signal-safe.
-    unsafe { *libc::__errno_location() as i64 }
-}
-
-/// Streams `/proc/self/maps` from a stack buffer (async-signal-safe): from the descriptor opened at
-/// [`install`] when it rewinds, else from a fresh `open`; a failure is written as its errno.
-fn stream_maps(sink: &mut RawSink, kept: c_int) {
-    // SAFETY: `lseek` is async-signal-safe; `kept` is ours and never closed.
-    let fd = if kept >= 0 && unsafe { libc::lseek(kept, 0, libc::SEEK_SET) } == 0 {
-        kept
-    } else {
-        // SAFETY: NUL-terminated static path; `open` is async-signal-safe.
-        let fd = unsafe { libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if fd < 0 {
-            let err = errno();
-            sink.str("(could not open /proc/self/maps: errno ");
-            sink.i64_dec(err);
-            sink.str(")\n");
-            sink.flush();
-            return;
-        }
-        fd
-    };
-    let mut chunk = [0u8; 1024];
-    let mut wrote = 0usize;
-    loop {
-        // SAFETY: reading into our own stack buffer.
-        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
-        if n < 0 && errno() == libc::EINTR as i64 {
-            continue;
-        }
-        if n < 0 {
-            let err = errno();
-            sink.str("(reading /proc/self/maps failed after ");
-            sink.u64_dec(wrote as u64);
-            sink.str(" bytes: errno ");
-            sink.i64_dec(err);
-            sink.str(")\n");
-            sink.flush();
-            break;
-        }
-        if n == 0 {
-            break;
-        }
-        let slice = &chunk[..n as usize];
-        write_all_fd(if sink.log_fd >= 0 { sink.log_fd } else { libc::STDERR_FILENO }, slice);
-        wrote += n as usize;
-    }
-    if fd != kept {
-        // SAFETY: `fd` was opened above.
-        unsafe { libc::close(fd) };
-    }
-}
-
 fn write_all_fd(fd: c_int, mut data: &[u8]) {
     while !data.is_empty() {
         // SAFETY: async-signal-safe `write(2)` of our own stack buffer.
         let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
-        if n < 0 && errno() == libc::EINTR as i64 {
-            continue;
-        }
         if n <= 0 {
             break;
         }
@@ -447,7 +380,32 @@ unsafe fn on_crash(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
     sink.str("maps:\n");
     sink.flush();
 
-    stream_maps(&mut sink, MAPS_FD.load(Ordering::Acquire));
+    // Stream `/proc/self/maps` directly from a stack buffer (async-signal-safe).
+    // SAFETY: NUL-terminated static path; `open`/`read`/`close` are async-signal-safe.
+    let maps_fd = unsafe {
+        libc::open(
+            c"/proc/self/maps".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if maps_fd >= 0 {
+        let mut chunk = [0u8; 1024];
+        loop {
+            // SAFETY: reading into our own stack buffer.
+            let n = unsafe { libc::read(maps_fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+            if n <= 0 {
+                break;
+            }
+            let slice = &chunk[..n as usize];
+            if log_fd >= 0 {
+                write_all_fd(log_fd, slice);
+            } else {
+                write_all_fd(libc::STDERR_FILENO, slice);
+            }
+        }
+        // SAFETY: `maps_fd` was opened above.
+        unsafe { libc::close(maps_fd) };
+    }
 
     sink.str("--- end crash dump ---\n");
     sink.flush();
@@ -458,85 +416,4 @@ unsafe fn on_crash(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
     }
 
     false
-}
-
-const CORE_FILTER: &str = "/proc/self/coredump_filter";
-
-const DUMP_ANON_SHARED: u32 = 0x2;
-
-/// Keeps anonymous-shared and memfd mappings out of this process's core dumps.
-pub fn leave_shared_memory_out_of_cores() -> Result<(), String> {
-    let text =
-        std::fs::read_to_string(CORE_FILTER).map_err(|e| format!("read {CORE_FILTER}: {e}"))?;
-    let filter = u32::from_str_radix(text.trim(), 16)
-        .map_err(|e| format!("parse {CORE_FILTER} {text:?}: {e}"))?;
-    // The kernel parses the write with base 0, so the 0x prefix keeps it hex.
-    std::fs::write(CORE_FILTER, format!("0x{:x}", filter & !DUMP_ANON_SHARED))
-        .map_err(|e| format!("write {CORE_FILTER}: {e}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use std::fs::File;
-    use std::io::{Read, Seek};
-    use std::os::fd::{AsRawFd, FromRawFd};
-
-    fn dump_maps(kept: &File) -> String {
-        let fd = unsafe { libc::memfd_create(c"maps".as_ptr(), libc::MFD_CLOEXEC) };
-        assert!(fd >= 0, "memfd_create");
-        let mut log = unsafe { File::from_raw_fd(fd) };
-        stream_maps(&mut RawSink::new(fd), kept.as_raw_fd());
-        log.rewind().unwrap();
-        let mut out = Vec::new();
-        log.read_to_end(&mut out).unwrap();
-        String::from_utf8_lossy(&out).into_owned()
-    }
-
-    fn core_filter() -> u32 {
-        u32::from_str_radix(std::fs::read_to_string(CORE_FILTER).unwrap().trim(), 16).unwrap()
-    }
-
-    #[test]
-    fn the_core_filter_loses_only_the_shared_memory_bit() {
-        // The filter belongs to the process, so the change happens in a child.
-        const CHILD: &str = "PENGVIN_TEST_CORE_FILTER_CHILD";
-        if std::env::var_os(CHILD).is_some() {
-            std::fs::write(CORE_FILTER, "0x33").unwrap();
-            assert_eq!(core_filter(), 0x33);
-            leave_shared_memory_out_of_cores().unwrap();
-            assert_eq!(core_filter(), 0x31);
-            return;
-        }
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "crash::tests::the_core_filter_loses_only_the_shared_memory_bit",
-                "--test-threads=1",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    #[test]
-    fn crash_dumps_rewind_the_kept_descriptor() {
-        let mut kept = File::open("/proc/self/maps").unwrap();
-        let code = crash_dumps_rewind_the_kept_descriptor as fn() as usize;
-        for dump in 1..=2 {
-            let maps = dump_maps(&kept);
-            assert!(kept.stream_position().unwrap() > 0);
-            assert!(
-                maps.lines().filter_map(parse_maps_line).any(|r| (r.start..r.end).contains(&code)),
-                "dump {dump} is missing the mapping for the test code"
-            );
-        }
-    }
 }

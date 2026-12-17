@@ -519,8 +519,7 @@ mod tests {
     #[test]
     fn in_place_rebuild_on_fingerprint_or_length_change_retires_old() {
         let mut cache = BlasCache::new();
-        let mut header = [0; 64];
-        let k1 = key(0x10_0000, 4096, header_fingerprint(&header));
+        let k1 = key(0x10_0000, 4096, 0x1111);
         assert_eq!(cache.insert(k1, BlasHandle(1), 50), Ok(0));
 
         assert_eq!(
@@ -531,8 +530,7 @@ mod tests {
             }
         );
 
-        header[0x10..0x14].copy_from_slice(&(-1.0f32).to_le_bytes());
-        let k2 = key(0x10_0000, 4096, header_fingerprint(&header));
+        let k2 = key(0x10_0000, 4096, 0x2222);
         assert_eq!(
             cache.lookup_or_plan(k2, 65),
             LookupResult::Build {
@@ -542,7 +540,7 @@ mod tests {
         );
         assert_eq!(cache.insert(k2, BlasHandle(2), 65), Ok(0));
 
-        let k3 = BlasKey { byte_len: 8192, ..k2 };
+        let k3 = key(0x10_0000, 8192, 0x2222);
         assert_eq!(
             cache.lookup_or_plan(k3, 70),
             LookupResult::Build {
