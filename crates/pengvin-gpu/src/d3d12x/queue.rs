@@ -1,4 +1,5 @@
 
+static SKIPPED_EMPTY: AtomicU64 = AtomicU64::new(0);
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Once, OnceLock};

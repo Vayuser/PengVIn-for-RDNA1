@@ -441,7 +441,6 @@ unsafe extern "system" fn acquire(device: VkDevice, swapchain: VkSwapchainKHR, t
     unsafe { f(device, swapchain, timeout, sem, fence, index) }
 }
 
-static GENERATED: AtomicU64 = AtomicU64::new(0);
 
 fn count_shown() {
     static WINDOW: Mutex<Option<(std::time::Instant, u64, u64, u64)>> = Mutex::new(None);

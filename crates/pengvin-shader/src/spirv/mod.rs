@@ -1,4 +1,5 @@
 mod builder;
+pub mod merged;
 mod cfg;
 pub use cfg::BarrierPaths;
 mod addresses;

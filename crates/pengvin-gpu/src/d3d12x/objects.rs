@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use std::sync::{Arc, OnceLock, Weak};
@@ -207,7 +208,7 @@ pub(crate) fn is_not_ready(err: &str) -> bool {
     err == NOT_READY
 }
 
-enum Slot {
+enum Slot<T> {
     Making,
     Made(Weak<T>),
 }
@@ -493,6 +494,7 @@ fn stage_in_until(
     stored: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
     stored_spirv: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
     translate: &dyn Fn() -> Arc<Result<Vec<u32>, String>>,
+    unstored: &mut bool,
     deadline: Option<Instant>,
 ) -> Result<(Arc<StageObject>, Made), String> {
     let key = input.key();
@@ -524,7 +526,7 @@ fn stage_in_until(
                     }
                 }
             }
-        }
+        });
         maker
             .create(&input.desc(ShaderCode::Spirv(words)))
             .map(|shader| (shader, Made::Compiled, Some(spirv_key)))
@@ -541,7 +543,8 @@ pub(crate) fn internal_compute(vk: &backend::VkBackend, words: &[u32]) -> Result
         link: Link::default(),
         subgroups: vk.shader_object_subgroups(VK_SHADER_STAGE_COMPUTE_BIT, false),
     };
-    let (object, _) = stage(vk, &input, &|_| None, &|_| None, &|| Arc::new(Ok(words.to_vec())))?;
+    let mut unstored = true;
+    let (object, _) = stage(vk, &input, &|_| None, &|_| None, &|| Arc::new(Ok(words.to_vec())), &mut unstored)?;
     Bound::compute(object).map(Arc::new)
 }
 
@@ -679,6 +682,14 @@ impl Bound {
     #[inline]
     pub(crate) fn bind_from(&self, vk: &backend::VkBackend, cmd: VkCommandBuffer, first: usize) {
         vk.cmd_bind_shaders(cmd, &self.stages()[first..], &self.shaders()[first..]);
+    }
+
+pub(crate) fn of_programs(self, programs: [u32; 4]) -> Self {
+        Self { programs, ..self }
+    }
+
+pub(crate) fn programs(&self) -> [u32; 4] {
+        self.programs
     }
 }
 

@@ -2259,11 +2259,14 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         "d3d12x Vulkan 1.4 backend attached to single VkContext"
     );
 
+    let mut props: crate::vk::ffi::VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
+    unsafe { (ctx.inst.get_physical_device_properties)(ctx.physical_device, &mut props) };
     let object_store_identity = crate::d3d12x::object_store::ObjectStoreIdentity::of(
-        ctx.shader_binary_uuid,
-        ctx.shader_binary_version,
-        &object_layout(&descriptors.layout_description()),
-    );
+            (props.vendorID, props.deviceID),
+            ctx.shader_binary_uuid,
+            ctx.shader_binary_version,
+            &object_layout(&descriptors.layout_description()),
+        );
     let object_store = crate::d3d12x::object_store::ObjectStore::open(
         crate::d3d12x::object_store::resolve_object_store_dir(),
         object_store_identity,
@@ -2277,6 +2280,8 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
     );
     object_store.prune_other_identities();
 
+            let mut props: crate::vk::ffi::VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
+            unsafe { (ctx.inst.get_physical_device_properties)(ctx.physical_device, &mut props) };
     let timestamp_period = f64::from(f32::from_bits(props.limitsAndSparse[TIMESTAMP_PERIOD] as u32));
     let mut family_count = 0u32;
     // SAFETY: querying queue family count for a valid physical device.

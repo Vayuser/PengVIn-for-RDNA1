@@ -376,6 +376,7 @@ impl HostTextures {
         if !writes_staged(&info) {
             return Err(neither(&desc));
         }
+        let (mut image, heap_image) = NativeImage::create_in_heap(self.ctx, desc, &self.heap)?;
         Ok(Arc::new(HostTexture {
             owner: Arc::downgrade(self),
             placed: Some(Placed { image, heap_image }),

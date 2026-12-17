@@ -196,7 +196,7 @@ fn capture_bind(point: &BindPoint) -> BindSnapshot {
     BindSnapshot {
         pso: point.pso,
         bound_id: point.bound,
-        resolved_id: point.resolved.as_ref().map(|b| b.id()),
+        resolved_id: None,
         resolved_key: point.resolved_key,
         resolved_counted: point.resolved_counted,
         has_vertex: point.has_vertex,
@@ -264,7 +264,7 @@ fn apply_bind(point: &mut BindPoint, snap: &BindSnapshot) {
         || point.resolved_key != snap.resolved_key
         || point.resolved_counted != snap.resolved_counted;
     if changed {
-        point.resolved = None;
+        point.resolved = super::UNRESOLVED;
     }
     point.pso = snap.pso;
     point.bound = None;

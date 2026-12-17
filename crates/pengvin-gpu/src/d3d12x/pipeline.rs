@@ -1,4 +1,5 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) const RECT_STAGE: u32 = 5;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -1120,8 +1121,8 @@ impl PipelineState {
 
     pub(crate) fn shaders(&self) -> Option<super::crumbs::Shaders> {
         match &self.kind {
-            PipelineKind::Compute(c) => c.tables.get(user, || Shaders::Compute(Arc::clone(&c.program))),
-            PipelineKind::Graphics(g) => g.tables.get(user, || Shaders::Graphics(Arc::clone(&g.programs))),
+            PipelineKind::Compute(c) => Some(super::crumbs::Shaders::Compute(Arc::clone(&c.program))),
+            PipelineKind::Graphics(g) => Some(super::crumbs::Shaders::Graphics(Arc::clone(&g.programs))),
             PipelineKind::StateObject => None,
         }
     }
@@ -1307,6 +1308,20 @@ impl PipelineState {
             });
         }
         cell
+    }
+
+    pub(crate) fn program_ids(&self) -> [u32; 4] {
+        let mut ids = [0; 4];
+        match &self.kind {
+            PipelineKind::Compute(c) => ids[0] = c.program.code.program_id(),
+            PipelineKind::Graphics(g) => {
+                for (slot, (_, code, _)) in ids.iter_mut().zip(g.programs.iter()) {
+                    *slot = code.program_id();
+                }
+            }
+            PipelineKind::StateObject => {}
+        }
+        ids
     }
 }
 
@@ -2432,9 +2447,10 @@ fn use_merged(vk: &backend::VkBackend, input: &StageInput, program: u32, counted
     let original = input.translation;
     let started = std::time::Instant::now();
     let input = StageInput { translation: merged, ..*input };
+    let mut unstored = true;
     let bound = objects::stage(vk, &input, &|key| vk.stored_object(key), &|_| None, &|| {
         Arc::new(Err("a merged program is not translated at its first use".to_string()))
-    })
+    }, &mut unstored)
     .and_then(|(object, made)| {
         let bound = Bound::merged(Arc::clone(&object), variant)?;
         let stage = MadeStage { object, made, took: started.elapsed(), program };
@@ -3214,12 +3230,13 @@ enum StageRefusal {
 fn make_graphics(
     vk: &backend::VkBackend,
     programs: &[(HwStage, CodeBlob, SpirvTranslateOptions)],
+    state: &FixedState,
     targets: &Targets,
     staged: &Staged<'_>,
     keys: &[[u8; 32]],
     key: impl FnOnce() -> [u8; 32],
 ) -> Result<Vec<MadeStage>, Refusal> {
-    make_graphics_deadline(vk, programs, state, targets, None)
+    make_graphics_deadline(vk, programs, state, targets, staged, keys, key, None)
 }
 
 fn make_graphics_deadline(
@@ -3227,6 +3244,9 @@ fn make_graphics_deadline(
     programs: &[(HwStage, CodeBlob, SpirvTranslateOptions)],
     state: &FixedState,
     targets: &Targets,
+    staged: &Staged<'_>,
+    keys: &[[u8; 32]],
+    key: impl FnOnce() -> [u8; 32],
     deadline: Option<Instant>,
 ) -> Result<Vec<MadeStage>, Refusal> {
     let rect = targets.topology_type == RECT_STAGE;
@@ -3273,9 +3293,8 @@ fn make_graphics_deadline(
                         source = Source::Rect { vertex, pixel: None };
                     }
                 }
-            }
-        },
-        deadline,
+            },
+            deadline,
         );
         let took = started.elapsed();
         let mut refused = refused.into_inner();
@@ -3465,7 +3484,7 @@ fn use_graphics_bounded(
             REFUSED.call_once(|| tracing::error!(%why, programs = ids.join("/"), "a program's stage objects cannot be bound on this device: its draws are skipped (this logs once)"));
         })
         .ok()
-        .map(|bound| bound.of_programs(std::array::from_fn(|k| programs.get(k).map_or(0, |(_, code, _)| code.program_id()))))
+        .map(|bound| bound.of_programs(std::array::from_fn(|k| programs.get(k).map_or(0, |(_, code, _)| code.program_id())))))
 }
 
 fn precompile_graphics(

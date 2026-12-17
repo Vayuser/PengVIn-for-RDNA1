@@ -38,6 +38,7 @@ pub(crate) mod sync;
 pub(crate) mod textures;
 pub(crate) mod release_slots;
 pub(crate) mod slot_map;
+pub(crate) mod usage;
 pub(crate) mod views;
 pub use descriptors::{encode_typed_buffer_vsharp, encode_vertex_buffer_vsharp};
 
@@ -455,4 +456,10 @@ pub(crate) const fn device_methods(mut f: [*const (); 160]) -> [*const (); 160] 
     f[86] = pipeline::create_stream as *const ();
     f[93] = pipeline::create_state_object as *const ();
     f
+}
+
+pub(crate) fn count_draws(draws: u64) {
+    if draws != 0 {
+        DRAWS.fetch_add(draws, Ordering::Relaxed);
+    }
 }

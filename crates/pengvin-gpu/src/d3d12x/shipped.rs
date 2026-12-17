@@ -289,7 +289,7 @@ pub(crate) fn visit_containers_as_bytes(
     raw: &mut dyn FnMut(&str, &[u8]),
     mut visit: impl FnMut(&str, Result<pengvin_shader::Container<'_>, String>),
 ) -> Result<(), String> {
-    visit_named_container_bytes(game, prefix, |name, bytes| {
+    visit_named_container_bytes(game, prefix, wants, |name, bytes| {
         visit(name, bytes.and_then(|out| pengvin_shader::Container::parse(out).map_err(|why| why.to_string())));
     })
 }
@@ -297,6 +297,7 @@ pub(crate) fn visit_containers_as_bytes(
 fn visit_named_container_bytes(
     game: &Path,
     prefix: &str,
+    wants: Option<&[&str]>,
     mut visit: impl FnMut(&str, Result<&[u8], String>),
 ) -> Result<(), String> {
     let path = game.join("shaders.rpf");
@@ -386,7 +387,7 @@ pub(crate) fn export_containers(
     }
     let mut found: Vec<Option<String>> = vec![None; wanted.len()];
     let mut write_err: Option<String> = None;
-    visit_named_container_bytes(game, "", |name, bytes| {
+    visit_named_container_bytes(game, "", None, |name, bytes| {
         if write_err.is_some() {
             return;
         }

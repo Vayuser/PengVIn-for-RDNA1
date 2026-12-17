@@ -1,4 +1,6 @@
 
+use std::cell::Cell;
+use std::hash::BuildHasherDefault;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -198,46 +200,22 @@ pub(super) fn plan<T, U>(
     ops: &[Op<T, U>],
     mut fresh: impl FnMut(&Arc<T>) -> bool,
 ) -> (Vec<Step>, Vec<Arc<T>>) {
-    let mut textures: Vec<Arc<T>> = Vec::new();
-    let mut seen: Option<HashMap<usize, usize>> = None;
+    let mut textures = Vec::with_capacity(ops.len());
+    let mut copies = 0;
+    #[derive(Default)]
+    struct Access {
+        read: Cell<usize>,
+        written: Cell<usize>,
+    }
+    let mut access = HashMap::<_, _, BuildHasherDefault<FastHasher<32>>>::with_capacity_and_hasher(
+        ops.len(),
+        Default::default(),
+    );
     let mut init = Vec::new();
-    for op in ops {
-        let named: &[&Arc<T>] = match op {
-            Op::Upload { into, .. } => &[into],
-            Op::Copy { from, into, .. } => &[from, into],
-            Op::Shows { texture, .. } => &[texture],
-        };
-        for &t in named {
-            let ptr = Arc::as_ptr(t) as usize;
-            let (i, new) = if seen.is_some() {
-                let map = seen.as_mut().expect("seen map present");
-                match map.get(&ptr) {
-                    Some(&i) => (i, false),
-                    None => {
-                        textures.push(t.clone());
-                        let i = textures.len() - 1;
-                        map.insert(ptr, i);
-                        (i, true)
-                    }
-                }
-            } else if let Some(i) = textures.iter().position(|k| Arc::ptr_eq(k, t)) {
-                (i, false)
-            } else {
-                textures.push(t.clone());
-                let i = textures.len() - 1;
-                if textures.len() >= SEEN_MAP_THRESHOLD {
-                    seen = Some(
-                        textures
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, k)| (Arc::as_ptr(k) as usize, idx))
-                            .collect(),
-                    );
-                }
-                (i, true)
-            };
-            if new && fresh(t) {
-                init.push(i);
+    let mut name = |t: &Arc<T>| {
+        access.entry(Arc::as_ptr(t)).or_insert_with(|| {
+            if fresh(t) {
+                init.push(textures.len());
             }
             textures.push(t.clone());
             Access::default()
@@ -254,12 +232,7 @@ pub(super) fn plan<T, U>(
             Op::Shows { texture, .. } => name(texture),
         }
     }
-    fn push_barrier(steps: &mut Vec<Step>) {
-        if !matches!(steps.last(), Some(Step::Barrier)) {
-            steps.push(Step::Barrier);
-        }
-    }
-    let mut steps = Vec::new();
+    let mut steps = Vec::with_capacity(ops.len() + copies + 2);
     if !init.is_empty() {
         steps.push(Step::Init(init));
     }
@@ -288,8 +261,8 @@ pub(super) fn plan<T, U>(
         into.written.set(batch);
         steps.push(Step::Copy(i));
     }
-    if !uploads.is_empty() || !copies.is_empty() {
-        push_barrier(&mut steps);
+    if matches!(steps.last(), Some(Step::Upload(_) | Step::Copy(_))) {
+        steps.push(Step::Barrier);
     }
     steps.extend(
         (0..ops.len())
@@ -341,49 +314,7 @@ impl HostTextures {
                             VK_ACCESS_2_NONE,
                             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                             VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                        );
-                    } else if which.len() > 1 {
-                        let barriers: Vec<VkImageMemoryBarrier2> = which
-                            .iter()
-                            .map(|&i| {
-                                let image = textures[i].image();
-                                VkImageMemoryBarrier2 {
-                                    sType: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-                                    pNext: std::ptr::null(),
-                                    srcStageMask: VK_PIPELINE_STAGE_2_NONE,
-                                    srcAccessMask: VK_ACCESS_2_NONE,
-                                    dstStageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                    dstAccessMask: VK_ACCESS_2_MEMORY_READ_BIT
-                                        | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                    oldLayout: VK_IMAGE_LAYOUT_UNDEFINED,
-                                    newLayout: VK_IMAGE_LAYOUT_GENERAL,
-                                    srcQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED,
-                                    dstQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED,
-                                    image: image.image,
-                                    subresourceRange: VkImageSubresourceRange {
-                                        aspectMask: image.format_info.aspect_mask(),
-                                        baseMipLevel: 0,
-                                        levelCount: VK_REMAINING_MIP_LEVELS,
-                                        baseArrayLayer: 0,
-                                        layerCount: VK_REMAINING_ARRAY_LAYERS,
-                                    },
-                                }
-                            })
-                            .collect();
-                        let dep = VkDependencyInfo {
-                            sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-                            pNext: std::ptr::null(),
-                            dependencyFlags: 0,
-                            memoryBarrierCount: 0,
-                            pMemoryBarriers: std::ptr::null(),
-                            bufferMemoryBarrierCount: 0,
-                            pBufferMemoryBarriers: std::ptr::null(),
-                            imageMemoryBarrierCount: barriers.len() as u32,
-                            pImageMemoryBarriers: barriers.as_ptr(),
-                        };
-                        // SAFETY: every image lives (the ops hold it), is in
-                        // UNDEFINED, and barriers matches cmd_transition_image.
-                        unsafe { (ctx.dev.cmd_pipeline_barrier2)(cmd, &dep) };
+                        ));
                     }
                     cmd_image_barriers(ctx, cmd, &barriers);
                 }

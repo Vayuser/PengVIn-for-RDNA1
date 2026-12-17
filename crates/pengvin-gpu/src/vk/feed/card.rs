@@ -732,6 +732,7 @@ impl VkCopiesInner {
         regions: &[Region],
         waits: &[(VkSemaphore, u64)],
         signal: u64,
+        zeros: &[(u64, u64)],
     ) -> Result<SendResult, VkResult> {
         if self.clock == VK_NULL_HANDLE {
             return Err(VK_ERROR_DEVICE_LOST);

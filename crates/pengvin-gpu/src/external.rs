@@ -282,24 +282,14 @@ pub fn upscale(
         plane_slice: 0,
     };
     let packed4 = textures::packed4_target(out_va, out_img.image, packed4_key);
-    let (written, ffx) = match out_img.format {
-        VK_R16G16B16A16_SFLOAT => (out_img, FFX_R16G16B16A16_FLOAT),
-        VK_B10G11R11_UFLOAT => (out_img, FFX_R11G11B10_FLOAT),
-        _ => match packed4 {
-            Some(p) if p.rgb9e5 => {
-                let proxy = p.proxy;
-                pack_target = Some(p);
-                (proxy, FFX_R16G16B16A16_FLOAT)
-            }
-            other => {
-                if let Some(p) = other {
-                    pack_target = Some(p);
-                }
-                let h = own_image(out_img.width, out_img.height, DXGI_R16G16B16A16_FLOAT, "the output, blitted into the title's after")
-                    .ok_or("output: no image of our own to write it to")?;
-                (h, FFX_R16G16B16A16_FLOAT)
-            }
-        },
+    let (written, ffx, output_view) = match out_img.format {
+        VK_R16G16B16A16_SFLOAT => (out_img, FFX_R16G16B16A16_FLOAT, VK_NULL_HANDLE),
+        VK_B10G11R11_UFLOAT => (out_img, FFX_R11G11B10_FLOAT, VK_NULL_HANDLE),
+        _ => {
+            let h = own_image(out_img.width, out_img.height, DXGI_R16G16B16A16_FLOAT, "the output, blitted into the title's after")
+                .ok_or("output: no image of our own to write it to")?;
+            (handle(&h), FFX_R16G16B16A16_FLOAT, h.typed_storage_view().unwrap_or(VK_NULL_HANDLE))
+        }
     };
     let output = image(&written, ffx, FFX_USAGE_UAV);
     list::record_foreign(list.cast::<crate::object::Object>() as This, |cmd| {

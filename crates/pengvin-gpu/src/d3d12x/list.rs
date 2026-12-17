@@ -3,6 +3,7 @@
 //!   title's own thread, recording straight into its `VkCommandBuffer`.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+const PIPE_CACHE_SLOTS: usize = 8;
 use std::mem::offset_of;
 use std::sync::Arc;
 use pengvin_probe::Mutex;
@@ -309,11 +310,9 @@ impl Slabs {
         // first, so a size near `usize::MAX` is refused here and cannot
         // overflow anything (`need` above is saturating).
         let packed = pack_copies_on() && bytes <= PACK_MOST && need <= PACK_SLAB;
-        let slab = if let Some(s) = take_recycled_slab(&mut p.upload_free, need, packed) {
-            s
-        } else {
+        let slab = {
             let recycled = {
-                let mut global_free = UPLOAD_FREE_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+                let mut global_free = global.lock().unwrap_or_else(|e| e.into_inner());
                 take_recycled_slab(&mut global_free, need, packed)
             };
             if let Some(s) = recycled {
@@ -867,6 +866,10 @@ struct BindPoint {
     spill_va: u64,
     spill_dirty: bool,
     given: u64,
+    resolved_key: pipeline::Targets,
+    resolved_counted: bool,
+    draw: Option<draw_state::DrawState>,
+    draw_for: (usize, pipeline::Targets),
 }
 
 impl Default for BindPoint {
@@ -877,6 +880,10 @@ impl Default for BindPoint {
             bound: None,
             variant: None,
             resolved: UNRESOLVED,
+            resolved_key: pipeline::Targets::default(),
+            resolved_counted: false,
+            draw: None,
+            draw_for: (0, pipeline::Targets::default()),
             has_vertex: false,
             cull: (0, 0),
             depth_bounds: false,
@@ -1150,11 +1157,14 @@ pub(crate) struct CommandList {
     compute_resolved: Resolved<bool, COMPUTE_RESOLVED>,
     graphics_resolved: Resolved<pipeline::Targets, GRAPHICS_RESOLVED>,
     readback: ReadbackListState,
+    binds: Arc<super::last_binds::Binds>,
     /// Watermarks for the per-list counts flush: deltas past these go to the globals at close/reset/drop.
     draws_flushed: u64,
     dispatches_flushed: u64,
     /// Set by every helper that records commands into `cmd`; false means the buffer was begun and ended empty.
     work_recorded: bool,
+    bounds: crate::d3d12x::slot_map::FastMap<BoundId, Arc<Bound>>,
+    graphics_pipe_cache: [(usize, pipeline::Targets, Option<Arc<Bound>>); PIPE_CACHE_SLOTS],
 }
 
 const _: () = assert!(offset_of!(CommandList, put) == 0x18);
@@ -1182,6 +1192,14 @@ struct MeshRows {
     count: u32,
     tag: u32,
     words: [u32; 64],
+}
+
+fn staging<'a>(this: This) -> &'a mut CommandList {
+    let list = unsafe { &mut *(this as *mut CommandList) };
+    if pengvin_probe::ON {
+        list.called();
+    }
+    list
 }
 
 fn list<'a>(this: This) -> &'a mut CommandList {
@@ -2510,6 +2528,35 @@ impl CommandList {
                     && pso.mesh_rows() && pso.writes_depth() && self.mesh_rows_allowed() => Some(range.address),
             _ => None,
         };
+        let mut from_cache = false;
+        let quad_hidden_nonzero = self.quad_hidden != 0;
+        let resolved = self.graphics.resolved.as_ref().filter(|_| {
+            self.graphics.resolved_key.topology_type == topology_type && self.graphics.resolved_key.quad_mask == quad_hidden_nonzero
+        });
+        let bound = if let Some(bound) = resolved {
+            Arc::clone(bound)
+        } else {
+            let key = pipeline::Targets {
+                topology_type,
+                quad_mask: quad_hidden_nonzero,
+                ..self.targets
+            };
+            let slot = Self::pipe_cache_slot(self.graphics.pso);
+            let cached = &self.graphics_pipe_cache[slot];
+            let found = match &cached.2 {
+                Some(bound) if cached.0 == self.graphics.pso && cached.1 == key => {
+                    from_cache = true;
+                    Some(Arc::clone(bound))
+                }
+                _ => pso.graphics_bound(&key),
+            };
+            let Some(bound) = found else {
+                return;
+            };
+            self.graphics.resolved_key = key;
+            self.graphics.resolved = Some(Arc::clone(&bound));
+            bound
+        };
         if mesh
             && let Some(vk) = backend::get()
             && let Some(mf) = bound.mesh_fallback()
@@ -2576,6 +2623,7 @@ impl CommandList {
     }
 
     fn bound_work(&mut self, stage: bound::Stage, pso: &pipeline::PipelineState, indexed: bool) {
+        let started = std::time::Instant::now();
         let graphics = stage != bound::Stage::Compute;
         let mut given = bound::Given::default();
         let (layout, user, set) = if graphics {
@@ -3137,7 +3185,7 @@ impl CommandList {
                 }
                 if direct {
                     for i in 0..max {
-                        self.dispatch(None, DrawCall::DispatchIndirect(va + stride * u64::from(i)));
+                        self.dispatch(None, DrawCall::DispatchIndirect { va: va + stride * u64::from(i), stride: 0, count: 1 });
                     }
                     self.ambient_after();
                     return;
@@ -3148,7 +3196,7 @@ impl CommandList {
                     return;
                 };
                 for i in 0..max {
-                    self.dispatch(None, DrawCall::DispatchIndirect(records + 12 * u64::from(i)));
+                    self.dispatch(None, DrawCall::DispatchIndirect { va: records + 12 * u64::from(i), stride: 0, count: 1 });
                 }
                 self.ambient_after();
             }
@@ -3660,6 +3708,7 @@ impl CommandList {
             compute_resolved: Resolved::new(),
             graphics_resolved: Resolved::new(),
             readback: ReadbackListState::default(),
+        graphics_pipe_cache: std::array::from_fn(|_| (0, pipeline::Targets::default(), None)),
             binds: super::last_binds::Binds::kept(),
         })
     }
@@ -6023,4 +6072,13 @@ pub(crate) fn recycled_upload_addresses(base: usize, table_bytes: usize) -> (u64
     list_release(cmd);
     allocator_release(alloc);
     (output, table)
+}
+
+fn warn_once(what: &'static str) {
+    static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&what) {
+        seen.push(what);
+        tracing::warn!("{what}");
+    }
 }

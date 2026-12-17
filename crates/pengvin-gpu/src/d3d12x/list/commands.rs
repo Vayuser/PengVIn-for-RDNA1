@@ -1,4 +1,4 @@
-use super::{AllocatorPool, CommandList, allocator, list};
+use super::{warn_once, AllocatorPool, CommandList, allocator, list};
 use crate::d3d12x::backend::{
     self, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
     VK_SHADER_STAGE_ALL, VkCommandBuffer, VkDeviceAddressRange, VkQueryPool,
@@ -857,8 +857,8 @@ impl CommandList {
                     backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
                 );
             }
-            if !self.run_tabled(cmd, vk, run) {
-                run_each(cmd, vk, run);
+            if !self.run_tabled(cmd, vk, run, false) {
+                run_each(cmd, vk, run, false);
             }
         }
         barriers::emit(

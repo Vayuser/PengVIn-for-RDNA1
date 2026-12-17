@@ -7640,3 +7640,19 @@ mod defer_finer_tests {
         store.entries.remove(&id);
     }
 }
+
+pub(crate) fn tracked_spanning(at: u64) -> Option<(u64, ResourceDesc)> {
+    let store = read_store();
+    let at_key = |ids: &Vec<u64>| ids.iter().filter_map(|id| store.entries.get(id)).find(|e| at >= e.va && at - e.va < e.size.max(1));
+    if let Some(ids) = store.at.get(&at) {
+        if let Some(e) = at_key(ids).or_else(|| ids.iter().find_map(|id| store.entries.get(id))) {
+            return Some((at, e.desc));
+        }
+    }
+    for (&va, ids) in store.at.range(..at).rev().take(256) {
+        if let Some(e) = at_key(ids) {
+            return Some((va, e.desc));
+        }
+    }
+    None
+}

@@ -72,6 +72,10 @@ pub(super) fn clamp_barrier(cmd: VkCommandBuffer) {
     unsafe { (vk.fns.cmd_pipeline_barrier2)(cmd, &dep) };
 }
 
+fn begin(cmd: VkCommandBuffer, kind: Kind, groups: [u32; 3], extra: u64) -> u64 {
+    marks::begin(cmd, [0; 4], kind, groups, extra, None)
+}
+
 fn issue(cmd: VkCommandBuffer, call: DrawCall) -> bool {
     let Some(vk) = backend::get() else {
         return false;
@@ -79,12 +83,12 @@ fn issue(cmd: VkCommandBuffer, call: DrawCall) -> bool {
     unsafe {
         match call {
             DrawCall::Vertices { count, instances, first, first_instance } => {
-                let mark = begin(Kind::Draw, [count, instances, 0], 0);
+                let mark = begin(cmd, Kind::Draw, [count, instances, 0], 0);
                 (vk.fns.cmd_draw)(cmd, count, instances, first, first_instance);
                 marks::end(cmd, mark);
             }
             DrawCall::Indexed { count, instances, first, base_vertex, first_instance } => {
-                let mark = begin(Kind::Indexed, [count, instances, 0], 0);
+                let mark = begin(cmd, Kind::Indexed, [count, instances, 0], 0);
                 (vk.fns.cmd_draw_indexed)(cmd, count, instances, first, base_vertex, first_instance);
                 marks::end(cmd, mark);
             }
@@ -92,7 +96,7 @@ fn issue(cmd: VkCommandBuffer, call: DrawCall) -> bool {
                 let Some(f) = vk.fns.cmd_draw_mesh_tasks_ext else {
                     return false;
                 };
-                let mark = begin(Kind::Mesh, [x, y, z], 0);
+                let mark = begin(cmd, Kind::Mesh, [x, y, z], 0);
                 f(cmd, x, y, z);
                 marks::end(cmd, mark);
             }
@@ -112,7 +116,19 @@ fn issue(cmd: VkCommandBuffer, call: DrawCall) -> bool {
                 if has_count {
                     let Some(f) = counted else {
                         return false;
-                    }
+                    };
+                    let info = VkDrawIndirectCount2Info {
+                        s_type: VK_STRUCTURE_TYPE_DRAW_INDIRECT_COUNT_2_INFO_KHR,
+                        p_next: std::ptr::null(),
+                        range,
+                        flags: backend::TITLE_ADDRESS,
+                        count_range: VkDeviceAddressRange { address: crate::um::to_gpu_va(count.address), ..count },
+                        count_flags: backend::TITLE_ADDRESS,
+                        max_draw_count: max,
+                    };
+                    let mark = begin(cmd, Kind::IndirectDraw, [max, 0, 0], args);
+                    f(cmd, &info);
+                    marks::end(cmd, mark);
                 } else if let Some(f) = plain {
                     let is_plain_draw =
                         matches!(kind, indirect::ARG_DRAW | indirect::ARG_DRAW_INDEXED);
@@ -174,7 +190,7 @@ fn issue(cmd: VkCommandBuffer, call: DrawCall) -> bool {
                 }
             }
             DrawCall::Dispatch([x, y, z]) => {
-                let mark = begin(Kind::Dispatch, [x, y, z], 0);
+                let mark = begin(cmd, Kind::Dispatch, [x, y, z], 0);
                 (vk.fns.cmd_dispatch)(cmd, x, y, z);
                 marks::end(cmd, mark);
             }
@@ -186,7 +202,7 @@ fn issue(cmd: VkCommandBuffer, call: DrawCall) -> bool {
                     flags: backend::TITLE_ADDRESS,
                 };
                 for i in 0..count {
-                    let mark = begin(Kind::IndirectDispatch, [0, 0, 0], va + stride * u64::from(i));
+                    let mark = begin(cmd, Kind::IndirectDispatch, [0, 0, 0], va + stride * u64::from(i));
                     (vk.fns.cmd_dispatch_indirect2)(cmd, &info);
                     marks::end(cmd, mark);
                     info.range.address += stride;

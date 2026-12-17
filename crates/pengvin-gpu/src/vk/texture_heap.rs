@@ -9,7 +9,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 pub use self::ranges::{BLOCK, Stats};
-use self::ranges::{Fit, Place, Ranges, block_for_budget};
+use self::ranges::{Fit, Key, Place, Ranges, block_for_budget};
 use super::VkError;
 use super::context::VkContext;
 use super::ffi::*;
@@ -60,6 +60,7 @@ struct Slot {
 
 struct State {
     ranges: Ranges,
+    memory: Vec<VkDeviceMemory>,
     slots: Vec<Slot>,
     images: u64,
 }
@@ -110,6 +111,7 @@ impl TextureHeap {
     pub fn new(ctx: &'static VkContext) -> Self {
         let block = block_for_budget(ctx.card_budget_bytes());
         let state = State {
+            memory: Vec::new(),
             ranges: Ranges::new(block),
             memory: Vec::new(),
             images: 0,
@@ -191,40 +193,49 @@ impl TextureHeap {
         let mut expanding = None;
         let (memory, place) = loop {
             let mut state = self.state();
-            let fit = state.ranges.fit(memory_type, req.size, req.alignment);
-            let placed_in = match fit {
-                Fit::Placed(place) => state.memory[place.block],
-                Fit::NewBlock(_) | Fit::Own => VK_NULL_HANDLE,
-            };
-            (fit, placed_in)
-        };
-        let (memory, place) = match fit {
-            Fit::Placed(place) => (placed_in, Some(place)),
-            Fit::NewBlock(key) => {
-                let memory = allocate(self.block, memory_type, "vkAllocateMemory(texture block)")?;
-                let mut state = self.state();
-                let block = state.ranges.add_block(key);
-                state.memory.push(memory);
-                let place = state.ranges.take_in(block, req.size, req.alignment);
-                tracing::debug!(
-                    blocks = block + 1,
-                    memory_type,
-                    class = ?key.class,
-                    "texture heap: a block of {} MiB made",
-                    self.block >> 20
-                );
-                (
-                    memory,
-                    Some(place.expect("a new block holds an image no larger than a block")),
-                )
+            match state.ranges.pack(memory_type, req.size, req.alignment) {
+                Fit::Placed(place) => break (state.slots[place.block].memory, Some(place)),
+                Fit::NewBlock(key) if expanding.is_none() => {
+                    drop(state);
+                    expanding = Some(
+                        self.expansion[key.index()]
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner),
+                    );
+                }
+                Fit::NewBlock(key) => {
+                    drop(state);
+                    let memory = match allocate(BLOCK, memory_type, "vkAllocateMemory(texture block)") {
+                        Err(err @ VkError::Vulkan(_, VK_ERROR_OUT_OF_DEVICE_MEMORY)) => {
+                            state = self.state();
+                            let place = state.ranges.pack_any_class(memory_type, req.size, req.alignment).ok_or(err)?;
+                            break (state.slots[place.block].memory, Some(place));
+                        }
+                        other => other?,
+                    };
+                    state = self.state();
+                    let block = state.add_block(key, memory);
+                    tracing::debug!(
+                        block,
+                        memory_type,
+                        class = ?key.class,
+                        "texture heap: a block of {} MiB made",
+                        BLOCK >> 20
+                    );
+                    let place = state
+                        .ranges
+                        .take_in(block, req.size, req.alignment)
+                        .expect("an empty block holds an image no larger than a block");
+                    break (state.slots[block].memory, Some(place));
+                }
+                Fit::Own => {
+                    drop(state);
+                    let memory = allocate(req.size, memory_type, "vkAllocateMemory(texture, own)")?;
+                    self.state().ranges.own(req.size);
+                    break (memory, None);
+                }
             }
-            Fit::Own => {
-                let memory = allocate(req.size, memory_type, "vkAllocateMemory(texture, own)")?;
-                self.state().ranges.own(req.size);
-                (memory, None)
-            }
         };
-        drop(expanding);
         let offset = place.map_or(0, |p| p.offset);
         let res = unsafe { (ctx.dev.bind_image_memory)(ctx.device, image, memory, offset) };
         let made = HeapImage {
