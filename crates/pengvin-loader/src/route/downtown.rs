@@ -14,9 +14,6 @@ const SPAWN_WAIT: Duration = Duration::from_secs(30);
 
 const ELECT_FRAMES: i64 = 60;
 const LOST_FRAMES: i64 = 90;
-// While the title streams, its frame counter can run hundreds of frames in a tenth of a second
-// between two ticks of a live script thread (#1861): a lost thread is one that is also quiet this long.
-const LOST_TIME: Duration = Duration::from_secs(2);
 const COLLISION_QUERY_Z: f32 = 100.0;
 const SETTLE: Duration = Duration::from_secs(15);
 const SETTLE_MIN_TICKS: u32 = 300;
@@ -592,7 +589,7 @@ struct Flight {
 
 struct Driver {
     phase: Phase,
-    chosen: Option<(i64, i64, Instant)>,
+    chosen: Option<(i64, i64)>,
     election: Option<(i64, Vec<(i64, i64, i64)>)>,
     started: bool,
     thread_lost: bool,
@@ -613,13 +610,13 @@ impl Driver {
         }
     }
 
-    fn elected(&mut self, frame: i64, thread: i64, eligible: bool, now: Instant) -> bool {
-        if let Some((id, seen, at)) = self.chosen {
+    fn elected(&mut self, frame: i64, thread: i64, eligible: bool) -> bool {
+        if let Some((id, seen)) = self.chosen {
             if thread == id {
-                self.chosen = Some((id, frame, now));
+                self.chosen = Some((id, frame));
                 return true;
             }
-            if frame - seen < LOST_FRAMES || now.duration_since(at) < LOST_TIME {
+            if frame - seen < LOST_FRAMES {
                 return false;
             }
             if self.started || SETUP_BEGAN.load(Ordering::Relaxed) {
@@ -631,7 +628,6 @@ impl Driver {
                 "bench route: the title script thread stopped; electing another"
             );
             self.chosen = None;
-            self.election_started = None;
         }
         if !eligible {
             return false;
@@ -658,7 +654,7 @@ impl Driver {
         let Some((id, frames)) = best else {
             return false;
         };
-        self.chosen = Some((id, frame, now));
+        self.chosen = Some((id, frame));
         tracing::info!(
             thread = id,
             frames,
@@ -1004,9 +1000,7 @@ impl Flight {
             &cells_of(&[&e.0, &p, &[0, 0, 0, f(0.0)]]),
         )?;
         call(n, Native::SetEntityHeading, &[e.0[0], e.0[1], f(heading)])?;
-        // Rate 0 (what 0x19A22EB794602C16 always asks) makes the title take each new heading as a camera cut and tell the
-        // upscaler to reset: 75 % of upscalings on this route. Rate 1 turns the camera the same way without a cut (#2122).
-        call(n, Native::SetCamRelative, &[f(downtown_sweep(t)), f(-0.15), f(1.0)])?;
+        call(n, Native::SetCamRelative, &[f(downtown_sweep(t)), f(-0.15)])?;
         let bin = (t as u64) / 5;
         if t >= 1.0 && (bin != self.logged || laps != 0) {
             self.logged = bin;
@@ -1073,7 +1067,7 @@ pub(crate) fn owns_tick(n: &Natives<'_>, frame: u32, thread_id: u32) -> bool {
     let first = driver.election_started.get_or_insert_with(Instant::now);
     let eligible = if driver
         .chosen
-        .is_some_and(|(id, ..)| id == i64::from(thread_id))
+        .is_some_and(|(id, _)| id == i64::from(thread_id))
     {
         true
     } else if let Some((instance, eligible)) = driver.qualified.get(&thread_id)
@@ -1101,7 +1095,7 @@ pub(crate) fn owns_tick(n: &Natives<'_>, frame: u32, thread_id: u32) -> bool {
         eligible
     };
     let expired = driver.chosen.is_none() && first.elapsed() > Duration::from_secs(20);
-    let owns = driver.elected(i64::from(frame), i64::from(thread_id), eligible, Instant::now());
+    let owns = driver.elected(i64::from(frame), i64::from(thread_id), eligible);
     if expired && driver.chosen.is_none() {
         driver.phase = Phase::Stopped;
         DONE.store(true, Ordering::Release);
@@ -1288,52 +1282,4 @@ fn downtown_at(seconds: f32) -> ((f32, f32), f32, u32) {
 /// flight: +-60 degrees over a 6 s period.
 fn downtown_sweep(seconds: f32) -> f32 {
     (seconds * std::f32::consts::TAU / 6.0).sin() * 60f32.to_radians()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_elected_thread_is_lost_only_when_quiet_for_frames_and_time() {
-        let t0 = Instant::now();
-        let ms = |n: u64| t0 + Duration::from_millis(n);
-        for (frames, after, lost) in [
-            (190, ms(54), false),
-            (190, ms(1999), false),
-            (190, ms(2000), true),
-            (89, ms(5000), false),
-            (90, ms(5000), true),
-        ] {
-            let mut driver = Driver::new();
-            driver.started = true;
-            driver.chosen = Some((7, 1000, t0));
-            assert!(!driver.elected(1000 + frames, 23, true, after));
-            assert_eq!(driver.thread_lost, lost, "{frames} frames after {:?}", after - t0);
-        }
-    }
-
-    #[test]
-    fn a_tick_of_the_elected_thread_restarts_both_clocks() {
-        let t0 = Instant::now();
-        let mut driver = Driver::new();
-        driver.started = true;
-        driver.chosen = Some((7, 1000, t0));
-        assert!(driver.elected(1190, 7, true, t0 + Duration::from_millis(50)));
-        assert!(!driver.elected(1300, 23, true, t0 + Duration::from_millis(2010)));
-        assert!(!driver.elected(1279, 23, true, t0 + Duration::from_millis(2100)));
-        assert!(!driver.thread_lost);
-    }
-
-    #[test]
-    fn a_thread_lost_before_setup_starts_a_new_election_clock() {
-        let t0 = Instant::now();
-        let mut driver = Driver::new();
-        driver.election_started = Some(t0);
-        driver.chosen = Some((7, 1000, t0));
-        assert!(!driver.elected(1200, 23, true, t0 + Duration::from_secs(21)));
-        assert_eq!(driver.chosen, None);
-        assert_eq!(driver.election_started, None);
-        assert!(!driver.thread_lost);
-    }
 }

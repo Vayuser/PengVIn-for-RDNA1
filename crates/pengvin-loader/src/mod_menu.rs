@@ -12,7 +12,6 @@ use crate::route::tour::World;
 const READY_TICKS: u32 = 60;
 const POLL_TICKS: u32 = 15;
 const STATUS_TICKS: u32 = 30;
-const BENCHMARK_TICKS: u32 = 300;
 const GOD_TICKS: u32 = 60;
 const DEFAULT_MAX_WANTED: i32 = 5;
 const BEGIN_TICKS: u32 = 120;
@@ -38,7 +37,6 @@ pub(crate) enum Command {
     Save,
     RepairVehicle,
     Heal,
-    RunBenchmark,
 }
 
 pub(crate) fn hash(name: &str) -> u32 {
@@ -156,27 +154,11 @@ struct Menu {
     frame: Option<u32>,
     spawn: Option<Spawn>,
     saving: Option<(u64, Instant)>,
-    benchmark: menu::Benchmark,
-    benchmark_at: Option<u32>,
     status: String,
     full_said: bool,
 }
 
 static MENU: Mutex<Option<Menu>> = Mutex::new(None);
-
-/// The wanted cap the menu restores after a flight hands control back.
-///
-/// `None` while the menu is not running, so the flight restores the title's own default.
-pub(crate) fn wanted_cap() -> Option<i32> {
-    let menu = MENU.lock().unwrap_or_else(|e| e.into_inner());
-    menu.as_ref()
-        .map(|menu| menu_wanted_cap(menu.never_wanted, menu.wanted_max))
-}
-
-/// Never Wanted forbids every star; otherwise the player's chosen cap stands.
-fn menu_wanted_cap(never_wanted: bool, wanted_max: i32) -> i32 {
-    if never_wanted { 0 } else { wanted_max }
-}
 
 pub(crate) fn requested() -> Option<PathBuf> {
     crate::settings::settings().mod_menu.clone().map(PathBuf::from)
@@ -205,8 +187,6 @@ pub(crate) fn start(dir: PathBuf) {
         frame: None,
         spawn: None,
         saving: None,
-        benchmark: menu::Benchmark::default(),
-        benchmark_at: None,
         status: String::new(),
         full_said: false,
     });
@@ -240,21 +220,12 @@ pub(crate) fn tick(frame: u32, ped_exists: bool, natives: &Natives<'_>) -> bool 
 
 impl Menu {
     fn tick(&mut self, ped_exists: bool, world: &dyn World, natives: Option<&Natives<'_>>) {
-        // No flight owns the screen, so the menu may open again, unless a requested run is still preparing.
-        menu::resume_unless(crate::route::flight::preparing);
         if !ped_exists {
             self.ready = 0;
             self.teleport = None;
             self.spawn = None;
             self.never_wanted_applied = false;
-            menu::publish(
-                self.god,
-                self.never_wanted,
-                None,
-                None,
-                "",
-                menu::Benchmark::Unavailable("the benchmark needs gameplay".into()),
-            );
+            menu::publish(self.god, self.never_wanted, None, None, "");
             return;
         }
         self.ready += 1;
@@ -322,7 +293,7 @@ impl Menu {
 
     fn take_requests(&mut self) {
         for request in menu::take_requests() {
-            let command = match request {
+            self.enqueue(match request {
                 Request::GodToggle => Command::GodToggle,
                 Request::ClearWanted => Command::ClearWanted,
                 Request::NeverWantedToggle => Command::NeverWantedToggle,
@@ -334,18 +305,11 @@ impl Menu {
                 Request::Save => Command::Save,
                 Request::RepairVehicle => Command::RepairVehicle,
                 Request::Heal => Command::Heal,
-                Request::RunBenchmark => Command::RunBenchmark,
-            };
-            // A second Enter before the queued run starts must not launch it twice.
-            if command == Command::RunBenchmark && self.queue.contains(&Command::RunBenchmark) {
-                continue;
-            }
-            self.enqueue(command);
+            });
         }
     }
 
-    fn publish(&mut self, world: &dyn World, natives: Option<&Natives<'_>>) {
-        self.refresh_benchmark();
+    fn publish(&self, world: &dyn World, natives: Option<&Natives<'_>>) {
         let (hours, minutes) = world.clock();
         menu::publish(
             self.god,
@@ -353,24 +317,7 @@ impl Menu {
             Some((hours.rem_euclid(24) as u32, minutes.rem_euclid(60) as u32)),
             natives.and_then(current_weather),
             &self.status,
-            self.benchmark.clone(),
         );
-    }
-
-    fn refresh_benchmark(&mut self) {
-        if self
-            .benchmark_at
-            .is_some_and(|at| self.ticks.wrapping_sub(at) < BENCHMARK_TICKS)
-        {
-            return;
-        }
-        self.benchmark = match crate::route::flight::benchmark_availability() {
-            crate::route::flight::BenchmarkAvailability::Available => menu::Benchmark::Available,
-            crate::route::flight::BenchmarkAvailability::Unavailable(why) => {
-                menu::Benchmark::Unavailable(why)
-            }
-        };
-        self.benchmark_at = Some(self.ticks);
     }
 
     fn run(&mut self, command: Command, world: &dyn World, natives: Option<&Natives<'_>>) {
@@ -452,13 +399,6 @@ impl Menu {
                     self.request_save(n);
                 }
             }
-            Command::RunBenchmark => match crate::route::flight::request_benchmark() {
-                Ok(()) => {
-                    menu::suspend();
-                    self.feedback("Benchmark starting...");
-                }
-                Err(why) => self.feedback(why),
-            },
         }
     }
 
@@ -574,7 +514,7 @@ impl Menu {
     fn set_never_wanted(&mut self, on: bool, world: &dyn World) {
         self.never_wanted = on;
         self.never_wanted_applied = on;
-        world.max_wanted_level(menu_wanted_cap(on, self.wanted_max));
+        world.max_wanted_level(if on { 0 } else { self.wanted_max });
         if on {
             self.keep_wanted_clear(world);
         }
@@ -847,22 +787,4 @@ fn spawn_position(n: &Natives<'_>, vehicle: &Vehicle) -> Result<([f32; 3], f32),
         at[2] = water + 0.3;
     }
     Ok((at, heading))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn never_wanted_restores_zero_and_otherwise_keeps_the_player_cap() {
-        let cases = [
-            ("never wanted overrides a custom cap", true, 3, 0),
-            ("never wanted overrides the default cap", true, DEFAULT_MAX_WANTED, 0),
-            ("custom cap survives", false, 3, 3),
-            ("default cap survives", false, DEFAULT_MAX_WANTED, DEFAULT_MAX_WANTED),
-        ];
-        for (name, never_wanted, wanted_max, want) in cases {
-            assert_eq!(menu_wanted_cap(never_wanted, wanted_max), want, "case {name}");
-        }
-    }
 }

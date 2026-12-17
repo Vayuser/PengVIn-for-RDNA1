@@ -104,6 +104,10 @@ impl Kind {
         }
     }
 
+    pub fn has_outputs(self) -> bool {
+        !matches!(self, Kind::Other)
+    }
+
     fn has_sony_outputs(self) -> bool {
         matches!(
             self,

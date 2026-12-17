@@ -1,26 +1,19 @@
-use super::plan::Plan;
+use crate::settings::Settings;
 
 #[cfg(not(feature = "profiling"))]
 pub use off::Recording;
 #[cfg(feature = "profiling")]
 pub use on::Recording;
 
-pub fn notes(plan: &Plan) -> impl Iterator<Item = String> {
-    let settings = &plan.settings;
-    let mismatch = if plan.driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path()) {
-        crate::setup::mesa::probe_mismatch(settings)
-    } else {
-        None
-    };
+pub fn note(settings: &Settings) -> String {
     let sampled = match settings.profiling.sample_hz.get() {
         0 => "no samples".to_owned(),
         hz => format!("{hz} samples a second of each thread"),
     };
-    let note = format!(
+    format!(
         "profiling: the run is recorded to {}, with {sampled}",
         settings.paths.logs.join("RUN.pvprof").display()
-    );
-    std::iter::once(note).chain(mismatch)
+    )
 }
 
 #[cfg(feature = "profiling")]
@@ -68,7 +61,12 @@ mod on {
     }
 
     fn begin(plan: &Plan, path: &Path, run: &str, profile: Option<&str>) -> Result<Recorder, String> {
-        let build = plan.game.build_hash().map_err(|error| format!("{}: {error}", plan.game.exe().display()))?;
+        let exe = plan.game.exe();
+        let mut hasher = blake3::Hasher::new();
+        std::fs::File::open(&exe)
+            .and_then(|file| hasher.update_reader(file).map(|_| ()))
+            .map_err(|error| format!("{}: {error}", exe.display()))?;
+        let build = hasher.finalize().to_hex().to_string();
         let seeds = pengvin_game::hooks::names(&build);
         let file = names::file(&pengvin_core::paths::config_home(), &build);
         let settings = &plan.settings.profiling;
@@ -93,7 +91,7 @@ mod on {
         let knobs = Knobs {
             bare_every: settings.bare_every,
             sample_hz: settings.sample_hz.get(),
-            stack_bytes: settings.stack_bytes.get(),
+            stack_bytes: 16384,
             ops: settings.ops,
             gpus: plan.gpus.iter().map(|gpu| gpu.sysfs.clone()).collect(),
             names: Names::load(&file, &seeds),
@@ -137,18 +135,11 @@ mod on {
             match recorder.finish(&facts) {
                 Ok(done) => {
                     record::link(&done.path, "last.pvprof");
-                    if done.frames > 0 && !done.gpu_stamps {
-                        reporter.note("profiling: no GPU command timestamps recorded. check the driver and probe setup in the run log");
-                    }
                     let sampler = match done.sampler.as_str() {
                         "user and kernel, counters" => String::new(),
                         other => format!("; sampler {other}"),
                     };
-                    let lost = if done.lost + done.lost_perf + done.lost_switches > 0 {
-                        format!(", lost {} events / {} perf records / {} switches", done.lost, done.lost_perf, done.lost_switches)
-                    } else {
-                        String::new()
-                    };
+                    let lost = if done.lost > 0 { format!(", {} lost", done.lost) } else { String::new() };
                     reporter.note(&format!(
                         "profiling: {} ({:.1} MB, {} frames, {} events{lost}, {} samples{sampler}); read it with pengvin profiling show",
                         done.path.display(),

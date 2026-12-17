@@ -295,38 +295,17 @@ fn wheel_middle() -> (f32, f32) {
 }
 
 fn wheel_slot_at((x, y): (f32, f32)) -> Option<usize> {
+    let m = wheel_margin();
     let (ox, oy) = wheel_middle();
-    slot_at((x - ox, y - oy), wheel_margin())
-}
-
-/// Inside this many window heights of the wheel's middle the pointer picks no slot (the boxes start
-/// at about 0.16).
-const WHEEL_INNER: f32 = 0.12;
-
-/// The slot under a pointer `(x, y)` from the wheel's middle: the box it is in (with `margin` around
-/// each), else, past [`WHEEL_INNER`], the slot whose direction is nearest the pointer's: the boxes
-/// leave gaps beside the diagonal slots and end at about 0.36, and a pointer in a gap or flung past
-/// the wheel still picks the slot it points at.
-fn slot_at((x, y): (f32, f32), margin: f32) -> Option<usize> {
-    let distance = |&(cx, cy): &(f32, f32)| (x - cx).hypot(y - cy);
-    let boxed = WHEEL_SLOTS
-        .iter()
-        .enumerate()
-        .filter(|&(_, &(cx, cy))| (x - cx).abs() <= WHEEL_BOX_HALF.0 + margin && (y - cy).abs() <= WHEEL_BOX_HALF.1 + margin)
-        .min_by(|a, b| distance(a.1).total_cmp(&distance(b.1)))
-        .map(|(k, _)| k);
-    if boxed.is_some() || x.hypot(y) < WHEEL_INNER {
-        return boxed;
-    }
-    let angle = y.atan2(x);
-    let off = |&(cx, cy): &(f32, f32)| {
-        let d = (cy.atan2(cx) - angle).abs();
-        d.min(std::f32::consts::TAU - d)
-    };
+    let (x, y) = (x - ox, y - oy);
     WHEEL_SLOTS
         .iter()
         .enumerate()
-        .min_by(|a, b| off(a.1).total_cmp(&off(b.1)))
+        .filter(|&(_, &(cx, cy))| (x - cx).abs() <= WHEEL_BOX_HALF.0 + m && (y - cy).abs() <= WHEEL_BOX_HALF.1 + m)
+        .min_by(|a, b| {
+            let d = |&(cx, cy): &(f32, f32)| (x - cx).hypot(y - cy);
+            d(a.1).total_cmp(&d(b.1))
+        })
         .map(|(k, _)| k)
 }
 
@@ -416,29 +395,4 @@ fn frame_pad(motion: &mut Motion, base: PadState) -> PadState {
         pad.right_y = right_y;
     }
     pad
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_wheel_pointer_picks_the_slot_it_points_at_in_gaps_and_past_the_wheel() {
-        let cases = [
-            ("middle", (0.0, 0.0), None),
-            ("inside the inner circle", (0.08, -0.05), None),
-            ("in slot 0's box", (0.27, 0.01), Some(0)),
-            ("in slot 2's box (up)", (0.01, -0.25), Some(2)),
-            ("in the gap above slot 0's box, nearer its direction", (0.25, -0.075), Some(0)),
-            ("between slot 1's and slot 2's boxes", (0.107, -0.2), Some(1)),
-            ("past slot 1, at the window's corner", (0.85, -0.5), Some(1)),
-            ("past slot 7 (down right)", (0.6, 0.45), Some(7)),
-            ("past slot 3 (up left)", (-0.6, -0.45), Some(3)),
-            ("past slot 4 (left)", (-0.8, 0.02), Some(4)),
-            ("past slot 6 (down)", (0.03, 0.5), Some(6)),
-        ];
-        for (name, pointer, want) in cases {
-            assert_eq!(slot_at(pointer, 0.015), want, "{name}");
-        }
-    }
 }

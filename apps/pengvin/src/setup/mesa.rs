@@ -1,5 +1,4 @@
 use std::fs::File;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -17,7 +16,7 @@ const PATCH: &[u8] = include_bytes!("../../../../patches/mesa.patch");
 const APPLIED: &str = ".git/pengvin-applied";
 const BUILT: &str = ".pengvin.json";
 const PYTHON_MODULES: [&str; 4] = ["meson", "mako", "pyyaml", "packaging"];
-const OPTIONS: [&str; 20] = [
+const OPTIONS: [&str; 18] = [
     "--buildtype",
     "release",
     "-Dc_args=-march=native",
@@ -36,8 +35,6 @@ const OPTIONS: [&str; 20] = [
     "-Dvideo-codecs=",
     "-Dvulkan-layers=",
     "-Dtools=",
-    "-Dallow-fallback-for=libdrm",
-    "-Dlibdrm:default_library=static",
 ];
 const UNSET: [&str; 8] = [
     "GIT_DIR",
@@ -50,7 +47,7 @@ const UNSET: [&str; 8] = [
     "GIT_NAMESPACE",
 ];
 const GIT: [Need; 1] = [tool("git", "git", "git", "git")];
-const NEEDS: [Need; 22] = [
+const NEEDS: [Need; 25] = [
     tool("git", "git", "git", "git"),
     tool("python3", "python", "python3", "python3 python3-venv"),
     tool("cc", "gcc", "gcc", "gcc"),
@@ -61,6 +58,8 @@ const NEEDS: [Need; 22] = [
     tool("make", "make", "make", "make"),
     tool("flex", "flex", "flex", "flex"),
     tool("bison", "bison", "bison", "bison"),
+    module("libdrm >= 2.4.133", "libdrm", "libdrm-devel", "libdrm-dev"),
+    module("libdrm_amdgpu >= 2.4.133", "libdrm", "libdrm-devel", "libdrm-dev"),
     module("xcb", "libxcb", "libxcb-devel", "libxcb1-dev"),
     module("xcb-randr", "libxcb", "libxcb-devel", "libxcb-randr0-dev"),
     module("x11-xcb", "libx11", "libX11-devel", "libx11-xcb-dev"),
@@ -73,16 +72,8 @@ const NEEDS: [Need; 22] = [
     module("xrandr >= 1.3", "libxrandr", "libXrandr-devel", "libxrandr-dev"),
     module("wayland-client >= 1.18", "wayland", "wayland-devel", "libwayland-dev"),
     module("wayland-server >= 1.18", "wayland", "wayland-devel", "libwayland-dev"),
+    module("wayland-protocols >= 1.49", "wayland-protocols", "wayland-protocols-devel", "wayland-protocols"),
 ];
-
-fn replace(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
-    let dir = path.parent().unwrap();
-    std::fs::create_dir_all(dir).at(dir.display())?;
-    let mut temp = tempfile::NamedTempFile::new_in(dir).at(dir.display())?;
-    temp.write_all(bytes).at(path.display())?;
-    temp.persist(path).map_err(|error| error.error).at(path.display())?;
-    Ok(())
-}
 
 fn pin() -> String {
     format!("{COMMIT} {}", tool::sha256(PATCH))
@@ -97,7 +88,6 @@ struct Built {
     tree: String,
     pin: Option<String>,
     options: Option<String>,
-    probe_schema: Option<u64>,
 }
 
 impl Built {
@@ -269,21 +259,14 @@ impl Mesa {
         serde_json::from_str(&std::fs::read_to_string(self.install.join(BUILT)).ok()?).ok()
     }
 
-    fn probe_schema(&self) -> Option<u64> {
-        let header = std::fs::read_to_string(self.source.join("src/amd/vulkan/pengvin_probe.h")).ok()?;
-        let value = header.lines().find_map(|line| line.strip_prefix("#define PV_SCHEMA 0x"))?;
-        u64::from_str_radix(value.trim_end_matches("ull"), 16).ok()
-    }
-
     fn record(&self, tree: &str, patched: bool) -> Result<(), Failure> {
         let built = Built {
             tree: tree.to_owned(),
             pin: patched.then(pin),
             options: Some(options()),
-            probe_schema: self.probe_schema(),
         };
         let path = self.install.join(BUILT);
-        replace(&path, &serde_json::to_vec(&built).unwrap())
+        std::fs::write(&path, serde_json::to_string(&built).unwrap_or_default()).at(path.display())
     }
 
     fn fetch(&self, reporter: &Reporter) -> Result<(), Failure> {
@@ -292,7 +275,7 @@ impl Mesa {
         fetch
             .args(["fetch", "--depth", "1", if reporter.terminal() { "--progress" } else { "-q" }, URL])
             .arg(format!("refs/tags/{TAG}"));
-        tool::shows(&mut fetch, reporter).map_err(|why| Failure::Fetch(format!("mesa: could not fetch {TAG}: {why}")))?;
+        tool::shows(fetch, reporter).map_err(|why| Failure::Fetch(format!("mesa: could not fetch {TAG}: {why}")))?;
         let fetched = self.rev("FETCH_HEAD^{commit}").unwrap_or_default();
         if fetched != COMMIT {
             return Err(Failure::Fetch(format!(
@@ -465,16 +448,13 @@ impl Mesa {
         let (at, to) = (self.source.display(), self.install.display());
         match (&source, &built) {
             (Source::Patched(tree), Some(built)) if built.of(tree) => {
-                if built.pin != Some(pin()) || built.probe_schema.is_none() {
+                if built.pin != Some(pin()) {
                     self.record(tree, true)?;
                 }
                 reporter.note(&format!("mesa: current in {to}"));
                 return Ok(());
             }
             (Source::Edited(tree), Some(built)) if built.of(tree) => {
-                if built.probe_schema.is_none() && self.probe_schema().is_some() {
-                    self.record(tree, false)?;
-                }
                 reporter.note(&format!("mesa: current in {to}, built from {at} as it is, which has changes the patch does not"));
                 return Ok(());
             }
@@ -516,16 +496,6 @@ impl Mesa {
     pub fn place(&self) -> &Path {
         &self.install
     }
-}
-
-pub fn probe_mismatch(settings: &Settings) -> Option<String> {
-    let mesa = Mesa::of(settings);
-    let schema = mesa.built()?.probe_schema?;
-    let expected = pengvin_probe::facts::digest();
-    (schema != expected).then(|| format!(
-        "profiling: RADV uses probe schema {schema:016x}, expected {expected:016x}. GPU command times and counters will be missing. update the probe hooks in {} and run pengvin setup mesa",
-        mesa.source.display()
-    ))
 }
 
 pub fn stale(settings: &Settings) -> Option<String> {

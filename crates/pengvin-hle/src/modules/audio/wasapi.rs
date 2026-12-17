@@ -1,4 +1,5 @@
 #![allow(non_snake_case)]
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
 use std::ptr;
@@ -153,6 +154,7 @@ pub const VT_LPWSTR: u16 = 31;
 pub const VT_BLOB: u16 = 65;
 
 const DEFAULT_SAMPLE_RATE: u32 = 48_000;
+const DEFAULT_CHANNELS: u16 = 2;
 /// 10 ms in 100 ns reference-time units.
 const DEFAULT_DEVICE_PERIOD_HNS: i64 = 100_000;
 /// 3 ms in 100 ns reference-time units.
@@ -250,11 +252,19 @@ fn alloc_co_task_utf16(s: &str) -> *mut u16 {
     ptr
 }
 
-/// The device's mix format: 48 kHz float, in the speaker layout the title mixes for
-/// ([`super::speakers::layout`]: stereo, 5.1 or 7.1).
+fn default_channel_mask(channels: u16) -> u32 {
+    match channels {
+        1 => 0x0000_0004,
+        2 => 0x0000_0003,
+        4 => 0x0000_0033,
+        6 => 0x0000_003F,
+        8 => 0x0000_063F,
+        _ => (1u32 << (channels.min(31) as u32)) - 1,
+    }
+}
+
 fn build_mix_format() -> WaveFormatExtensible {
-    let layout = super::speakers::layout();
-    let channels = layout.channels;
+    let channels = DEFAULT_CHANNELS;
     let sample_rate = DEFAULT_SAMPLE_RATE;
     let bits_per_sample = 32u16;
     let block_align = channels * (bits_per_sample / 8);
@@ -269,7 +279,7 @@ fn build_mix_format() -> WaveFormatExtensible {
             cbSize: 22,
         },
         wValidBitsPerSample: bits_per_sample,
-        dwChannelMask: layout.mask,
+        dwChannelMask: default_channel_mask(channels),
         sub_format: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
     }
 }
@@ -313,7 +323,6 @@ impl ClientSampleEncoding {
 struct ParsedFormat {
     sample_rate: u32,
     channels: u16,
-    channel_mask: u32,
     block_align: usize,
     encoding: ClientSampleEncoding,
 }
@@ -333,7 +342,6 @@ fn parse_wave_format(p_format: *const WaveFormatEx) -> Result<ParsedFormat, HRES
         return Err(AUDCLNT_E_UNSUPPORTED_FORMAT);
     }
 
-    let mut channel_mask = 0;
     let encoding = match tag {
         WAVE_FORMAT_IEEE_FLOAT if bits == 32 => ClientSampleEncoding::F32,
         WAVE_FORMAT_PCM if bits == 16 => ClientSampleEncoding::I16,
@@ -345,10 +353,6 @@ fn parse_wave_format(p_format: *const WaveFormatEx) -> Result<ParsedFormat, HRES
             }
             // SAFETY: `cbSize >= 22` guarantees a full `WAVEFORMATEXTENSIBLE`.
             let ext = unsafe { ptr::read_unaligned(p_format.cast::<WaveFormatExtensible>()) };
-            channel_mask = ext.dwChannelMask;
-            if channel_mask != 0 && !super::speakers::supports(channels, channel_mask) {
-                return Err(AUDCLNT_E_UNSUPPORTED_FORMAT);
-            }
             let sub = ext.sub_format;
             if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && bits == 32 {
                 ClientSampleEncoding::F32
@@ -378,11 +382,6 @@ fn parse_wave_format(p_format: *const WaveFormatEx) -> Result<ParsedFormat, HRES
     Ok(ParsedFormat {
         sample_rate,
         channels,
-        channel_mask: if channel_mask == 0 {
-            super::speakers::mask_for(channels)
-        } else {
-            channel_mask
-        },
         block_align,
         encoding,
     })
@@ -1274,11 +1273,9 @@ pub(super) fn initialize_with_source(
     let spec = AudioSpec {
         sample_rate: format.sample_rate,
         channels: format.channels,
-        channel_mask: format.channel_mask,
         format: format.encoding.sink_format(),
         period_frames,
         buffer_frames,
-        reserve_frames: super::sink::reserve_frames(format.sample_rate) as u32,
     };
 
     let sink = match core.forced_backend {
@@ -1753,23 +1750,8 @@ fn pump_priority() {
         }
         set.set(true);
         let tid = pengvin_linux::sys::tid();
-        // Above the game's other threads, so a busy frame (20 fps and under) does not leave the
-        // device short. Most sessions may not raise a nice value themselves (`RLIMIT_NICE`):
-        // RealtimeKit is asked then, from a thread of its own, since the system bus can take up to
-        // a second to answer and the pump is the title's audio timing; rtkit takes the pump's tid.
         if let Err(error) = pengvin_linux::sys::set_priority(tid, PUMP_NICE) {
-            let ask = move || match super::rtkit::make_thread_high_priority(tid, PUMP_NICE) {
-                Ok(()) => tracing::info!(nice = PUMP_NICE, tid, "audio pump: priority raised through RealtimeKit"),
-                Err(rtkit) => tracing::warn!(
-                    nice = PUMP_NICE,
-                    %error,
-                    %rtkit,
-                    "audio pump: could not raise its priority, itself or through RealtimeKit"
-                ),
-            };
-            if let Err(spawn) = std::thread::Builder::new().name("pengvin-rtkit".into()).spawn(ask) {
-                tracing::warn!(nice = PUMP_NICE, %spawn, "audio pump: could not ask RealtimeKit for its priority");
-            }
+            tracing::warn!(nice = PUMP_NICE, %error, "audio pump: could not set nice value");
         }
         pengvin_win32::time::mark_pump_thread();
     });
@@ -1806,6 +1788,7 @@ extern "win64" fn render_get_buffer(
     stream.staging.resize(bytes, 0);
     stream.staging[..bytes].fill(0);
     stream.pending_frames = num_frames_requested;
+    stream.sink.record_get_buffer();
     unsafe { *pp_data = stream.staging.as_mut_ptr() };
     S_OK
 }
@@ -2221,12 +2204,7 @@ struct IActivateAudioInterfaceCompletionHandler {
     vtable: *const IActivateAudioInterfaceCompletionHandlerVtbl,
 }
 
-/// # Safety
-///
-/// `riid` is null or a readable `Guid`; `completion_handler` is null or a live
-/// `IActivateAudioInterfaceCompletionHandler`; `activation_operation` is null or valid to write
-/// a pointer.
-unsafe fn activate_audio_interface_async_impl(
+fn activate_audio_interface_async_impl(
     forced_backend: Option<SinkBackend>,
     _device_interface_path: *const u16,
     riid: *const Guid,
@@ -2267,35 +2245,24 @@ unsafe fn activate_audio_interface_async_impl(
     S_OK
 }
 
-/// # Safety
-///
-/// `riid` is null or a readable `Guid`; `completion_handler` is null or a live
-/// `IActivateAudioInterfaceCompletionHandler`; `activation_operation` is null or valid to write
-/// a pointer.
-pub unsafe extern "win64" fn activate_audio_interface_async(
+pub extern "win64" fn activate_audio_interface_async(
     device_interface_path: *const u16,
     riid: *const Guid,
     activation_params: *mut c_void,
     completion_handler: *mut c_void,
     activation_operation: *mut *mut c_void,
 ) -> HRESULT {
-    // SAFETY: the caller's pointers, passed on unchanged.
-    unsafe {
-        activate_audio_interface_async_impl(
-            None,
-            device_interface_path,
-            riid,
-            activation_params,
-            completion_handler,
-            activation_operation,
-        )
-    }
+    activate_audio_interface_async_impl(
+        None,
+        device_interface_path,
+        riid,
+        activation_params,
+        completion_handler,
+        activation_operation,
+    )
 }
 
-/// # Safety
-///
-/// `riid` is null or a readable `Guid`; `ppv` is null or valid to write a pointer.
-pub unsafe fn create_mm_device_enumerator_with_backend(
+pub fn create_mm_device_enumerator_with_backend(
     forced_backend: Option<SinkBackend>,
     riid: *const Guid,
     ppv: *mut *mut c_void,
@@ -2321,11 +2288,7 @@ pub unsafe fn create_mm_device_enumerator_with_backend(
     S_OK
 }
 
-/// # Safety
-///
-/// `rclsid` and `riid` are each null or a readable `Guid`; `ppv` is null or valid to write a
-/// pointer.
-pub unsafe extern "win64" fn create_mm_device_enumerator(
+pub extern "win64" fn create_mm_device_enumerator(
     rclsid: *const Guid,
     riid: *const Guid,
     ppv: *mut *mut c_void,
@@ -2336,8 +2299,7 @@ pub unsafe extern "win64" fn create_mm_device_enumerator(
     if unsafe { *rclsid } != CLSID_MMDEVICE_ENUMERATOR {
         return E_NOTIMPL;
     }
-    // SAFETY: the caller's pointers, passed on unchanged.
-    unsafe { create_mm_device_enumerator_with_backend(None, riid, ppv) }
+    create_mm_device_enumerator_with_backend(None, riid, ppv)
 }
 
 pub fn register() {
@@ -2354,15 +2316,12 @@ mod tests {
 
     fn create_null_enumerator() -> *mut IMMDeviceEnumerator {
         let mut raw = ptr::null_mut();
-        // SAFETY: static ids, a local out slot and, where taken, a live local handler.
         assert_eq!(
-            unsafe {
-                create_mm_device_enumerator_with_backend(
-                    Some(SinkBackend::Null),
-                    &IID_IMMDEVICE_ENUMERATOR,
-                    &mut raw
-                )
-            },
+            create_mm_device_enumerator_with_backend(
+                Some(SinkBackend::Null),
+                &IID_IMMDEVICE_ENUMERATOR,
+                &mut raw
+            ),
             S_OK
         );
         assert!(!raw.is_null());
@@ -2413,17 +2372,14 @@ mod tests {
     fn co_create_instance_dispatches_mm_device_enumerator() {
         register();
         let mut raw = ptr::null_mut();
-        // SAFETY: static ids, a local out slot and, where taken, a live local handler.
         assert_eq!(
-            unsafe {
-                pengvin_win32::com::CoCreateInstance(
-                    &CLSID_MMDEVICE_ENUMERATOR,
-                    ptr::null_mut(),
-                    0x17,
-                    &IID_IMMDEVICE_ENUMERATOR,
-                    &mut raw,
-                )
-            },
+            pengvin_win32::com::CoCreateInstance(
+                &CLSID_MMDEVICE_ENUMERATOR,
+                ptr::null_mut(),
+                0x17,
+                &IID_IMMDEVICE_ENUMERATOR,
+                &mut raw,
+            ),
             S_OK
         );
         assert!(!raw.is_null());
@@ -2777,30 +2733,16 @@ mod tests {
                 ((*(*render).vtable).ReleaseBuffer)(render, 65, 0),
                 AUDCLNT_E_INVALID_SIZE
             );
-            assert_eq!(((*(*render).vtable).ReleaseBuffer)(render, 0, 0), S_OK);
+            let samples = std::slice::from_raw_parts_mut(data.cast::<i16>(), 64 * 2);
+            samples.fill(16_384);
+            assert_eq!(((*(*render).vtable).ReleaseBuffer)(render, 64, 0), S_OK);
 
-            let padding = || {
-                let mut padding = 0;
-                assert_eq!(((*(*client3).vtable).GetCurrentPadding)(client3, &mut padding), S_OK);
-                padding
-            };
-            let write = |frames: u32| {
-                let mut data = ptr::null_mut();
-                assert_eq!(((*(*render).vtable).GetBuffer)(render, frames, &mut data), S_OK);
-                std::slice::from_raw_parts_mut(data.cast::<i16>(), frames as usize * 2).fill(16_384);
-                assert_eq!(((*(*render).vtable).ReleaseBuffer)(render, frames, 0), S_OK);
-            };
-            // The sink's reserve (40 ms at the stream's 44.1 kHz) fills first, unseen: the title is told
-            // the queue is empty and has its whole buffer to write, however much of it fills the reserve.
-            let mut reserve = super::super::sink::reserve_frames(44_100) as u32;
-            while reserve > 0 {
-                let frames = reserve.min(buf_size);
-                write(frames);
-                reserve -= frames;
-                assert_eq!(padding(), 0);
-            }
-            write(64);
-            assert_eq!(padding(), 64);
+            let mut padding = 0;
+            assert_eq!(
+                ((*(*client3).vtable).GetCurrentPadding)(client3, &mut padding),
+                S_OK
+            );
+            assert_eq!(padding, 64);
 
             assert_eq!(((*(*render).vtable).Release)(render), 0);
             assert_eq!(((*(*client3).vtable).Release)(client3), 1);
@@ -2854,18 +2796,15 @@ mod tests {
             got_client: AtomicBool::new(false),
         };
         let mut op_raw = ptr::null_mut();
-        // SAFETY: static ids, a local out slot and, where taken, a live local handler.
         assert_eq!(
-            unsafe {
-                activate_audio_interface_async_impl(
-                    Some(SinkBackend::Null),
-                    ptr::null(),
-                    &IID_IAUDIO_CLIENT,
-                    ptr::null_mut(),
-                    (&raw mut handler).cast(),
-                    &mut op_raw,
-                )
-            },
+            activate_audio_interface_async_impl(
+                Some(SinkBackend::Null),
+                ptr::null(),
+                &IID_IAUDIO_CLIENT,
+                ptr::null_mut(),
+                (&raw mut handler).cast(),
+                &mut op_raw,
+            ),
             S_OK
         );
         assert!(handler.called.load(Ordering::SeqCst));

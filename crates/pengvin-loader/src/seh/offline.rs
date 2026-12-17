@@ -63,11 +63,6 @@ impl Frames {
         self.file.get(offset as usize + within..offset as usize + within + len)
     }
 
-    pub fn instruction(&self, pc: u64) -> Option<&[u8]> {
-        let at = u32::try_from(pc.checked_sub(self.base)?).ok()?;
-        self.bytes(at, 15)
-    }
-
     pub fn base(&self) -> u64 {
         self.base
     }

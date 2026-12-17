@@ -5,25 +5,11 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const FN_FWUI_APPLY_TEXT_RVA: usize = 0x1f69aa0;
-const FN_MINIMAP_ZOOM_RVA: usize = 0x8b7e10;
 const IMAGE_SIZE_APPROX: usize = 0x0B06_D000;
 
 static GAME_BASE: AtomicUsize = AtomicUsize::new(0);
 static CAVE_END: AtomicUsize = AtomicUsize::new(0);
 static ORIG_APPLY_TEXT: AtomicUsize = AtomicUsize::new(0);
-static ORIG_MINIMAP_ZOOM: AtomicUsize = AtomicUsize::new(0);
-
-pub(crate) fn minimap_zoom_available() -> bool {
-    ORIG_MINIMAP_ZOOM.load(Ordering::Acquire) != 0
-}
-
-unsafe extern "win64" fn hk_minimap_zoom(radar: usize) -> f32 {
-    let original: extern "win64" fn(usize) -> f32 =
-        unsafe { std::mem::transmute(ORIG_MINIMAP_ZOOM.load(Ordering::Acquire)) };
-    let zoom = original(radar);
-    let steps = super::config::minimap_zoom() - super::config::DEFAULT_MINIMAP_ZOOM;
-    zoom * (1.0 + steps as f32 * 0.1)
-}
 
 pub(crate) fn read64(addr: usize) -> Option<usize> {
     sys::peek(addr, 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize)
@@ -236,17 +222,6 @@ pub fn install_at(base: usize) {
         &ORIG_APPLY_TEXT,
         &mut cursor,
     );
-
-    if !hook_inline_n(
-        "Minimap Zoom",
-        base + FN_MINIMAP_ZOOM_RVA,
-        &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
-        hk_minimap_zoom as *const () as usize,
-        &ORIG_MINIMAP_ZOOM,
-        &mut cursor,
-    ) {
-        ORIG_MINIMAP_ZOOM.store(0, Ordering::Release);
-    }
 
     super::menu::install(base, &mut cursor);
 }

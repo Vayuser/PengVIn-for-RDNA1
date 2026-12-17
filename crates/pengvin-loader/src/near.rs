@@ -7,16 +7,7 @@ pub(crate) fn jump(at: usize, to: usize) -> Option<[u8; 5]> {
 const INSTRUCTION: usize = 15;
 
 pub(crate) fn place_near(what: &str, at: usize, bytes: &[u8]) -> Option<usize> {
-    place_near_reaching(what, at..at + INSTRUCTION, bytes)
-}
-
-pub(crate) fn place_near_reaching(
-    what: &str,
-    reach: std::ops::Range<usize>,
-    bytes: &[u8],
-) -> Option<usize> {
-    let at = reach.start;
-    let place = pengvin_linux::mem::near(reach, bytes.len()).ok()?;
+    let place = pengvin_linux::mem::near(at..at + INSTRUCTION, bytes.len()).ok()?;
     // SAFETY: a fresh mapping of ours, writable and at least `bytes.len()` long.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), place.as_ptr(), bytes.len()) };
     if let Err(error) = pengvin_linux::mem::seal(place, bytes.len()) {

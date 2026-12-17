@@ -1,6 +1,7 @@
 //! Status block: second word is the ticket of the last completed command, fourth its result; the title checks it one block later and treats a late command as an overrun.
 // shortcut: stereo and other transforms are not computed (short ones pass input through louder, the rest are silent), gains are ignored.
 #![allow(non_snake_case)]
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};

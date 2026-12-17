@@ -1,5 +1,6 @@
 #![allow(non_snake_case)]
 // Title code passes pointers the real library would trust.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::atomic::{AtomicU32, Ordering};
 

@@ -10,70 +10,41 @@ use sha2::{Digest, Sha256};
 use crate::run::Event;
 use crate::run::Reporter;
 use crate::run::child::{self, Tracked};
-use crate::run::failure::{Failure, MissingPackages};
+use crate::run::failure::Failure;
 use crate::run::plan::on_path;
 
 const TAIL: usize = 30;
 
 pub struct Need {
     what: &'static str,
-    kind: Kind,
+    module: bool,
     arch: &'static str,
     fedora: &'static str,
     debian: &'static str,
 }
 
-enum Kind {
-    Tool,
-    Module,
-    Header,
-}
-
 pub const fn tool(what: &'static str, arch: &'static str, fedora: &'static str, debian: &'static str) -> Need {
-    Need { what, kind: Kind::Tool, arch, fedora, debian }
+    Need { what, module: false, arch, fedora, debian }
 }
 
 pub const fn module(what: &'static str, arch: &'static str, fedora: &'static str, debian: &'static str) -> Need {
-    Need { what, kind: Kind::Module, arch, fedora, debian }
-}
-
-/// A C header the system compiler must find, for builds that include it without asking pkg-config:
-/// on Arch the `vulkan` pkg-config module comes with the loader while the headers are a package of their own.
-pub const fn header(what: &'static str, arch: &'static str, fedora: &'static str, debian: &'static str) -> Need {
-    Need { what, kind: Kind::Header, arch, fedora, debian }
+    Need { what, module: true, arch, fedora, debian }
 }
 
 impl Need {
     fn there(&self) -> bool {
-        match self.kind {
-            Kind::Tool => on_path(self.what),
-            Kind::Module => !on_path("pkg-config") || quiet(Command::new("pkg-config").args(["--exists", self.what])),
-            Kind::Header => !on_path("cc") || compiles(&format!("#include <{}>\n", self.what)),
+        if !self.module {
+            return on_path(self.what);
         }
+        !on_path("pkg-config")
+            || Command::new("pkg-config")
+                .args(["--exists", self.what])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
     }
-}
-
-fn quiet(command: &mut Command) -> bool {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
-fn compiles(source: &str) -> bool {
-    let Ok(mut child) = Command::new("cc")
-        .args(["-fsyntax-only", "-x", "c", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    let written = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(source.as_bytes()).is_ok());
-    child.wait().is_ok_and(|status| status.success()) && written
 }
 
 enum Distro {
@@ -105,7 +76,7 @@ fn packages(lacking: &[&Need], of: fn(&Need) -> &'static str) -> String {
     names.join(" ")
 }
 
-fn check(needs: &[Need]) -> Option<MissingPackages> {
+pub fn missing(needs: &[Need]) -> Option<String> {
     let lacking: Vec<&Need> = needs.iter().filter(|need| !need.there()).collect();
     if lacking.is_empty() {
         return None;
@@ -114,34 +85,20 @@ fn check(needs: &[Need]) -> Option<MissingPackages> {
     let arch = packages(&lacking, |need| need.arch);
     let fedora = packages(&lacking, |need| need.fedora);
     let debian = packages(&lacking, |need| need.debian);
-    let command = match distro() {
-        Some(Distro::Arch) => Some(format!("sudo pacman -S --needed {arch}")),
-        Some(Distro::Fedora) => Some(format!("sudo dnf install {fedora}")),
-        Some(Distro::Debian) => Some(format!("sudo apt install {debian}")),
-        None => None,
+    let install = match distro() {
+        Some(Distro::Arch) => format!("  sudo pacman -S --needed {arch}"),
+        Some(Distro::Fedora) => format!("  sudo dnf install {fedora}"),
+        Some(Distro::Debian) => format!("  sudo apt install {debian}"),
+        None => format!("  Arch: {arch}\n  Fedora: {fedora}\n  Debian or Ubuntu: {debian}"),
     };
-    let names = what.join(", ");
-    let install = command.as_deref().map_or_else(
-        || format!("Arch: {arch}\n  Fedora: {fedora}\n  Debian or Ubuntu: {debian}"),
-        str::to_owned,
-    );
-    Some(MissingPackages {
-        message: format!("install first: {names}\n  {install}"),
-        names,
-        command,
-    })
-}
-
-pub fn missing(needs: &[Need]) -> Option<String> {
-    check(needs).map(|missing| missing.message)
+    Some(format!("install first: {}\n{install}", what.join(", ")))
 }
 
 pub fn require(step: &str, needs: &[Need]) -> Result<(), Failure> {
-    if let Some(mut missing) = check(needs) {
-        missing.message = format!("{step}: {}", missing.message);
-        return Err(Failure::Packages(Box::new(missing)));
+    match missing(needs) {
+        Some(missing) => Err(Failure::Requirement(format!("{step}: {missing}"))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn spawn(command: &mut Command, reporter: &Reporter) -> std::io::Result<(std::process::Child, Option<Tracked>)> {
@@ -178,34 +135,23 @@ pub fn bytes(mut command: Command) -> Result<Vec<u8>, String> {
     }
 }
 
-pub fn status(mut command: Command, reporter: &Reporter) -> std::io::Result<std::process::ExitStatus> {
-    status_of(&mut command, reporter)
-}
-
-fn status_of(command: &mut Command, reporter: &Reporter) -> std::io::Result<std::process::ExitStatus> {
+pub fn shows(mut command: Command, reporter: &Reporter) -> Result<(), String> {
+    let shown = shown(&command);
+    let failed = |error: std::io::Error| format!("{shown}: {error}");
     command.stdin(Stdio::null());
-    if reporter.listens() {
-        let (mut output, sink) = std::io::pipe()?;
-        command.stdout(sink.try_clone()?).stderr(sink);
-        let spawned = spawn(command, reporter);
-        command.stdout(Stdio::null()).stderr(Stdio::null());
-        let (mut child, _tracked) = spawned?;
+    let status = if reporter.listens() {
+        let (mut output, sink) = std::io::pipe().map_err(failed)?;
+        command.stdout(sink.try_clone().map_err(failed)?).stderr(sink);
+        let (mut child, _tracked) = spawn(&mut command, reporter).map_err(failed)?;
+        drop(command);
         let mut chunk = [0u8; 4096];
         while let Ok(read @ 1..) = output.read(&mut chunk) {
             reporter.output(&chunk[..read]);
         }
-        child.wait()
+        child.wait().map_err(failed)?
     } else {
-        command.status()
-    }
-}
-
-pub fn shows(command: &mut Command, reporter: &Reporter) -> Result<(), String> {
-    let shown = shown(command);
-    if !reporter.listens() {
-        command.stdout(Stdio::from(std::io::stderr()));
-    }
-    let status = status_of(command, reporter).map_err(|error| format!("{shown}: {error}"))?;
+        command.status().map_err(failed)?
+    };
     if status.success() { Ok(()) } else { Err(format!("{shown}: {status}")) }
 }
 

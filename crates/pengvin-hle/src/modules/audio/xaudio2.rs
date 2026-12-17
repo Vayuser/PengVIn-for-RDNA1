@@ -1,4 +1,5 @@
 #![allow(non_snake_case)]
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -120,6 +121,7 @@ const MAX_RATIO: f32 = 1024.0;
 const MAX_FILTER_FREQUENCY: f32 = 1.0;
 const MAX_FILTER_ONE_OVER_Q: f32 = 1.5;
 const MAX_VOLUME: f32 = 16_777_216.0;
+const DEFAULT_CHANNELS: u32 = 2;
 const DEFAULT_RATE: u32 = 48_000;
 const QUANTUM_MS: u32 = 10;
 
@@ -578,6 +580,17 @@ pub fn default_matrix(src: u32, dst: u32) -> Vec<f32> {
     m
 }
 
+fn channel_mask(channels: u32) -> u32 {
+    match channels {
+        1 => 0x4,
+        2 => 0x3,
+        4 => 0x33,
+        6 => 0x3F,
+        8 => 0x63F,
+        n => (1u32 << n) - 1,
+    }
+}
+
 impl Source {
     fn pull(&mut self, callback: usize, events: &mut Vec<Event>) -> Option<Vec<f32>> {
         loop {
@@ -707,7 +720,7 @@ impl Graph {
         let id = self.add(Voice {
             object,
             kind: Kind::Master {
-                mask: super::speakers::mask_for(channels as u16),
+                mask: channel_mask(channels),
             },
             flags: 0,
             channels,
@@ -1176,13 +1189,9 @@ impl Engine {
         let spec = AudioSpec {
             sample_rate: rate,
             channels: channels as u16,
-            channel_mask: super::speakers::mask_for(channels as u16),
             format: SampleFormat::F32,
             period_frames: quantum,
             buffer_frames: quantum * 4,
-            // None: the engine's own thread renders each quantum as soon as there is room, so no late
-            // title write leaves the device short.
-            reserve_frames: 0,
         };
         let sink = match self.backend {
             Some(kind) => AudioSink::open_with_backend_for(spec, kind, "xaudio2"),
@@ -2103,10 +2112,8 @@ extern "win64" fn CreateMasteringVoice(
         return E_POINTER;
     }
     title_out(out, ptr::null_mut());
-    // XAUDIO2_DEFAULT_CHANNELS: the device's own, the layout WASAPI's mix format reports, so both sinks share one
-    // native stream.
     let channels = if channels == 0 {
-        u32::from(super::speakers::layout().channels)
+        DEFAULT_CHANNELS
     } else {
         channels
     };
@@ -2234,7 +2241,7 @@ unsafe extern "win64" fn mixer_main(engine: *mut c_void) -> u32 {
     0
 }
 
-unsafe fn create(backend: Option<SinkBackend>, out: *mut *mut c_void) -> HRESULT {
+pub fn create(backend: Option<SinkBackend>, out: *mut *mut c_void) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
     }
@@ -2277,18 +2284,20 @@ unsafe fn create(backend: Option<SinkBackend>, out: *mut *mut c_void) -> HRESULT
     title_out(out, at.cast())
 }
 
-unsafe extern "win64" fn xaudio2_create(out: *mut *mut c_void, flags: u32, processor: u32) -> HRESULT {
+pub extern "win64" fn xaudio2_create(out: *mut *mut c_void, flags: u32, processor: u32) -> HRESULT {
     tracing::info!(
         flags = format_args!("{flags:#x}"),
         processor,
         "XAudio2Create: native engine over the audio sink"
     );
     super::census::xaudio2_create(flags);
-    unsafe { create(None, out) }
+    create(None, out)
 }
 
 pub fn register() {
-    unsafe { pengvin_win32::xaudio2::register_create(xaudio2_create) };
+    unsafe {
+        pengvin_win32::xaudio2::register_create(xaudio2_create);
+    }
 }
 
 #[cfg(test)]
@@ -2587,7 +2596,7 @@ mod tests {
     fn a_voice_destroyed_while_the_mixer_runs_gets_no_callback_after() {
         static SAMPLES: [i16; 96_000] = [256; 96_000];
         let mut xa: *mut c_void = ptr::null_mut();
-        assert_eq!(unsafe { create(Some(SinkBackend::Null), &mut xa) }, S_OK);
+        assert_eq!(create(Some(SinkBackend::Null), &mut xa), S_OK);
         let mut master = ptr::null_mut();
         assert_slot(xa, &ENGINE_VTBL.0, 7, CreateMasteringVoice as *const ());
         let create_master = |out: &mut *mut VoiceObject| {
@@ -2664,7 +2673,7 @@ mod tests {
     /// An engine on the null sink with its mastering voice.
     fn engine_with_master() -> (*mut c_void, *mut VoiceObject) {
         let mut xa: *mut c_void = ptr::null_mut();
-        assert_eq!(unsafe { create(Some(SinkBackend::Null), &mut xa) }, S_OK);
+        assert_eq!(create(Some(SinkBackend::Null), &mut xa), S_OK);
         let mut master = ptr::null_mut();
         assert_eq!(
             CreateMasteringVoice(xa.cast(), &mut master, 0, 0, 0, ptr::null(), ptr::null(), 6),
@@ -2733,7 +2742,7 @@ mod tests {
     #[test]
     fn a_released_engine_is_refused_and_takes_no_reference() {
         let mut xa: *mut c_void = ptr::null_mut();
-        assert_eq!(unsafe { create(Some(SinkBackend::Null), &mut xa) }, S_OK);
+        assert_eq!(create(Some(SinkBackend::Null), &mut xa), S_OK);
         assert_eq!(Release(xa.cast()), 0);
         let mut out = ptr::without_provenance_mut::<c_void>(1);
         assert_eq!(QueryInterface(xa.cast(), &IID_IXAUDIO2, &mut out), E_POINTER);
@@ -2753,7 +2762,7 @@ mod tests {
     fn bink_s_calls_play_a_buffer_through_the_null_sink_and_call_back() {
         static SAMPLES: [i16; 960] = [256; 960];
         let mut xa: *mut c_void = ptr::null_mut();
-        assert_eq!(unsafe { create(Some(SinkBackend::Null), &mut xa) }, S_OK);
+        assert_eq!(create(Some(SinkBackend::Null), &mut xa), S_OK);
         let mut master = ptr::null_mut();
         assert_slot(xa, &ENGINE_VTBL.0, 7, CreateMasteringVoice as *const ());
         let create_master = |out: &mut *mut VoiceObject| {

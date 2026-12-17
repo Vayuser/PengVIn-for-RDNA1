@@ -1,4 +1,5 @@
 #![allow(non_snake_case)]
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::cmp::{Ordering as CmpOrdering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
@@ -1006,25 +1007,8 @@ pub(crate) fn XAsyncBegin(
     let Some(provider) = provider else {
         return E_INVALIDARG;
     };
-    let call = match begin_call(block, context, identity, provider) {
-        Ok(call) => call,
-        Err(hr) => return hr,
-    };
-    let hr = call.provider(OP_BEGIN, block, 0, std::ptr::null_mut());
-    if hr < 0 {
-        complete_call(&call, block, hr, 0);
-    }
-    S_OK
-}
-
-fn begin_call(
-    block: *mut AsyncBlock,
-    context: *mut c_void,
-    identity: *const c_void,
-    provider: Provider,
-) -> Result<Arc<Call>, HRESULT> {
     if block.is_null() {
-        return Err(E_INVALIDARG);
+        return E_INVALIDARG;
     }
     // SAFETY: checked non-null; the title passes a valid block to begin.
     let owner = queue(unsafe { (*block).queue });
@@ -1034,11 +1018,11 @@ fn begin_call(
             let mut active = lock(&ACTIVE);
             if let Some(left) = active.get(&addr) {
                 if inline_call_id(block) == Some(left.id) {
-                    return Err(E_INVALIDARG);
+                    return E_INVALIDARG;
                 }
                 // Title reset or reallocated `block`: only a finished call can be superseded; one in flight still owns `addr`.
                 if !left.completing.load(Ordering::Acquire) {
-                    return Err(E_INVALIDARG);
+                    return E_INVALIDARG;
                 }
                 // Leave `left` in `ACTIVE` until `wait_done()` confirms `status_word` and `done` are published, then remove and clean up outside the lock.
                 left.clone()
@@ -1070,7 +1054,11 @@ fn begin_call(
             left.cleanup_once(block);
         }
     };
-    Ok(call)
+    let hr = call.provider(OP_BEGIN, block, 0, std::ptr::null_mut());
+    if hr < 0 {
+        complete_call(&call, block, hr, 0);
+    }
+    S_OK
 }
 
 /// The work belongs to the call that scheduled it: when it runs, the block may hold another.
@@ -1127,17 +1115,6 @@ pub(crate) fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_s
 
 /// [`XAsyncComplete`] for `call`, named by call not block: the title may already have begun another call on the block.
 fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
-    if result != E_PENDING {
-        complete_with(call, block, required_size, || result);
-    }
-}
-
-fn complete_with(
-    call: &Call,
-    block: *mut AsyncBlock,
-    required_size: usize,
-    work: impl FnOnce() -> HRESULT,
-) {
     extern "win64" fn complete(block: *mut c_void, _canceled: bool) {
         let block = block.cast::<AsyncBlock>();
         // SAFETY: read before the status was published; see below.
@@ -1145,10 +1122,12 @@ fn complete_with(
             routine(block);
         }
     }
+    if result == E_PENDING {
+        return;
+    }
     if call.completing.swap(true, Ordering::AcqRel) {
         return;
     }
-    let result = work();
     // Read before publishing: once the status is set, the title may free
     // the block.
     // SAFETY: a block in flight is valid.
@@ -1315,35 +1294,6 @@ pub(crate) fn finished_with(
         drop(unsafe { Box::from_raw(context) });
     }
     hr
-}
-
-pub(crate) struct PendingCommit {
-    call: Arc<Call>,
-    address: usize,
-}
-
-impl PendingCommit {
-    pub(crate) fn begin(block: *mut AsyncBlock, identity: *const c_void) -> Result<Self, HRESULT> {
-        extern "win64" fn provider(_: u32, _: *const ProviderData) -> HRESULT {
-            S_OK
-        }
-        let call = begin_call(block, std::ptr::null_mut(), identity, provider)?;
-        Ok(Self {
-            call,
-            address: block as usize,
-        })
-    }
-
-    pub(crate) fn start(self, commit: impl FnOnce() -> HRESULT + Send + 'static) {
-        let Self { call, address } = self;
-        let worker = call.clone();
-        if let Err(error) = crate::title_thread::spawn("pengvin-xasync-commit", move || {
-            complete_with(&worker, address as *mut AsyncBlock, 0, commit);
-        }) {
-            tracing::error!(%error, "could not start the commit worker");
-            complete_call(&call, address as *mut AsyncBlock, E_ABORT, 0);
-        }
-    }
 }
 
 pub(crate) fn pending_with(

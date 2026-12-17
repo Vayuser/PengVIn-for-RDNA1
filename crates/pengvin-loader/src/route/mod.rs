@@ -8,7 +8,6 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub mod downtown;
 pub(crate) mod flight;
-pub mod scene;
 pub(crate) mod tour;
 
 pub use tour::{Aim, Clock, SPIN_TURN_MS, SpinStick, Spot, Wheel};
@@ -21,7 +20,6 @@ pub enum Route<F> {
     Teleport(Spot),
     Tour(Text<Tours>),
     Flight(Text<Flights>),
-    Scene(Text<Scenes>),
     Fly(F),
 }
 
@@ -39,7 +37,6 @@ impl<F> Route<F> {
             Self::Teleport(spot) => Route::Teleport(spot),
             Self::Tour(text) => Route::Tour(text),
             Self::Flight(text) => Route::Flight(text),
-            Self::Scene(text) => Route::Scene(text),
             Self::Fly(fly) => return Err(fly),
         })
     }
@@ -70,16 +67,6 @@ pub enum Flights {
 impl BuiltIn for Flights {
     const ALL: &'static [(&'static str, Self, &'static str)] =
         &[("streets", Self::Streets, include_str!("../../../../config/routes/streets.txt"))];
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Scenes {
-    Downtown,
-}
-
-impl BuiltIn for Scenes {
-    const ALL: &'static [(&'static str, Self, &'static str)] =
-        &[("downtown", Self::Downtown, include_str!("../../../../config/scenes/downtown.txt"))];
 }
 
 const BUILT_IN: &str = "built-in:";
@@ -160,19 +147,8 @@ pub fn ended(end: End) {
     }
 }
 
-/// Whether the route has ended, done or lost.
-pub(crate) fn over() -> bool {
-    ENDED.load(Ordering::SeqCst)
-}
-
 pub fn lost(why: impl fmt::Display) {
     ended(End::Lost(why.to_string()));
-}
-
-static GRAPHICS_STAMP: OnceLock<fn() -> String> = OnceLock::new();
-
-pub fn set_graphics_stamp(stamp: fn() -> String) {
-    let _ = GRAPHICS_STAMP.set(stamp);
 }
 
 static COUNTERS: OnceLock<fn() -> (u64, u64)> = OnceLock::new();
@@ -192,15 +168,10 @@ pub(crate) fn stretch_end() {
     }
 }
 
-pub(crate) fn unshown() -> Option<u64> {
-    COUNTERS.get().map(|counters| counters().1)
-}
-
 pub(crate) fn stamp(frame: u32) -> String {
     let counted = COUNTERS.get().map_or_else(String::new, |counters| {
         let (presents, unshown) = counters();
         format!(" presents={presents} unshown={unshown}")
     });
-    let graphics = GRAPHICS_STAMP.get().map_or_else(String::new, |stamp| stamp());
-    format!("frame={frame} pms={}{counted}{graphics}", crate::script_hook::process_ms())
+    format!("frame={frame} pms={}{counted}", crate::script_hook::process_ms())
 }

@@ -9,7 +9,7 @@ use super::channel::Message;
 use super::child::Exit;
 use crate::settings::{Flag, Precompile, ScriptLayer, SettingsLayer};
 
-pub(super) const ENTER_AT_THE_MENU: &str = "3:Enter,8:Enter,13:Enter";
+const ENTER_AT_THE_MENU: &str = "3:Enter,8:Enter,13:Enter";
 const SPIN_MS: u32 = 60_000;
 const UNFINISHED: u8 = 15;
 
@@ -81,38 +81,6 @@ pub enum Verdict {
     Unfinished,
 }
 
-impl Verdict {
-    /// How the route ended, from what the title said.
-    pub fn heard(said: &[Message]) -> Self {
-        said.iter()
-            .find_map(|message| match message {
-                Message::RouteDone => Some(Self::Done),
-                Message::RouteLost { why } => Some(Self::Lost { why: why.clone() }),
-                _ => None,
-            })
-            .unwrap_or(Self::Unfinished)
-    }
-
-    /// The title's own exit, unless it closed cleanly on a route that did not end done.
-    pub fn exit(&self, title: Exit) -> ExitCode {
-        if *self != Self::Done && title == Exit::Code(0) {
-            ExitCode::from(UNFINISHED)
-        } else {
-            title.into()
-        }
-    }
-}
-
-impl fmt::Display for Verdict {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Done => f.write_str("done"),
-            Self::Lost { why } => write!(f, "lost: {why}"),
-            Self::Unfinished => f.write_str("the title closed before the route ended"),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Benched {
     pub bench: Bench,
@@ -122,16 +90,33 @@ pub struct Benched {
 
 impl Benched {
     pub fn new(bench: Bench, said: &[Message]) -> Self {
-        Self { bench, verdict: Verdict::heard(said) }
+        let verdict = said
+            .iter()
+            .find_map(|message| match message {
+                Message::RouteDone => Some(Verdict::Done),
+                Message::RouteLost { why } => Some(Verdict::Lost { why: why.clone() }),
+                _ => None,
+            })
+            .unwrap_or(Verdict::Unfinished);
+        Self { bench, verdict }
     }
 
     pub fn exit(&self, title: Exit) -> ExitCode {
-        self.verdict.exit(title)
+        if self.verdict != Verdict::Done && title == Exit::Code(0) {
+            ExitCode::from(UNFINISHED)
+        } else {
+            title.into()
+        }
     }
 }
 
 impl fmt::Display for Benched {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bench {}: {}", pengvin_core::config::name(&self.bench), self.verdict)
+        write!(f, "bench {}: ", pengvin_core::config::name(&self.bench))?;
+        match &self.verdict {
+            Verdict::Done => f.write_str("done"),
+            Verdict::Lost { why } => write!(f, "lost: {why}"),
+            Verdict::Unfinished => f.write_str("the title closed before the route ended"),
+        }
     }
 }

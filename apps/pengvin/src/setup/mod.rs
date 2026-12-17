@@ -1,10 +1,6 @@
+mod fsr4;
 pub mod mesa;
-mod nvidia;
-mod sdk;
 pub mod tool;
-
-use pengvin_loader::resolution::Upscaler;
-use sdk::Sdk;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -20,95 +16,14 @@ use crate::settings::{Family, Resolved, Settings};
 pub enum Step {
     Mesa,
     Fsr4,
-    Dlss,
-    Dlssg,
-    Xess,
-    Xefg,
-}
-
-impl Step {
-    const ALL: [Self; 6] = [Self::Mesa, Self::Fsr4, Self::Dlss, Self::Dlssg, Self::Xess, Self::Xefg];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Mesa => "mesa",
-            Self::Fsr4 => "fsr4",
-            Self::Dlss => "dlss",
-            Self::Dlssg => "dlssg",
-            Self::Xess => "xess",
-            Self::Xefg => "xefg",
-        }
-    }
-
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Mesa => "Patched RADV",
-            Self::Fsr4 => "AMD FSR",
-            Self::Dlss => "DLSS Preset M",
-            Self::Dlssg => "DLSS Frame Generation",
-            Self::Xess => "Intel XeSS",
-            Self::Xefg => "Intel XeFG",
-        }
-    }
-
-    fn wanted(self, settings: &Settings) -> bool {
-        let display = &settings.display;
-        let upscaler = display.selected_upscaler();
-        match self {
-            Self::Mesa => false,
-            Self::Fsr4 => {
-                display.frame_generation
-                    || (display.fidelityfx().preset().is_some()
-                        && (upscaler != Upscaler::Xess || settings.live_upscaling()))
-            }
-            Self::Dlss => upscaler == Upscaler::Dlss,
-            Self::Xefg => display.xefg,
-            Self::Xess => upscaler == Upscaler::Xess,
-            Self::Dlssg => display.dlss_frame_generation != pengvin_gpu::vk::dlssg::Mode::Off,
-        }
-    }
-
-    pub fn installed(self, settings: &Settings) -> bool {
-        match self {
-            Self::Mesa => matches!(mesa::Mesa::of(settings).installed(), mesa::Installed::Current),
-            Self::Fsr4 => Sdk::fsr4(settings).installed(),
-            Self::Xess => Sdk::xess(settings).installed(),
-            Self::Xefg => Sdk::xefg(settings).installed(),
-            Self::Dlss => nvidia::dlss_ready(&settings.paths.dlss()),
-            Self::Dlssg => nvidia::dlssg_ready(&settings.paths.dlssg()),
-        }
-    }
-}
-
-pub fn dlssg_cache(settings: &Settings) -> PathBuf {
-    nvidia::cache(&settings.paths.dlssg())
-}
-
-pub fn pending(settings: &Settings) -> Vec<Step> {
-    Step::ALL
-        .into_iter()
-        .filter(|s| s.wanted(settings) && !s.installed(settings))
-        .collect()
-}
-
-fn expanded(settings: &Settings, steps: &[Step]) -> Vec<Step> {
-    let fsr = steps.contains(&Step::Dlss)
-        || (steps.contains(&Step::Xess) && (settings.title.menu || settings.display.frame_generation));
-    Step::ALL
-        .into_iter()
-        .filter(|s| steps.contains(s) || (*s == Step::Fsr4 && fsr))
-        .collect()
 }
 
 #[derive(clap::Args)]
 pub struct Args {
     #[command(flatten)]
     layers: crate::run::Layers,
-    #[arg(
-        value_enum,
-        value_name = "STEP",
-        help = "Defaults to the driver and graphics settings for this profile."
-    )]
+    /// Only these. With none: both when the title runs on the patched RADV, neither on another driver.
+    #[arg(value_enum, value_name = "STEP")]
     steps: Vec<Step>,
     /// Show what each step would do, and change nothing.
     #[arg(long)]
@@ -116,55 +31,41 @@ pub struct Args {
 }
 
 fn used(settings: &Settings, driver: &Driver) -> Vec<Step> {
+    if driver.family != Family::Radv {
+        return Vec::new();
+    }
     let ours = driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path());
-    Step::ALL
-        .into_iter()
-        .filter(|s| {
-            s.wanted(settings)
-                || match s {
-                    Step::Mesa => ours,
-                    Step::Fsr4 => driver.family == Family::Radv,
-                    _ => false,
-                }
-        })
-        .collect()
+    ours.then_some(Step::Mesa).into_iter().chain([Step::Fsr4]).collect()
 }
 
 fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
     let resolved = args.layers.asked(Vec::new())?.resolve()?;
     let settings = &resolved.settings;
     let driver = Driver::choose(settings, &driver::gpus());
-    let steps = if args.steps.is_empty() {
+    let steps: Vec<Step> = if args.steps.is_empty() {
         used(settings, &driver)
     } else {
-        args.steps.clone()
+        [Step::Mesa, Step::Fsr4]
+            .into_iter()
+            .filter(|step| args.steps.contains(step))
+            .collect()
     };
     let chosen = format!("{}: {}", pengvin_core::config::name(&driver.family), driver.reason);
     if steps.is_empty() {
-        println!("nothing to set up for the driver chosen ({chosen})");
+        println!("nothing to set up for the driver chosen ({chosen}); name mesa or fsr4 to have them anyway");
         return Ok(());
     }
     if args.dry_run {
         let mesa = mesa::Mesa::of(settings);
+        let fsr4 = fsr4::Fsr4::of(settings);
         println!("deps     {}", settings.paths.deps);
         println!("driver   {chosen}");
-        for step in expanded(settings, &steps) {
-            let plan = match step {
-                Step::Mesa => mesa.plan()?,
-                Step::Fsr4 => Sdk::fsr4(settings).plan(),
-                Step::Xess => Sdk::xess(settings).plan(),
-                Step::Xefg => Sdk::xefg(settings).plan(),
-                _ if step.installed(settings) => "current".into(),
-                Step::Dlss => format!(
-                    "would build d4r and prepare Preset M in {}",
-                    settings.paths.dlss().display()
-                ),
-                Step::Dlssg => format!(
-                    "would fetch DLSS-G and build nvxrt and its kernel cache in {}",
-                    settings.paths.dlssg().display()
-                ),
+        for step in steps {
+            let (name, plan) = match step {
+                Step::Mesa => ("mesa", mesa.plan()?),
+                Step::Fsr4 => ("fsr4", fsr4.plan()),
             };
-            println!("{:<8} {}", step.name(), plan.replace('\n', "\n         "));
+            println!("{name:<8} {}", plan.replace('\n', "\n         "));
         }
         return Ok(());
     }
@@ -187,20 +88,10 @@ pub fn install(resolved: &Resolved, steps: &[Step], command: &str, reporter: &Re
         started: clock::iso(clock::now()),
     };
     let _lock = lock::acquire(&deps.join("setup.lock"), &holder, "setup")?;
-    for step in expanded(settings, steps) {
-        if crate::run::child::stopped() {
-            return Err(Failure::Tool("Installation cancelled".into()));
-        }
+    for step in steps {
         match step {
             Step::Mesa => mesa::Mesa::of(settings).run(reporter)?,
-            Step::Fsr4 => Sdk::fsr4(settings).run(reporter)?,
-            Step::Xess => Sdk::xess(settings).run(reporter)?,
-            Step::Xefg => Sdk::xefg(settings).run(reporter)?,
-            Step::Dlss => nvidia::dlss(&settings.paths.dlss(), reporter)?,
-            Step::Dlssg => nvidia::dlssg(&settings.paths.dlssg(), reporter)?,
-        }
-        if step != Step::Mesa && !step.installed(settings) {
-            return Err(Failure::Build(format!("{} verification failed", step.title())));
+            Step::Fsr4 => fsr4::Fsr4::of(settings).run(reporter)?,
         }
     }
     Ok(())
@@ -221,8 +112,9 @@ pub struct Status {
     pub place: PathBuf,
 }
 
-pub fn status(settings: &Settings, driver: &Driver) -> [Status; 6] {
+pub fn status(settings: &Settings, driver: &Driver) -> [Status; 2] {
     let mesa = mesa::Mesa::of(settings);
+    let fsr4 = fsr4::Fsr4::of(settings);
     let ours = driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path());
     let radv = match mesa.installed() {
         mesa::Installed::Current => State::Current,
@@ -230,27 +122,15 @@ pub fn status(settings: &Settings, driver: &Driver) -> [Status; 6] {
         mesa::Installed::Missing if ours => State::Missing,
         mesa::Installed::Missing => State::Unused,
     };
-    let graphics = |step: Step, place| {
-        let state = if step.installed(settings) {
-            State::Current
-        } else if step.wanted(settings) {
-            State::Missing
-        } else {
-            State::Unused
-        };
-        Status { step, state, place }
+    let wanted = settings.display.fsr4.preset().is_some() || settings.display.frame_generation;
+    let upscaler = match fsr4.installed() {
+        true => State::Current,
+        false if wanted => State::Missing,
+        false => State::Unused,
     };
     [
-        Status {
-            step: Step::Mesa,
-            state: radv,
-            place: mesa.place().to_path_buf(),
-        },
-        graphics(Step::Fsr4, settings.paths.fsr4()),
-        graphics(Step::Dlss, settings.paths.dlss()),
-        graphics(Step::Dlssg, settings.paths.dlssg()),
-        graphics(Step::Xess, settings.paths.xess()),
-        graphics(Step::Xefg, settings.paths.xefg()),
+        Status { step: Step::Mesa, state: radv, place: mesa.place().to_path_buf() },
+        Status { step: Step::Fsr4, state: upscaler, place: fsr4.place().to_path_buf() },
     ]
 }
 

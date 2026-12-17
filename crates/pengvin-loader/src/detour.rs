@@ -10,14 +10,10 @@
 //! The relay and the copy lie in our stub memory within reach of a 32-bit jump of the function
 //! (`near`, as the table-copy and title-free stubs do); the hook may lie anywhere. Calling
 //! `original` runs the function as it was: no register is touched on either way. The function's
-//! entry is written through `pengvin_linux::mem::patch_reporting`, which puts the page's
-//! protections back, and when it cannot, says whether the bytes went in and which pages it left
-//! writable.
+//! entry is written through `pengvin_linux::mem::patch`, which puts the page's protections back.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-use pengvin_linux::mem::PatchError;
 
 /// `jmp [rip+0]`, followed by the 64-bit target address.
 const JUMP: [u8; 6] = [0xFF, 0x25, 0, 0, 0, 0];
@@ -37,7 +33,7 @@ pub enum DetourError {
     #[error("no stub memory within reach of {0:#x}, or {1:#x} is out of reach of a 32-bit displacement from it")]
     NoRoom(usize, usize),
     #[error("the code at {0:#x} cannot be written: {1}")]
-    Write(usize, PatchError),
+    Write(usize, std::io::Error),
 }
 
 fn stub(target: usize, displaced: &[u8], rip_relative: &[usize], hook: usize, relay: usize) -> Option<Vec<u8>> {
@@ -78,8 +74,7 @@ fn reach(target: usize, displaced: &[u8], rip_relative: &[usize]) -> std::ops::R
 /// whole instructions that no branch targets and that hold no relative branch; `hook` has the
 /// function's signature and lives for the process; no thread executes those bytes during
 /// installation (the write over them is not atomic: detours go in before the title runs). On an
-/// error the function is as it was, but for a [`DetourError::Write`] whose bytes went in
-/// ([`PatchError::written`]): the hook is then in place.
+/// error the function is as it was.
 pub unsafe fn detour(
     target: usize,
     displaced: &[u8],
@@ -108,7 +103,7 @@ pub unsafe fn detour(
     original.store(relay.get() + JUMP_LEN, Ordering::Release);
     // SAFETY: the mapped prologue checked above, by contract not running.
     unsafe {
-        pengvin_linux::mem::patch_reporting(target, len, |entry| {
+        pengvin_linux::mem::patch(target, len, |entry| {
             entry[..5].copy_from_slice(&jump);
             entry[5..].fill(0xCC);
         })
@@ -154,13 +149,13 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
     if len == 0 || new.len() != len {
         return Err(DetourError::Length(new.len()));
     }
-    // SAFETY: mapped code, verified before writing, protection restored by `mem::patch_reporting`.
+    // SAFETY: mapped code, verified before writing, protection restored by `mem::patch`.
     if unsafe { std::slice::from_raw_parts(target as *const u8, len) } != old {
         return Err(DetourError::OtherCode(target));
     }
     // SAFETY: verified mapped code, by contract not executing.
     unsafe {
-        pengvin_linux::mem::patch_reporting(target, len, |entry| {
+        pengvin_linux::mem::patch(target, len, |entry| {
             entry.copy_from_slice(new);
         })
     }
@@ -174,9 +169,9 @@ pub unsafe fn restore_bytes(target: usize, original: &[u8]) -> Result<(), Detour
     if original.is_empty() {
         return Ok(());
     }
-    // SAFETY: mapped code, by contract not executing; protection restored by `mem::patch_reporting`.
+    // SAFETY: mapped code, by contract not executing; protection restored by `mem::patch`.
     unsafe {
-        pengvin_linux::mem::patch_reporting(target, original.len(), |entry| {
+        pengvin_linux::mem::patch(target, original.len(), |entry| {
             entry.copy_from_slice(original);
         })
     }
@@ -187,25 +182,6 @@ pub unsafe fn restore_bytes(target: usize, original: &[u8]) -> Result<(), Detour
 /// `target` holds whole instructions matching `old` that no branch targets mid-sequence; `stub`
 /// preserves every register the title expects; no thread executes those bytes yet.
 pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), DetourError> {
-    // SAFETY: forwarded from caller.
-    unsafe { stub_over(target, old, stub, 0xE8, 0x90) }
-}
-
-/// A `jmp` to `stub` over `old`, the rest `int3`: for a site the stub leaves elsewhere (a
-/// function's epilogue, which it runs to its `ret`), so nothing comes back behind the jump.
-///
-/// # Safety
-/// `target` holds whole instructions matching `old` that no branch targets mid-sequence; `stub`
-/// preserves every register the title expects and never returns to `target`; no thread executes
-/// those bytes yet.
-pub unsafe fn jump_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), DetourError> {
-    // SAFETY: forwarded from caller.
-    unsafe { stub_over(target, old, stub, 0xE9, 0xCC) }
-}
-
-/// # Safety
-/// As [`call_stub`] and [`jump_stub`].
-unsafe fn stub_over(target: usize, old: &[u8], stub: &[u8], opcode: u8, fill: u8) -> Result<(), DetourError> {
     if old.len() < 5 {
         return Err(DetourError::Length(old.len()));
     }
@@ -219,8 +195,8 @@ unsafe fn stub_over(target: usize, old: &[u8], stub: &[u8], opcode: u8, fill: u8
     // SAFETY: stub is written into our own near stub memory, unused until patched below.
     let jump = unsafe { crate::near::emit_near_stub("a stub called", target, |_| Some(stub.to_vec())) }
         .ok_or(DetourError::NoRoom(target, target))?;
-    let mut new = vec![fill; old.len()];
-    new[0] = opcode;
+    let mut new = vec![0x90u8; old.len()];
+    new[0] = 0xE8;
     new[1..5].copy_from_slice(&jump[1..5]);
     // SAFETY: forwarded from caller.
     unsafe { patch(target, old, &new) }
@@ -353,32 +329,5 @@ mod tests {
         // SAFETY: 5-byte call followed by 3 NOPs.
         let patched = unsafe { std::slice::from_raw_parts((page + 4) as *const u8, 8) };
         assert_eq!((patched[0], &patched[5..]), (0xE8, &[0x90, 0x90, 0x90][..]));
-    }
-
-    #[test]
-    fn jump_stub_leaves_by_the_stub_and_int3s_the_rest() {
-        // fn(x) -> x + 2 whose epilogue (`add rsp, 0x28; xor edx, edx; ret`, at 8) becomes a jump
-        // to a stub that adds 40 more and runs it.
-        let function = [
-            0x48, 0x8D, 0x41, 0x02, // lea rax, [rcx+2]
-            0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
-            0x48, 0x83, 0xC4, 0x28, 0x31, 0xD2, 0xC3, // add rsp, 0x28; xor edx, edx; ret
-        ];
-        let epilogue = &function[8..];
-        let page = code_page(&function);
-        // SAFETY: `page` holds the function above, sealed read-execute; a win64 function of one
-        // integer argument, same layout as a usize.
-        let call = |x| unsafe { std::mem::transmute::<usize, unsafe extern "win64" fn(usize) -> usize>(page)(x) };
-        assert_eq!(call(100), 102);
-        let mut stub = vec![0x48, 0x83, 0xC0, 0x28]; // add rax, 40
-        stub.extend_from_slice(epilogue);
-        // SAFETY: the idle epilogue, which the stub runs whole and never returns to.
-        unsafe { jump_stub(page + 8, epilogue, &stub) }.unwrap();
-        assert_eq!(call(100), 142);
-        // SAFETY: the epilogue's seven bytes, now the jump and its fill.
-        let patched = unsafe { std::slice::from_raw_parts((page + 8) as *const u8, 7) };
-        assert_eq!((patched[0], &patched[5..]), (0xE9, &[0xCC, 0xCC][..]));
-        // SAFETY: as above; refused: the bytes are no longer the epilogue.
-        assert!(matches!(unsafe { jump_stub(page + 8, epilogue, &stub) }, Err(DetourError::OtherCode(_))));
     }
 }

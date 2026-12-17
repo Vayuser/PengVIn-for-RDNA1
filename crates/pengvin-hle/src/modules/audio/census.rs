@@ -5,8 +5,6 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 const R: Ordering = Ordering::Relaxed;
 
-const ON: bool = cfg!(feature = "diagnostics");
-
 /// Pitch buckets. The title writes a pitch as a rate in Hz, not a ratio: a native tour's process
 /// commands all carry 48000.0 (`apu.rs` decodes at 48 kHz), and its activates leave it 0.
 const PITCH: [&str; 5] = ["48000", "0", "<48000", ">48000", "bad"];
@@ -54,16 +52,10 @@ static XAUDIO2_FLAGS: AtomicU32 = AtomicU32::new(0);
 static XAUDIO2_REFUSED: [AtomicU64; XAUDIO2_REFUSALS.len()] = [const { AtomicU64::new(0) }; 3];
 
 pub(crate) fn apu_activate(start_pitch: f32) {
-    if !ON {
-        return;
-    }
     PITCH_START[pitch_bucket(start_pitch)].fetch_add(1, R);
 }
 
 pub(crate) fn apu_process(pitch_ramp: f32, target_pitch: f32) {
-    if !ON {
-        return;
-    }
     PITCH_TARGET[pitch_bucket(target_pitch)].fetch_add(1, R);
     if pitch_ramp != 0.0 {
         PITCH_RAMPS.fetch_add(1, R);
@@ -79,25 +71,16 @@ fn channel_class(channels: u32) -> usize {
 }
 
 pub(crate) fn dsp_activate(kind: u32, options: u32, channels: u32, outcome: usize) {
-    if !ON {
-        return;
-    }
     let k = (kind as usize).min(DSP_KINDS - 1);
     DSP[outcome][k][channel_class(channels)].fetch_add(1, R);
     DSP_OPTIONS[k].fetch_or(options, R);
 }
 
 pub(crate) fn dsp_block_undone() {
-    if !ON {
-        return;
-    }
     DSP_BLOCKS_UNDONE.fetch_add(1, R);
 }
 
 pub(crate) fn shape(command: u32, done: bool) {
-    if !ON {
-        return;
-    }
     let table = if done { &SHAPE_DONE } else { &SHAPE_ACKED };
     table[(command as usize).min(SHAPE - 1)].fetch_add(1, R);
 }
@@ -107,9 +90,6 @@ pub(crate) fn wasapi_format(encoding: u64, channels: u16, rate: u32, exclusive: 
 }
 
 pub(crate) fn wasapi_open(format: u64) {
-    if !ON {
-        return;
-    }
     for (i, key) in FORMAT_KEYS.iter().enumerate() {
         let k = match key.compare_exchange(0, format, R, R) {
             Ok(_) => format,
@@ -124,24 +104,15 @@ pub(crate) fn wasapi_open(format: u64) {
 }
 
 pub(crate) fn wasapi_refused() {
-    if !ON {
-        return;
-    }
     FORMAT_REFUSED.fetch_add(1, R);
 }
 
 pub(crate) fn xaudio2_create(flags: u32) {
-    if !ON {
-        return;
-    }
     XAUDIO2_CREATES.fetch_add(1, R);
     XAUDIO2_FLAGS.fetch_or(flags, R);
 }
 
 pub(crate) fn xaudio2_refuse(why: usize) {
-    if !ON {
-        return;
-    }
     XAUDIO2_REFUSED[why].fetch_add(1, R);
 }
 
@@ -304,16 +275,10 @@ fn line(presents: u64, c: &Counts) -> String {
 }
 
 pub fn log() {
-    if !ON {
-        return;
-    }
     tracing::info!("{}", line(pengvin_gpu::presents(), &counts()));
 }
 
 pub fn start() {
-    if !ON {
-        return;
-    }
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let _ = pengvin_linux::thread::spawn(

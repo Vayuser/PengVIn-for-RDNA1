@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 pub enum Source {
     Default,
     File,
+    Menu,
     Profile(String),
     Flag(String),
 }
@@ -20,6 +21,7 @@ impl fmt::Display for Source {
         match self {
             Self::Default => f.write_str("default"),
             Self::File => f.write_str("config.toml"),
+            Self::Menu => f.write_str("in-game menu"),
             Self::Profile(name) => write!(f, "profile {name}"),
             Self::Flag(flag) => f.write_str(flag),
         }
@@ -230,11 +232,6 @@ impl<T> Installed<T> {
         self.0
             .get()
             .unwrap_or_else(|| panic!("{} is read before it was installed", type_name::<T>()))
-    }
-
-    /// The settings when installed; `None` before (unit tests run without them).
-    pub fn try_get(&self) -> Option<&T> {
-        self.0.get()
     }
 
     pub fn get_or_install(&self, value: impl FnOnce() -> T) -> &T {

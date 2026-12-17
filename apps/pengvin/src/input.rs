@@ -18,22 +18,11 @@ pub fn run() -> Result<()> {
 fn describe(found: &Found) {
     println!("{}", found.name);
     println!("  event:   {}", found.event.display());
-    match found.kind {
-        pad::Kind::SteamController2015 => println!("  kind:    Steam Controller (2015)"),
-        pad::Kind::SteamController2026 => println!("  kind:    Steam Controller (2026)"),
-        kind => println!("  kind:    {kind:?}"),
-    }
+    println!("  kind:    {:?}", found.kind);
     println!("  bus:     {}", bus_name(found.bus));
     println!("  rumble:  {}", if found.rumble { "yes" } else { "no" });
-    if found.keyboard_joystick {
-        println!("  left out: the joystick of a device that is also a keyboard, not a pad");
-    }
     match &found.hidraw {
         Some(node) => println!("  hidraw:  {}", node.display()),
-        None if matches!(
-            found.kind,
-            pad::Kind::SteamController2015 | pad::Kind::SteamController2026
-        ) => {}
         None => println!("  hidraw:  none (no output reports: triggers and light bar)"),
     }
     if let Some(problem) = pad::access_problem(found) {

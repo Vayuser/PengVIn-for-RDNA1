@@ -18,8 +18,4 @@ pub enum Resolution {
 
 pub trait ImportResolver {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution;
-
-    fn accepts_late_image(&self, _image: &[u8]) -> bool {
-        true
-    }
 }

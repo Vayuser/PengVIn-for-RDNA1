@@ -240,20 +240,6 @@ fn gains(kind: u32, layout: &[u32]) -> Vec<f32> {
         gains[channel] = 1.0;
         return gains;
     }
-    // A surround pair the output does not have plays on the one it has: the title's 5.1 mixes its
-    // surround on the side objects, and a 5.1 output (KSAUDIO_SPEAKER_5POINT1) has its pair at the
-    // back; 7.1 has both and takes each as itself above.
-    let other = match object.speaker {
-        SPEAKER_SIDE_LEFT => SPEAKER_BACK_LEFT,
-        SPEAKER_SIDE_RIGHT => SPEAKER_BACK_RIGHT,
-        SPEAKER_BACK_LEFT => SPEAKER_SIDE_LEFT,
-        SPEAKER_BACK_RIGHT => SPEAKER_SIDE_RIGHT,
-        _ => 0,
-    };
-    if let Some(channel) = at(other) {
-        gains[channel] = 1.0;
-        return gains;
-    }
     let (left, right, center) = (
         at(SPEAKER_FRONT_LEFT),
         at(SPEAKER_FRONT_RIGHT),
@@ -1297,38 +1283,17 @@ extern "win64" fn object_set_volume(this: *mut SpatialAudioObject, volume: f32) 
 mod tests {
     use super::*;
 
-    #[test]
-    fn surround_objects_reach_the_surround_pair_the_output_has() {
-        // 5.1 with its pair at the back (this machine's AVR): the title's side objects play there.
-        let back = layout_of(6, 0x3F);
-        assert_eq!(gains(AUDIO_OBJECT_TYPE_SIDE_LEFT, &back), [0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        assert_eq!(gains(AUDIO_OBJECT_TYPE_SIDE_RIGHT, &back), [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
-        // 5.1 with side speakers: back objects play on them.
-        let side = layout_of(6, 0x60F);
-        assert_eq!(gains(AUDIO_OBJECT_TYPE_BACK_LEFT, &side), [0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        // 7.1 has both: each stays itself.
-        let full = layout_of(8, 0x63F);
-        assert_eq!(gains(AUDIO_OBJECT_TYPE_SIDE_LEFT, &full)[6], 1.0);
-        assert_eq!(gains(AUDIO_OBJECT_TYPE_BACK_LEFT, &full)[4], 1.0);
-        // Stereo folds them into the front pair, as before.
-        let stereo = layout_of(2, 0x3);
-        assert_eq!(gains(AUDIO_OBJECT_TYPE_SIDE_RIGHT, &stereo), [0.0, HALF]);
-    }
-
     const FL: u32 = AUDIO_OBJECT_TYPE_FRONT_LEFT;
     const FR: u32 = AUDIO_OBJECT_TYPE_FRONT_RIGHT;
 
     fn spatial_client() -> (*mut IMMDevice, *mut SpatialAudioClient) {
         let mut enumerator = ptr::null_mut();
-        // SAFETY: a static id and a local out slot.
         assert_eq!(
-            unsafe {
-                create_mm_device_enumerator_with_backend(
-                    Some(SinkBackend::Null),
-                    &IID_IMMDEVICE_ENUMERATOR,
-                    &mut enumerator
-                )
-            },
+            create_mm_device_enumerator_with_backend(
+                Some(SinkBackend::Null),
+                &IID_IMMDEVICE_ENUMERATOR,
+                &mut enumerator
+            ),
             S_OK
         );
         let enumerator = enumerator.cast::<IMMDeviceEnumerator>();

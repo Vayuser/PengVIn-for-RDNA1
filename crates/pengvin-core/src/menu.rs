@@ -44,33 +44,6 @@ pub enum Request {
     Save,
     RepairVehicle,
     Heal,
-    RunBenchmark,
-}
-
-/// What the menu may offer for a benchmark run, published by the loader.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Benchmark {
-    Available,
-    Unavailable(String),
-}
-
-impl Default for Benchmark {
-    fn default() -> Self {
-        Self::Unavailable("benchmark availability is not checked yet".into())
-    }
-}
-
-impl Benchmark {
-    fn row(&self) -> String {
-        match self {
-            Self::Available => "Run benchmark".into(),
-            Self::Unavailable(why) => format!("Run benchmark: {why}"),
-        }
-    }
-
-    fn enabled(&self) -> bool {
-        matches!(self, Self::Available)
-    }
 }
 
 const KEY_BACK: u8 = 0x08;
@@ -89,7 +62,7 @@ const MAIN_HINT: &str = "UP/DOWN MOVE   LEFT/RIGHT CHANGE   ENTER RUN   F11 CLOS
 const SUBMENU_HINT: &str = "UP/DOWN MOVE   ENTER SPAWN   LEFT/BS BACK   F11 CLOSE";
 const SUBMENU_WINDOW: usize = 11;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default)]
 enum Row {
     #[default]
     Time,
@@ -103,10 +76,9 @@ enum Row {
     NeverWanted,
     RepairVehicle,
     Heal,
-    Benchmark,
 }
 
-const ROWS: [Row; 12] = [
+const ROWS: [Row; 11] = [
     Row::Time,
     Row::Weather,
     Row::Teleport,
@@ -118,7 +90,6 @@ const ROWS: [Row; 12] = [
     Row::NeverWanted,
     Row::RepairVehicle,
     Row::Heal,
-    Row::Benchmark,
 ];
 
 pub struct Shown {
@@ -139,7 +110,6 @@ struct VehicleSubmenu {
 #[derive(Default)]
 struct State {
     visible: bool,
-    suspended: bool,
     held: [bool; INPUT_KEYS.len()],
     selected: usize,
     destination: usize,
@@ -149,7 +119,6 @@ struct State {
     never_wanted: bool,
     clock: Option<(u32, u32)>,
     weather: Option<usize>,
-    benchmark: Benchmark,
     status: String,
     requests: Vec<Request>,
 }
@@ -218,13 +187,8 @@ impl State {
                 ),
                 "Repair vehicle".into(),
                 "Heal to full".into(),
-                self.benchmark.row(),
             ],
         }
-    }
-
-    fn view(&self) -> Option<Shown> {
-        (self.visible && !self.suspended).then(|| self.shown())
     }
 
     fn key(&mut self, key: u8) {
@@ -232,7 +196,7 @@ impl State {
             self.visible = !self.visible;
             return;
         }
-        if !self.visible || self.suspended {
+        if !self.visible {
             return;
         }
         if let Some(mut sub) = self.submenu {
@@ -298,8 +262,6 @@ impl State {
             (KEY_ENTER, Row::NeverWanted) => Request::NeverWantedToggle,
             (KEY_ENTER, Row::RepairVehicle) => Request::RepairVehicle,
             (KEY_ENTER, Row::Heal) => Request::Heal,
-            (KEY_ENTER, Row::Benchmark) if !self.benchmark.enabled() => return,
-            (KEY_ENTER, Row::Benchmark) => Request::RunBenchmark,
             _ => return,
         };
         // Input can arrive while the title has no running script tick.
@@ -352,15 +314,14 @@ pub fn shown() -> Option<Shown> {
     if !ON.load(Ordering::Relaxed) {
         return None;
     }
-    with(|state| state.view()).flatten()
+    with(|state| state.visible.then(|| state.shown())).flatten()
 }
 
 pub fn captures(key: u8) -> bool {
     if !ON.load(Ordering::Relaxed) {
         return false;
     }
-    INPUT_KEYS.contains(&key)
-        && with(|state| key == KEY_MENU || (state.visible && !state.suspended)).unwrap_or(false)
+    INPUT_KEYS.contains(&key) && with(|state| key == KEY_MENU || state.visible).unwrap_or(false)
 }
 
 pub fn poll_keys(down: &[u8]) {
@@ -381,115 +342,18 @@ pub fn publish(
     clock: Option<(u32, u32)>,
     weather: Option<usize>,
     status: &str,
-    benchmark: Benchmark,
 ) {
     with(|state| {
         state.god = god;
         state.never_wanted = never_wanted;
         state.clock = clock;
         state.weather = weather;
-        state.benchmark = benchmark;
         if state.status != status {
             status.clone_into(&mut state.status);
         }
     });
 }
 
-/// Hide the menu and ignore its keys while a benchmark flight or its report owns the screen.
-pub fn suspend() {
-    with(|state| {
-        state.suspended = true;
-        state.visible = false;
-    });
-}
-
-/// Let the menu open again unless `busy`, read under the menu's lock so a racing [`suspend`] wins.
-pub fn resume_unless(busy: impl FnOnce() -> bool) {
-    with(|state| {
-        if !busy() {
-            state.suspended = false;
-        }
-    });
-}
-
 pub fn take_requests() -> Vec<Request> {
     with(|state| std::mem::take(&mut state.requests)).unwrap_or_default()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn select(state: &mut State, row: Row) {
-        state.selected = ROWS
-            .iter()
-            .position(|candidate| *candidate == row)
-            .expect("the row is listed");
-    }
-
-    fn press(benchmark: Benchmark, key: u8) -> State {
-        let mut state = State {
-            benchmark,
-            visible: true,
-            ..State::default()
-        };
-        select(&mut state, Row::Benchmark);
-        state.key(key);
-        state
-    }
-
-    #[test]
-    fn one_enter_queues_one_benchmark_request() {
-        let state = press(Benchmark::Available, KEY_ENTER);
-        assert_eq!(state.requests, [Request::RunBenchmark]);
-    }
-
-    #[test]
-    fn disabled_benchmark_entry_shows_its_reason_and_queues_nothing() {
-        for why in [
-            "a benchmark is already active",
-            "the route certificate is for a different title build",
-        ] {
-            let state = press(Benchmark::Unavailable(why.into()), KEY_ENTER);
-            assert!(state.requests.is_empty(), "{why}");
-            let rendered = &state.shown().rows[state.selected];
-            assert!(rendered.contains(why), "{rendered}");
-        }
-    }
-
-    #[test]
-    fn a_suspend_racing_the_resume_decision_leaves_the_menu_suspended() {
-        start();
-        let preparing = std::sync::Arc::new(AtomicBool::new(false));
-        let mut request = None;
-        resume_unless(|| {
-            let flag = std::sync::Arc::clone(&preparing);
-            // The pause page asks for a run while the script thread is deciding.
-            request = Some(std::thread::spawn(move || {
-                flag.store(true, Ordering::Release);
-                suspend();
-            }));
-            preparing.load(Ordering::Acquire)
-        });
-        request.unwrap().join().unwrap();
-        assert!(with(|state| state.suspended).unwrap(), "the request's suspend lands after the decision");
-        resume_unless(|| preparing.load(Ordering::Acquire));
-        assert!(with(|state| state.suspended).unwrap(), "no resume while the run prepares");
-    }
-
-    #[test]
-    fn suspended_menu_stays_hidden_and_ignores_enter() {
-        let mut state = State {
-            benchmark: Benchmark::Available,
-            visible: true,
-            suspended: true,
-            ..State::default()
-        };
-        select(&mut state, Row::Benchmark);
-        state.key(KEY_ENTER);
-        assert!(state.requests.is_empty());
-        assert!(state.view().is_none());
-        state.suspended = false;
-        assert!(state.view().is_some());
-    }
 }

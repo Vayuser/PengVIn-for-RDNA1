@@ -1,10 +1,7 @@
 pub mod after;
 mod console_insn;
 mod console_insn_decode;
-pub mod counter_polls;
-pub mod fence_polls;
 pub mod detour;
-pub mod first_person;
 pub mod replace;
 pub mod frame_rate;
 pub mod haptics;
@@ -36,8 +33,6 @@ pub mod prepare;
 #[allow(dead_code)]
 pub mod recording_threads;
 pub mod relocate;
-pub mod render_phases;
-pub mod replay;
 pub mod resolution;
 pub mod ultrawide;
 pub mod resolve;
@@ -47,8 +42,6 @@ pub mod script_hook;
 pub mod settings;
 pub mod gate_store;
 pub mod crash;
-pub mod flight_check;
-mod geometry_probe;
 mod mod_menu;
 mod mod_menu_wallet;
 pub use route::tour::{TourPad, tour_pad, tour_stick};

@@ -43,7 +43,7 @@ enum Pass {
 }
 
 pub fn left(steps: &Steps) -> Left {
-    pengvin_gpu::d3d12x::precompile::left(&steps.settings.paths.cache, steps.stamp.inputs(steps.game.path()))
+    pengvin_gpu::d3d12x::precompile::left(&steps.settings.paths.cache, steps.stamp.as_str())
 }
 
 fn choose(wanted: Precompile, left: &Left) -> Option<Pass> {
@@ -144,7 +144,7 @@ pub fn pass(
     reporter.event(Event::Phase {
         phase: Phase::Shaders,
         state: Stage::Finished,
-        code: (passed == Passed::Failed).then_some(1),
+        code: None,
     });
     Ok(passed)
 }

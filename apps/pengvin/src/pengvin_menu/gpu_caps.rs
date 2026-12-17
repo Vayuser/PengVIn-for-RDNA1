@@ -36,10 +36,10 @@ impl UpscalerBackend {
             Self::Native => "Off (Native)",
             Self::Dlss => "NVIDIA DLSS",
             Self::Fsr3 => "AMD FSR 3.1",
-            Self::Fsr4 => "AMD FSR 4",
+            Self::Fsr4 => "AMD FSR 4.1.2",
             Self::XeSS => "Intel XeSS",
             Self::Sgsr2 => "Qualcomm SGSR 2",
-            Self::BuiltIn => "Built-in TAAU",
+            Self::BuiltIn => "Rockstar TAAU",
         }
     }
 }
@@ -60,10 +60,10 @@ pub struct GpuCaps {
     pub adapter_name: String,
     pub card: Card,
     pub tensor_cores: bool,
+    pub optical_flow: bool,
     pub amd_rdna: Rdna,
     pub dlss_dll: Option<(PathBuf, Vec<u32>)>,
     pub dlss_verdict: Verdict,
-    dlssg: bool,
     pub fsr3_verdict: Verdict,
     pub fsr4_verdict: Verdict,
     pub xess_verdict: Verdict,
@@ -164,10 +164,10 @@ fn probe() -> GpuCaps {
     )
     .filter(|(_, ver)| at_least(ver, &[4]));
 
-    let dlss_verdict = if crate::setup::Step::Dlss.installed(crate::settings::get()) {
-        Verdict::ok()
+    let dlss_verdict = if !menu.tensor_cores {
+        Verdict::no("Requires an NVIDIA RTX GPU (Tensor Cores) for DLSS.")
     } else {
-        Verdict::no("Install DLSS Preset M in Setup.")
+        Verdict::ok()
     };
 
     let fsr3_verdict = Verdict::ok();
@@ -190,7 +190,6 @@ fn probe() -> GpuCaps {
     };
 
     let xess_verdict = match menu.dp4a {
-        _ if !crate::settings::get().verified_xess() => Verdict::no("Install Intel XeSS in Setup."),
         Dp4a::RadeonBeforeRdna2 => Verdict::no("Intel XeSS requires DP4a (AMD RDNA 2 or newer)."),
         Dp4a::GeforceBeforeGtx10 => Verdict::no("Intel XeSS requires DP4a (NVIDIA GTX 10-series or newer)."),
         // Intel XeSS works across AMD RDNA2+, NVIDIA GTX 10+/RTX, and Intel Arc (XMX / DP4a)
@@ -219,10 +218,10 @@ fn probe() -> GpuCaps {
         adapter_name,
         card,
         tensor_cores: menu.tensor_cores,
+        optical_flow: menu.optical_flow,
         amd_rdna: rdna,
         dlss_dll,
         dlss_verdict,
-        dlssg: crate::settings::get().prepare_dlssg(),
         fsr3_verdict,
         fsr4_verdict,
         xess_verdict,
@@ -269,8 +268,6 @@ pub fn supported_upscalers() -> Vec<UpscalerBackend> {
         UpscalerBackend::Native,
         UpscalerBackend::Fsr4,
         UpscalerBackend::Fsr3,
-        UpscalerBackend::Dlss,
-        UpscalerBackend::XeSS,
         UpscalerBackend::BuiltIn,
     ];
     all.into_iter()
@@ -278,17 +275,19 @@ pub fn supported_upscalers() -> Vec<UpscalerBackend> {
         .collect()
 }
 
+/// `0 = Off`, `1 = AMD FSR 3 FG`, `2 = ANR FG`, `3 = NVIDIA DLSS-G` (RTX 40+ only).
 pub fn supported_fg_backends() -> Vec<i32> {
-    let mut out = vec![0];
-    let settings = crate::settings::get();
-    if get().fsr3_fg_verdict.supported && settings.paths.fsr4().join(pengvin_hle::modules::fidelityfx::FRAMEGEN_DLL).is_file() {
+    let c = get();
+    let mut out = Vec::with_capacity(4);
+    out.push(0);
+    if c.optical_flow && c.anr_fg_verdict.supported {
+        out.push(3);
+    }
+    if c.fsr3_fg_verdict.supported {
         out.push(1);
     }
-    if get().dlssg {
-        out.extend([2, 3]);
-    }
-    if pengvin_gpu::vk::dlssg::xefg::available() {
-        out.push(4);
+    if c.anr_fg_verdict.supported {
+        out.push(2);
     }
     out
 }

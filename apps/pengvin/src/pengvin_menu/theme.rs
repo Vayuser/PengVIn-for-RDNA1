@@ -153,7 +153,7 @@ unsafe extern "win64" fn hk_update_color(node: usize, disp: usize) {
                 } else {
                     orig_color
                 };
-                if LOGGED_BG_COUNT.load(Ordering::Relaxed) < 12 && LOGGED_BG_COUNT.fetch_add(1, Ordering::Relaxed) < 12 {
+                if LOGGED_BG_COUNT.fetch_add(1, Ordering::Relaxed) < 12 {
                     super::log(&format!(
                         "theme: bg/palm node={node:#x} vt={vt_rva:#x} size={w:.0}x{h:.0} orig={orig_color:#010x} -> {final_color:#010x} (tint={tint})"
                     ));
@@ -190,7 +190,7 @@ unsafe extern "win64" fn hk_update_color(node: usize, disp: usize) {
                             }
                         }
                     }
-                    if !LOGGED_SLIDER_TREE.load(Ordering::Acquire) && !LOGGED_SLIDER_TREE.swap(true, Ordering::AcqRel) {
+                    if !LOGGED_SLIDER_TREE.swap(true, Ordering::AcqRel) {
                         let p_vt = read64(parent).and_then(rva_if_image).unwrap_or(0);
                         let (pw, ph) = node_layout_size(base, parent).unwrap_or((0.0, 0.0));
                         let p_nch = read32(parent + 0x16c).unwrap_or(0);
@@ -253,7 +253,7 @@ unsafe extern "win64" fn hk_update_color(node: usize, disp: usize) {
                     } else {
                         (orig_color & 0xFF00_0000) | (PENGVIN_ACCENT_RED_CXFORM_ABGR & 0x00FF_FFFF)
                     };
-                    if LOGGED_ACCENT_COUNT.load(Ordering::Relaxed) < 16 && LOGGED_ACCENT_COUNT.fetch_add(1, Ordering::Relaxed) < 16 {
+                    if LOGGED_ACCENT_COUNT.fetch_add(1, Ordering::Relaxed) < 16 {
                         super::log(&format!(
                             "theme: accent pink->red node={node:#x} vt={vt_rva:#x} size={w:.0}x{h:.0} orig={orig_color:#010x} -> {final_color:#010x} (toggle={is_toggle_pill} slider={is_slider_part} line={is_desc_underline} pink={is_direct_pink})"
                         ));
