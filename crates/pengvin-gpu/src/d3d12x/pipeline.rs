@@ -1323,6 +1323,15 @@ impl PipelineState {
         }
         ids
     }
+
+fn table_offsets(&self, user: u8) -> Option<&super::crumbs::Offsets> {
+        use super::crumbs::Shaders;
+        match &self.kind {
+            PipelineKind::Compute(c) => c.tables.get(user, || Shaders::Compute(Arc::clone(&c.program))),
+            PipelineKind::Graphics(g) => g.tables.get(user, || Shaders::Graphics(Arc::clone(&g.programs))),
+            PipelineKind::StateObject => None,
+        }
+    }
 }
 
 impl GraphicsTemplate {

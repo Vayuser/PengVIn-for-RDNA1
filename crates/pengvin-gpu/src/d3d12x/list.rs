@@ -1683,7 +1683,7 @@ impl CommandList {
         let next_targets = rendering_targets(&self.rtvs[..self.rtv_count], self.dsv);
         if self.targets != next_targets {
             self.targets = next_targets;
-            self.graphics.resolved = None;
+            self.graphics.resolved = UNRESOLVED;
         }
         self.targets_dirty_cleared = false;
     }
@@ -2394,7 +2394,7 @@ impl CommandList {
             count: VkDeviceAddressRange { address: 0, size: 4 },
             max: 1,
         };
-        deferred::emit(rows.vk, self.cmd, call, programs, None);
+        deferred::emit(self.cmd, call);
         if pengvin_probe::ON {
             crate::vk::probe::tag(self.cmd, self.calls);
         }
@@ -2529,16 +2529,12 @@ impl CommandList {
             _ => None,
         };
         let mut from_cache = false;
-        let quad_hidden_nonzero = self.quad_hidden != 0;
-        let resolved = self.graphics.resolved.as_ref().filter(|_| {
-            self.graphics.resolved_key.topology_type == topology_type && self.graphics.resolved_key.quad_mask == quad_hidden_nonzero
-        });
-        let bound = if let Some(bound) = resolved {
-            Arc::clone(bound)
+        let bound = if let Some(held) = self.graphics_resolved.held(self.graphics.resolved) {
+            from_cache = true;
+            Arc::clone(&held.bound)
         } else {
             let key = pipeline::Targets {
                 topology_type,
-                quad_mask: quad_hidden_nonzero,
                 ..self.targets
             };
             let slot = Self::pipe_cache_slot(self.graphics.pso);
@@ -2554,7 +2550,6 @@ impl CommandList {
                 return;
             };
             self.graphics.resolved_key = key;
-            self.graphics.resolved = Some(Arc::clone(&bound));
             bound
         };
         if mesh
@@ -2669,7 +2664,7 @@ impl CommandList {
                 }
             }
         }
-        bound::call(stage, given, started);
+        bound::call(stage, given);
     }
 
     fn draw_mesh_fallback(
@@ -3593,6 +3588,45 @@ impl CommandList {
     #[cfg(test)]
     pub(crate) fn stats(&self) -> (u64, u64, bool) {
         (self.draws_recorded, self.dispatches_recorded, self.rendering)
+    }
+
+fn pipe_cache_slot(pso: usize) -> usize {
+        ((pso >> 6) ^ (pso >> 12)) & (PIPE_CACHE_SLOTS - 1)
+    }
+
+fn graphics_words_into(&mut self, pc: &mut [u32; 64], pso: &pipeline::PipelineState) {
+        let mut low_filled = false;
+        let mut has_low_stage = false;
+        let mut has_amp = false;
+        for &user in pso.users.iter() {
+            if user.kind == pipeline::StageKind::Amplification {
+                has_amp = true;
+                continue;
+            }
+            let at = if user.kind == pipeline::StageKind::Pixel { 32 } else { 0 };
+            if at == 0 && user.kind != pipeline::StageKind::Compute {
+                if low_filled {
+                    if !has_low_stage {
+                        has_low_stage = pc[..32].iter().any(|&w| w != 0);
+                    }
+                    if has_low_stage {
+                        continue;
+                    }
+                }
+                low_filled = true;
+            }
+            self.fill_stage_file(&mut pc[at..at + 32], user, true);
+        }
+        if has_amp {
+            let va = self.spill_table(true);
+            if va != 0 {
+                let table = va - 4 * AMPLIFICATION_LEAD as u64;
+                let at = pengvin_shader::spirv::AMPLIFICATION_TABLE as usize;
+                pc[at] = table as u32;
+                pc[at + 1] = (table >> 32) as u32;
+            }
+        }
+        pc[pengvin_shader::spirv::QUAD_HIDDEN as usize] = u32::from(self.quad_hidden);
     }
 }
 
