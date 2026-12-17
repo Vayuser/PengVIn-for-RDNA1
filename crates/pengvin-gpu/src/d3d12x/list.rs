@@ -3747,7 +3747,6 @@ impl CommandList {
             binds: super::last_binds::Binds::kept(),
                 bounds: Default::default(),
         mesh_batch: Vec::new(),
-        compute_pipe_cache: std::array::from_fn(|_| (0, false, None)),
 })
     }
 }
@@ -3820,7 +3819,7 @@ extern "win64" fn close(this: This) -> HRESULT {
     }
     l.flush_draw_counts();
     l.closed = true;
-    l.upload_cur = (0, 0);
+    l.upload_cur = [(0, 0); 2];
     if !l.bounds.is_empty() {
         crate::d3d12x::sync::hold(l.cmd, std::mem::take(&mut l.bounds));
     }

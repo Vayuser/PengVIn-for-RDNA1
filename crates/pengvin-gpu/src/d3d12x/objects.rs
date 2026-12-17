@@ -239,7 +239,7 @@ impl<T> Drop for Claim<'_, T> {
     }
 }
 
-impl<T> Slots<T> {
+impl Slots<StageObject> {
     fn new() -> Self {
         Self { slots: Mutex::new(HashMap::new()), changed: Condvar::new() }
     }
@@ -277,7 +277,7 @@ impl<T> Slots<T> {
     /// expiry the waiter returns `NOT_READY` (the maker is unaffected and still
     /// publishes its object). The maker itself always runs to completion.
     fn get_or_make_until(
-        self: &Arc<Self>,
+        &self,
         key: [u8; 32],
         stage: u32,
         make: impl FnOnce() -> Result<(VkShaderEXT, Made, Option<[u8; 32]>), String>,
