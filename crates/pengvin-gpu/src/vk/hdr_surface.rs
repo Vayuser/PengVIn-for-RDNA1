@@ -71,7 +71,11 @@ fn probe_surface_formats(ctx: &VkContext) -> Result<Vec<VkSurfaceFormatKHR>, Str
         .inst
         .destroy_surface_khr
         .ok_or("vkDestroySurfaceKHR is missing")?;
-    pengvin_win32::window::with_probe_surface(|display, wl_surface| {
+    pengvin_win32::window::with_probe_surface(|window| {
+        let (display, wl_surface) = match window {
+            pengvin_win32::window::NativeWindow::Wayland { display, surface } => (display, surface),
+            _ => return Err("no Wayland probe surface".to_string()),
+        };
         let ci = VkWaylandSurfaceCreateInfoKHR {
             sType: VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
             pNext: std::ptr::null(),

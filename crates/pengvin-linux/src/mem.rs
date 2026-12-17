@@ -241,6 +241,10 @@ pub fn unmap_near(at: NonNull<u8>) {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/write_probe.rs"]
+mod write_probe;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

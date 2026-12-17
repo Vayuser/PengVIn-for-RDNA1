@@ -145,7 +145,7 @@ pub fn host_topology() -> HostTopology {
 
 /// `None` on a hybrid part: the title keeps every usable CPU and its masks are left out.
 fn title_side(placement: &Placement) -> Option<&pengvin_linux::cpu::CpuSet> {
-    matches!(placement.why, Why::Domain(_)).then_some(&placement.title)
+    matches!(placement.why, Why::Domain(_)).then_some(&placement.sim)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]

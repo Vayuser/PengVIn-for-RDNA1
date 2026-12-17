@@ -421,13 +421,12 @@ fn send(pid: libc::pid_t, tid: i32, sig: c_int, value: u64) -> Result<(), i32> {
 }
 
 fn wait_until(deadline: Duration, done: impl Fn() -> bool) {
-    let at = clock::timespec(deadline);
     loop {
         let seen = ANSWERED.load(Ordering::Acquire);
         if done() || clock::monotonic() >= deadline {
             return;
         }
-        futex::wait(&ANSWERED, seen, Some(&at));
+        futex::wait(&ANSWERED, seen, clock::Deadline::Monotonic(deadline));
     }
 }
 

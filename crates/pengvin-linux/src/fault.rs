@@ -145,9 +145,10 @@ extern "C" fn on_signal(sig: c_int, info: *mut siginfo_t, uc: *mut c_void) {
         let running = RUNNING.with(Cell::get);
         if running != 0 {
             // A fault inside a consumer: guarded regions take it; when `Instructions` writes
-            // through `zero_lines` into a write-watched page, `Dirty` may open the page first.
+            // through `zero_lines` into a write-watched page, `Dirty` may open the page first
+            // (`SIGSEGV` from `mprotect`, `SIGBUS` from the signalled userfaultfd).
             if running == Order::Instructions as usize + 1
-                && sig == SIGSEGV
+                && matches!(sig, SIGSEGV | SIGBUS)
                 && offer_at(Order::Dirty as usize, sig, info, uc_ref)
             {
                 *libc::__errno_location() = errno;
@@ -410,11 +411,13 @@ unsafe fn guarded(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
     }
     match regions().find(|r| (r.start..r.end).contains(&at)) {
         Some(region) => {
+            // A write fault on a watched page: `SEGV_ACCERR` (`SEGV`, mprotect) or `BUS_ADRERR`
+            // (`SIGBUS`, the signalled userfaultfd), write bit set in `REG_ERR`.
             const SEGV_ACCERR: c_int = 2;
+            const BUS_ADRERR: c_int = 2;
             let write_start = pengvin_linux_guarded_write as *const () as usize;
             let write_end = pengvin_linux_guarded_write_exit as *const () as usize;
-            if sig == SIGSEGV
-                && info.si_code == SEGV_ACCERR
+            if matches!((sig, info.si_code), (SIGSEGV, SEGV_ACCERR) | (SIGBUS, BUS_ADRERR))
                 && (err & 2) != 0
                 && (write_start..write_end).contains(&at)
                 // SAFETY: `sig`, `info` and `uc` are the kernel's handler arguments, as this

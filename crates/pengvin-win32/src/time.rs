@@ -838,14 +838,3 @@ mod tests {
     }
 
 }
-
-fn clock_now(clock_id: libc::clockid_t) -> libc::timespec {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a valid writable `timespec` for a known Linux clock id.
-    let rc = unsafe { libc::clock_gettime(clock_id, &mut ts) };
-    debug_assert_eq!(rc, 0, "clock_gettime failed");
-    ts
-}

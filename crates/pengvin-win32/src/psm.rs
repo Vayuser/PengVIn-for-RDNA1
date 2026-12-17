@@ -2,8 +2,8 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use pengvin_probe::{Mutex, MutexGuard};
-use std::time::Duration;
+use pengvin_probe::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 pub type Routine = unsafe extern "win64" fn(flag: u8, context: *mut c_void);
 
@@ -21,6 +21,30 @@ fn constrained() -> MutexGuard<'static, Vec<Registration>> {
 }
 
 const SUSPEND_DEADLINE: Duration = Duration::from_secs(1);
+pub const EXIT_DEADLINE: Duration = Duration::from_secs(4);
+
+static DEFERRALS: Mutex<Option<usize>> = Mutex::new(Some(0));
+static DRAINED: Condvar = Condvar::new();
+
+pub struct ExitDeferral(());
+
+pub fn defer_exit() -> Option<ExitDeferral> {
+    let mut pending = DEFERRALS.lock().unwrap_or_else(|e| e.into_inner());
+    *pending.as_mut()? += 1;
+    Some(ExitDeferral(()))
+}
+
+impl Drop for ExitDeferral {
+    fn drop(&mut self) {
+        let mut pending = DEFERRALS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = pending.as_mut() {
+            *count -= 1;
+            if *count == 0 {
+                DRAINED.notify_all();
+            }
+        }
+    }
+}
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
@@ -95,6 +119,12 @@ impl Then {
 /// ends, so whoever comes second (the routines or the deadline) waits and never ends it halfway.
 static THEN: Mutex<Option<Then>> = Mutex::new(None);
 
+static AFTER_SUSPEND: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+pub fn after_suspend(callback: fn()) {
+    let _ = AFTER_SUSPEND.set(callback);
+}
+
 pub fn end_title(why: &'static str) {
     end_title_then(why, Then::Exit);
 }
@@ -105,6 +135,7 @@ pub fn end_title_then(why: &'static str, then: Then) {
         return;
     }
     *THEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(then);
+    let exit_by = Instant::now() + EXIT_DEADLINE;
     let constrain = constrained().clone();
     let suspend = routines().clone();
     tracing::info!(
@@ -119,7 +150,10 @@ pub fn end_title_then(why: &'static str, then: Then) {
         0,
         move || {
             constrain_then_suspend(&constrain, &suspend);
-            finish("title suspended", true);
+            if let Some(callback) = AFTER_SUSPEND.get() {
+                callback();
+            }
+            finish("title suspended", true, exit_by);
         },
     );
     if let Err(e) = suspending {
@@ -131,7 +165,7 @@ pub fn end_title_then(why: &'static str, then: Then) {
         0,
         move || {
             std::thread::sleep(SUSPEND_DEADLINE);
-            finish("title did not finish suspending in time", false);
+            finish("title did not finish suspending in time", false, exit_by);
         },
     );
     if let Err(e) = deadline {
@@ -139,10 +173,21 @@ pub fn end_title_then(why: &'static str, then: Then) {
     }
 }
 
-fn finish(how: &str, done: bool) {
+fn finish(how: &str, done: bool, exit_by: Instant) {
     let mut then = THEN.lock().unwrap_or_else(|e| e.into_inner());
     let then = then.take().unwrap_or(Then::Exit);
-    let mut status = then.status(done);
+    let pending = DEFERRALS.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut pending, _) = DRAINED
+        .wait_timeout_while(pending, exit_by.saturating_duration_since(Instant::now()), |n| {
+            *n != Some(0)
+        })
+        .unwrap_or_else(|e| e.into_inner());
+    let remaining = pending.take().unwrap_or_default();
+    drop(pending);
+    if remaining != 0 {
+        tracing::warn!(remaining, "the exit deadline expired with work still pending");
+    }
+    let mut status = then.status(done && remaining == 0);
     tracing::info!(status, "{how}; ending the title");
     if let Then::Exec(args) = &then {
         use std::os::unix::process::CommandExt;

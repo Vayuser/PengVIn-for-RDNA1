@@ -206,10 +206,6 @@ impl Run {
             && self.source.skip(self.end - start) == next.source
     }
 
-    fn faults(&self) -> bool {
-        self.state == State::Committed && self.method == Method::Faults
-    }
-
     /// The row shows a store, published or not: what a release or a decommit must not take away.
     fn shows(&self) -> bool {
         self.source.shown()
@@ -554,16 +550,27 @@ impl Table {
         }
     }
 
+    /// Only fault-watched pages can have a write fault in flight to drain before a replacement.
+    fn replacing(&self, range: Range<usize>) -> Method {
+        let faults = self.any(range, |run| {
+            run.state == State::Committed && run.method == Method::Faults
+        });
+        if faults { Method::Faults } else { Method::Kernel }
+    }
+
     fn forget(&mut self, base: usize, end: usize) {
         bits::gone(base..end);
-        self.reservations.remove(&base);
+        let held = self.reservations.remove(&base);
+        if held.is_some_and(|held| held.watch.is_some()) {
+            dirty::released();
+        }
         let starts: Vec<(usize, Run)> = self
             .runs
             .range(base..end)
             .map(|(&start, &run)| (start, run))
             .collect();
         for (start, run) in starts {
-            if run.faults() {
+            if run.state == State::Committed {
                 dirty::gone(start, run.end);
             }
             self.runs.remove(&start);
@@ -580,8 +587,11 @@ impl Table {
             return Err(Refused::Stores);
         }
         bits::gone(base..held.end);
-        if !self.give_back(base, held.end) {
-            let refused = Refused::kernel();
+        let method = self.replacing(base..held.end);
+        let given = dirty::replace(base, held.end, method, || {
+            self.give_back(base, held.end).then_some(()).ok_or_else(Refused::kernel)
+        });
+        if let Err(refused) = given {
             self.rebit(base..held.end);
             return Err(refused);
         }
@@ -596,6 +606,9 @@ impl Table {
         }
         if !range.start.is_multiple_of(PAGE) || !range.end.is_multiple_of(PAGE) {
             return Err(Refused::Asked);
+        }
+        if held.watch == Some(Faults::Every) {
+            dirty::released();
         }
         for at in [range.start, range.end] {
             if at > base && at < held.end {
@@ -629,9 +642,16 @@ impl Table {
         }
         let mut parts = Vec::new();
         let mut next = first.end;
+        let mut every = first.watch == Some(Faults::Every);
         while next < range.end {
             match self.reservations.get(&next) {
                 Some(part) if (part.owner, part.shell) == (first.owner, first.shell) => {
+                    let changes_watch = part.watch != first.watch
+                        && [part.watch, first.watch].contains(&Some(Faults::Every));
+                    if changes_watch && self.any(next..part.end, |run| run.state == State::Committed) {
+                        return Err(Refused::Shape);
+                    }
+                    every |= part.watch == Some(Faults::Every);
                     parts.push(next);
                     next = part.end;
                 }
@@ -640,6 +660,9 @@ impl Table {
         }
         if next != range.end {
             return Err(Refused::Shape);
+        }
+        if every {
+            dirty::released();
         }
         for part in &parts {
             self.reservations.remove(part);
@@ -839,15 +862,16 @@ impl Table {
             return Err(Refused::Stores);
         }
         bits::unreadable(range.clone());
-        if hold_at(range.start, range.len(), libc::MAP_FIXED) != range.start {
-            let refused = Refused::kernel();
+        let method = self.replacing(range.clone());
+        let replaced = dirty::replace(range.start, range.end, method, || {
+            if hold_at(range.start, range.len(), libc::MAP_FIXED) != range.start {
+                return Err(Refused::kernel());
+            }
+            Ok(())
+        });
+        if let Err(refused) = replaced {
             self.rebit(range);
             return Err(refused);
-        }
-        for (start, run) in self.runs_over(&range) {
-            if run.faults() {
-                dirty::gone(start, run.end);
-            }
         }
         self.set(range.start, range.end, RESERVED, &(base..held.end));
         Ok(())
@@ -967,15 +991,20 @@ impl Table {
     }
 
     pub fn over(&self, range: Range<usize>) -> Vec<Row> {
-        if range.is_empty() {
-            return Vec::new();
-        }
-        let first = self.runs.range(..=range.start).next_back();
+        self.rows_over(range).collect()
+    }
+
+    pub(super) fn rows_over(&self, range: Range<usize>) -> impl Iterator<Item = Row> {
+        let start = (!range.is_empty()).then_some(range.start);
+        let first = start.and_then(|at| self.runs.range(..=at).next_back());
+        let rest = start
+            .into_iter()
+            .flat_map(move |at| self.runs.range(at + 1..range.end));
         first
             .into_iter()
-            .chain(self.runs.range(range.start + 1..range.end))
-            .filter(|(_, run)| run.end > range.start)
-            .filter_map(|(&start, run)| {
+            .chain(rest)
+            .filter(move |(_, run)| run.end > range.start)
+            .filter_map(move |(&start, run)| {
                 let (_, held) = self.reservations.range(..=start).next_back()?;
                 Some(Row {
                     range: start.max(range.start)..run.end.min(range.end),
@@ -987,7 +1016,6 @@ impl Table {
                     shell: held.shell,
                 })
             })
-            .collect()
     }
 
     pub fn anonymous(&self, range: Range<usize>) -> Anonymous {

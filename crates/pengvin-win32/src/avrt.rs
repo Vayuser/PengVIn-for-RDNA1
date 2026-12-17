@@ -1,5 +1,4 @@
 #![allow(non_snake_case)]
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
@@ -65,7 +64,11 @@ fn register_task(name: &str, task_index: *mut u32) -> *mut c_void {
     id as *mut c_void
 }
 
-pub extern "win64" fn AvSetMmThreadCharacteristicsW(
+/// # Safety
+///
+/// `task_name` is null or a NUL-terminated UTF-16 string; `task_index` is null or valid to read and
+/// write.
+pub unsafe extern "win64" fn AvSetMmThreadCharacteristicsW(
     task_name: *const u16,
     task_index: *mut u32,
 ) -> *mut c_void {
@@ -81,7 +84,11 @@ pub extern "win64" fn AvSetMmThreadCharacteristicsW(
     register_task(&name, task_index)
 }
 
-pub extern "win64" fn AvSetMmThreadCharacteristicsA(
+/// # Safety
+///
+/// `task_name` is null or a NUL-terminated string; `task_index` is null or valid to read and
+/// write.
+pub unsafe extern "win64" fn AvSetMmThreadCharacteristicsA(
     task_name: *const u8,
     task_index: *mut u32,
 ) -> *mut c_void {

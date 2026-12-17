@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ops::Range;
 use std::os::fd::{IntoRawFd, RawFd};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::super::dirty::{self, Faults, Method};
 use super::{
@@ -195,7 +196,14 @@ impl Stored {
     }
 }
 
+static STORE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 impl Table {
+    /// Changes after each store mapping is installed, replaced or removed.
+    pub fn store_generation() -> u64 {
+        STORE_GENERATION.load(Ordering::Acquire)
+    }
+
     fn stored(&self, store: Store) -> Result<&Stored, Refused> {
         self.stores
             .get(store.0 as usize)
@@ -345,12 +353,20 @@ impl Table {
                 }
             }
         }
+        STORE_GENERATION.fetch_add(1, Ordering::Release);
         Ok(())
+    }
+
+    fn faulted(rows: &[Row]) -> Method {
+        let faults = rows
+            .iter()
+            .any(|row| row.state == State::Committed && row.method == Method::Faults);
+        if faults { Method::Faults } else { Method::Kernel }
     }
 
     fn gone(rows: &[Row]) {
         for row in rows {
-            if row.state == State::Committed && row.method == Method::Faults {
+            if row.state == State::Committed {
                 dirty::gone(row.range.start, row.range.end);
             }
         }
@@ -434,20 +450,28 @@ impl Table {
             let mapped = before
                 .iter()
                 .any(|row| row.state == State::Committed && row.access != Access::None);
-            if mapped && hold_at(at, len, libc::MAP_FIXED) != at {
-                let refused = Refused::kernel();
+            let held = dirty::replace(at, at + len, Self::faulted(&before), || {
+                if mapped && hold_at(at, len, libc::MAP_FIXED) != at {
+                    return Err(Refused::kernel());
+                }
+                Ok(())
+            });
+            if let Err(refused) = held {
                 self.rebit(range);
                 return Err(refused);
             }
             done = len;
         } else {
-            for piece in &pieces {
-                if let Err(kernel) = stored.reach(piece, access) {
-                    refused = Some(kernel);
-                    break;
+            dirty::replace_prefix(at, at + len, Self::faulted(&before), || {
+                for piece in &pieces {
+                    if let Err(kernel) = stored.reach(piece, access) {
+                        refused = Some(kernel);
+                        break;
+                    }
+                    done += piece.len;
                 }
-                done += piece.len;
-            }
+                at + done
+            });
         }
         let shown = at..at + done;
         if done != 0 {
@@ -489,8 +513,13 @@ impl Table {
             Source::Anonymous => true,
         });
         super::bits::gone(range.clone());
-        if mapped && hold_at(range.start, range.len(), libc::MAP_FIXED) != range.start {
-            let refused = Refused::kernel();
+        let held = dirty::replace(range.start, range.end, Self::faulted(&before), || {
+            if mapped && hold_at(range.start, range.len(), libc::MAP_FIXED) != range.start {
+                return Err(Refused::kernel());
+            }
+            Ok(())
+        });
+        if let Err(refused) = held {
             self.rebit(range);
             return Err(refused);
         }
@@ -519,12 +548,12 @@ impl Table {
             return protected();
         }
         if access == Access::None {
-            if run.faults() {
-                dirty::gone(start, run.end);
-            }
-            if run.mapped() && hold_at(start, len, libc::MAP_FIXED) != start {
-                return Err(Refused::kernel());
-            }
+            dirty::replace(start, run.end, run.method, || {
+                if run.mapped() && hold_at(start, len, libc::MAP_FIXED) != start {
+                    return Err(Refused::kernel());
+                }
+                Ok(())
+            })?;
         } else {
             let stored = self.stored(store)?;
             let pieces = stored.pieces(start, len, offset)?;

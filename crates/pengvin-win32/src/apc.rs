@@ -4,7 +4,10 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use pengvin_probe::{Mutex, MutexGuard};
 
-use crate::sync::{FutexWaitResult, HANDLE, futex_wait, futex_wake};
+use pengvin_linux::clock::Deadline;
+use pengvin_linux::futex::{self, Woke};
+
+use crate::sync::HANDLE;
 
 pub type PAPCFUNC = Option<unsafe extern "win64" fn(usize)>;
 
@@ -54,7 +57,7 @@ impl ApcQueue {
         self.lock().push_back((func, data));
         self.seq.fetch_add(1, Ordering::SeqCst);
         // Only the owning thread sleeps on `seq`.
-        futex_wake(&self.seq, 1);
+        futex::wake(&self.seq, 1);
     }
 
     pub(crate) fn deliver(&self) -> bool {
@@ -75,12 +78,8 @@ impl ApcQueue {
     }
 }
 
-pub(crate) enum SleepUntil {
-    Monotonic(Option<libc::timespec>),
-    Realtime(libc::timespec),
-}
-
-pub(crate) fn alertable_sleep(until: SleepUntil) -> bool {
+/// Sleeps until `until` or an APC queued to this thread; whether one ran.
+pub(crate) fn alertable_sleep(until: Deadline) -> bool {
     let me = crate::thread::current_thread_object();
     let apc = &me.apc;
     loop {
@@ -88,11 +87,7 @@ pub(crate) fn alertable_sleep(until: SleepUntil) -> bool {
         if apc.deliver() {
             return true;
         }
-        let rc = match &until {
-            SleepUntil::Monotonic(deadline) => futex_wait(&apc.seq, seq, deadline.as_ref()),
-            SleepUntil::Realtime(deadline) => futex_wait_realtime(&apc.seq, seq, deadline),
-        };
-        if rc == FutexWaitResult::TimedOut {
+        if futex::wait(&apc.seq, seq, until) == Woke::TimedOut {
             return apc.deliver();
         }
     }
@@ -100,34 +95,6 @@ pub(crate) fn alertable_sleep(until: SleepUntil) -> bool {
 
 pub(crate) fn deliver_current() -> bool {
     crate::thread::current_thread_object().apc.deliver()
-}
-
-fn futex_wait_realtime(
-    word: &AtomicU32,
-    expected: u32,
-    deadline: &libc::timespec,
-) -> FutexWaitResult {
-    // SAFETY: `word` is a valid 4-byte aligned `AtomicU32`; `deadline` is a
-    // valid absolute `CLOCK_REALTIME` timeout for `FUTEX_WAIT_BITSET`.
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            word as *const AtomicU32,
-            libc::FUTEX_WAIT_BITSET | libc::FUTEX_PRIVATE_FLAG | libc::FUTEX_CLOCK_REALTIME,
-            expected,
-            deadline as *const libc::timespec,
-            std::ptr::null::<u32>(),
-            u32::MAX,
-        )
-    };
-    if rc == 0 {
-        return FutexWaitResult::Woken;
-    }
-    match std::io::Error::last_os_error().raw_os_error() {
-        Some(libc::ETIMEDOUT) => FutexWaitResult::TimedOut,
-        Some(libc::EINTR) => FutexWaitResult::Interrupted,
-        _ => FutexWaitResult::Again,
-    }
 }
 
 pub extern "win64" fn QueueUserAPC(pfnAPC: PAPCFUNC, hThread: HANDLE, dwData: usize) -> u32 {

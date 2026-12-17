@@ -12,6 +12,9 @@ pengvin-probe.workspace = true
 libc.workspace = true
 gimli.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [features]
 # The timeline (`timeline`): without it every call there is empty.
 diagnostics = []
