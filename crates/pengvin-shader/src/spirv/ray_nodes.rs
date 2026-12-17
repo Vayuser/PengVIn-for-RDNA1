@@ -460,7 +460,6 @@ impl LoweringCtx<'_> {
 
         let miss = self.b.const_u32(MISS);
         let missed = self.b.const_composite(uvec4_ty, &[miss, miss, miss, miss]);
-        let result = self.b.temp_var(uvec4_ty, missed);
         // Which of the site's node tests this one is while the walk is counted (nothing otherwise).
         let (ticket, all_null) = if diag == 0 {
             (0, 0)
@@ -491,7 +490,7 @@ impl LoweringCtx<'_> {
                 self.ray_diag_taken(Some(end));
             }
         }
-        self.b.store(result, hit);
+        let tri_end = self.b.current_label();
         self.b.branch(merge_lbl);
 
         self.b.label(other_lbl);
@@ -519,10 +518,11 @@ impl LoweringCtx<'_> {
                 self.ray_diag_taken(Some(end));
             }
         }
-        self.b.store(result, children);
+        let box_end = self.b.current_label();
         self.b.branch(box_merge);
 
         self.b.label(box_merge);
+        let box_res = self.b.phi(uvec4_ty, &[(children, box_end), (missed, other_lbl)]);
         if diag != 0 {
             if let Some(end) = self.ray_diag_take(diag, ticket) {
                 self.ray_diag_ray(diag, at, kind, tmax, origin, dir, inv_dir);
@@ -547,7 +547,7 @@ impl LoweringCtx<'_> {
 
         self.b.label(merge_lbl);
         self.invalidate_cache();
-        let found = self.b.load(uvec4_ty, result);
+        let found = self.b.phi(uvec4_ty, &[(hit, tri_end), (box_res, box_merge)]);
         if diag == 0 {
             return found;
         }

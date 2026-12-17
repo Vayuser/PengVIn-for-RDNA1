@@ -34,6 +34,21 @@ pub(super) fn assert_spirv_valid(bytes: &[u8]) {
     validate_spirv(bytes, "vulkan1.3").expect("spirv-val");
 }
 
+/// `assert_spirv_valid`, but an error line is tolerated when it names a VUID the
+/// installed spirv-val reports wrongly.
+#[track_caller]
+pub(super) fn assert_spirv_valid_except(bytes: &[u8], allowed: &[&str]) {
+    let Err(err) = validate_spirv(bytes, "vulkan1.3") else {
+        return;
+    };
+    let bad: Vec<&str> = err
+        .lines()
+        .filter(|line| line.contains("error:"))
+        .filter(|line| !allowed.iter().any(|vuid| line.contains(vuid)))
+        .collect();
+    assert!(bad.is_empty(), "spirv-val: {err}");
+}
+
 pub(super) fn instructions(words: &[u32]) -> impl Iterator<Item = &[u32]> {
     let mut rest = &words[5..];
     std::iter::from_fn(move || {

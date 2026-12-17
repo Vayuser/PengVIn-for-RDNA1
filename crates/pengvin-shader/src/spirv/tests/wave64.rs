@@ -10,7 +10,7 @@ use super::super::{
     ShaderOptions, ShaderStage, Target, Wave64,
     translate_gfx10_to_spirv, uniform_w64_census,
 };
-use super::{assert_spirv_valid, count_op, instructions, named_id, simt, spirv_ops, words_to_bytes};
+use super::{assert_spirv_valid, assert_spirv_valid_except, count_op, instructions, named_id, simt, spirv_ops, words_to_bytes};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 
@@ -1797,7 +1797,9 @@ fn grouped_fma_before_hoisted_ballot_validates() {
     let (code, opts) = fma_before_ballot(ShaderStage::Mesh);
     let (compiled, census) = uniform_w64_census(&code, &opts);
     assert_eq!(census.hoisted_yields, 1);
-    assert_spirv_valid(&compiled.unwrap().as_bytes());
+        // CullPrimitiveEXT is an OpTypeArray of bool (VUID-...-07036 allows it); spirv-val
+    // before SPIRV-Tools #6155 wrongly asks for a scalar bool: known false positive.
+    assert_spirv_valid_except(&compiled.unwrap().as_bytes(), &["VUID-CullPrimitiveEXT-CullPrimitiveEXT-07036"]);
 }
 
 #[test]
@@ -3818,7 +3820,9 @@ fn paired_uniform_w64_mesh_hoists_multi_exit_loop_and_dispatch() {
     };
     let (res, census) = uniform_w64_census(&words_to_bytes(&w), &opts);
     let compiled = res.unwrap();
-    assert_spirv_valid(&compiled.as_bytes());
+        // CullPrimitiveEXT is an OpTypeArray of bool (VUID-...-07036 allows it); spirv-val
+    // before SPIRV-Tools #6155 wrongly asks for a scalar bool: known false positive.
+    assert_spirv_valid_except(&compiled.as_bytes(), &["VUID-CullPrimitiveEXT-CullPrimitiveEXT-07036"]);
     assert_eq!(
         census.path, "uniform_w64",
         "multi-exit hoisted loop + dispatch must graduate to uniform_w64 (refused: {})",
