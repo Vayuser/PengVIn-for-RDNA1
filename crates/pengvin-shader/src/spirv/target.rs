@@ -455,7 +455,7 @@ mod tests {
                 after: 229,
                 group: ProbeGroup::Each([233, 239, 241]),
                 regs,
-            })),
+        })),
             card_formats: [271, 277],
             full_buffers: true,
             card_missed: Some(281),
@@ -477,6 +477,9 @@ mod tests {
             rq_null_tlas_counter: None,
             ray_diag_counter: None,
             fwd_mask: 0,
+        
+            pixel_reads: HashedPixelReads::default(),
+            variants: None,
         }
     }
 
