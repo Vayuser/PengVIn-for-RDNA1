@@ -679,7 +679,7 @@ struct Analysis<'a> {
     names: HashMap<u32, &'static str>,
     swaps: HashMap<usize, Swap>,
     swapped: HashMap<usize, Vec<Val>>,
-    counters: HashMap<usize, Vec<(u8, u32)>>,
+    counters: HashMap<usize, Bounds>,
     first_lanes: HashMap<usize, u32>,
 }
 
@@ -920,7 +920,13 @@ fn constant(op: Operand) -> Option<u32> {
 
 type Affine = Option<(u8, u32)>;
 
-fn counter_bounds(cfg: &Cfg, code: &[u8], wave64: bool) -> HashMap<usize, Vec<(u8, u32)>> {
+#[derive(Default)]
+struct Bounds {
+    fixed: Vec<(u8, u32)>,
+    prefix: Option<prefix::Prefix>,
+}
+
+fn counter_bounds(cfg: &Cfg, wave64: bool) -> HashMap<usize, Bounds> {
     let n = cfg.blocks.len();
     let mut preds = vec![Vec::new(); n];
     for b in 0..n {
@@ -930,15 +936,20 @@ fn counter_bounds(cfg: &Cfg, code: &[u8], wave64: bool) -> HashMap<usize, Vec<(u
             }
         }
     }
-    let mut out: HashMap<usize, Vec<(u8, u32)>> = HashMap::new();
+    let mut out: HashMap<usize, Bounds> = HashMap::new();
     for latch in 0..n {
         let Terminator::Branch { cond_op: "s_cbranch_scc0", taken: head, not_taken } = cfg.blocks[latch].term else {
             continue;
         };
-        if head < n && cfg.blocks[head].offset <= cfg.blocks[latch].offset {
-            let r = counter_loop(cfg, code, &preds, head, latch, wave64);
-            for (at, bounds) in r.unwrap_or_default() {
-                out.entry(at).or_default().extend(bounds);
+        if head < n && head != not_taken && cfg.blocks[head].offset <= cfg.blocks[latch].offset {
+            if let Some(r) = counter_loop(cfg, &preds, head, latch, wave64) {
+                for (at, bounds) in r {
+                    out.entry(at).or_default().fixed.extend(bounds);
+                }
+            } else if let Some((at, prefix)) = prefix::prove(cfg, &preds, head, latch, wave64) {
+                let bounds = out.entry(at).or_default();
+                bounds.fixed.push((prefix.counter, prefix.last));
+                bounds.prefix = Some(prefix);
             }
         }
     }
@@ -950,7 +961,6 @@ type Counters = Vec<(usize, Vec<(u8, u32)>)>;
 
 fn counter_loop(
     cfg: &Cfg,
-    code: &[u8],
     preds: &[Vec<usize>],
     head: usize,
     latch: usize,
@@ -971,28 +981,19 @@ fn counter_loop(
         return None;
     }
     let mut entry = None;
-    let mut entry_target = head;
     for &b in &body {
         for &p in &preds[b] {
             let back = cfg.blocks[p].offset >= cfg.blocks[b].offset;
-            if !inside(p) {
-                if entry.replace(p).is_some() {
-                    return None;
-                }
-                entry_target = b;
-            } else if back && b == head && p != latch {
-                return None;
+            match (inside(p), b == head) {
+                (false, true) if entry.replace(p).is_none() => {}
+                (false, _) => return None,
+                (true, _) if back && !(p == latch && b == head) => return None,
+                _ => {}
             }
         }
         let calls = matches!(cfg.blocks[b].term, Terminator::Call { .. } | Terminator::IndirectJump { .. });
-        // Scalar relative moves can write any SGPR by index, so they
-        // disqualify the loop. Vector relative moves (v_movrel*)
-        // write VGPRs only and cannot touch the SGPR counter/alias
-        // state this analysis tracks (VGPR->SGPR transfers are plain
-        // readlane/readfirstlane writes the affine walk nulls), so
-        // they no longer disqualify (bloom PS latch has v_movreld).
         let relative = cfg.blocks[b].insts.iter().any(|i| {
-            matches!(i.name(), Some(n) if n.starts_with("s_movrel") || n.starts_with("s_set_gpr_idx"))
+            matches!(i.name(), Some(n) if n.starts_with("s_movrel") || n.starts_with("s_set_gpr_idx") || n.starts_with("v_movrel"))
         });
         if calls || relative {
             return None;
@@ -1023,63 +1024,7 @@ fn counter_loop(
     if compare.name() != Some("s_cmp_eq_u32") {
         return None;
     }
-    let counter = scalar(src.first())?;
-    let mut limit_reg_bound: Option<(u8, u32)> = None;
-    let end = if let Some(k) = constant(src.get(1)) {
-        k
-    } else if let Some(lreg) = scalar(src.get(1)) {
-        // Check that lreg is loop-invariant in body.
-        let writes_lreg = |i: &&Instruction| {
-            let (mut read, mut write) = ([false; 128], [false; 128]);
-            collect_sgpr_rw(&i.fields(wave64), i.name().unwrap_or(""), &mut read, &mut write);
-            write[usize::from(lreg)]
-        };
-        if body.iter().any(|&b| cfg.blocks[b].insts.iter().any(|i| writes_lreg(&i))) {
-            return None;
-        }
-        // Walk back from entry to find s_min_u32 lreg, _, K and a guard skipping lreg == 0.
-        let mut cur = entry;
-        let mut seen = vec![entry];
-        let mut max_k: Option<u32> = None;
-        let mut nonzero_guarded = false;
-        loop {
-            if let Terminator::Branch { cond_op: "s_cbranch_scc1", not_taken, .. } = cfg.blocks[cur].term {
-                if seen.contains(&not_taken) || not_taken == entry_target {
-                    if let Some(cmp) = cfg.blocks[cur].insts.iter().rev().find(|i| i.name() == Some("s_cmp_eq_u32")) {
-                        if let Fields::Sop { src: csrc, .. } = cmp.fields(wave64) {
-                            if (scalar(csrc.first()) == Some(lreg) && constant(csrc.get(1)) == Some(0))
-                                || (scalar(csrc.get(1)) == Some(lreg) && constant(csrc.first()) == Some(0))
-                            {
-                                nonzero_guarded = true;
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(w) = cfg.blocks[cur].insts.iter().rev().find(writes_lreg) {
-                if w.name() == Some("s_min_u32") {
-                    if let Fields::Sop { src: msrc, .. } = w.fields(wave64) {
-                        max_k = constant(msrc.first()).or_else(|| constant(msrc.get(1)));
-                    }
-                }
-                break;
-            }
-            if cur == 0 {
-                break;
-            }
-            let [p] = preds[cur][..] else { break };
-            if inside(p) || seen.contains(&p) || returns_into(cur) {
-                break;
-            }
-            seen.push(p);
-            cur = p;
-        }
-        let k = max_k.filter(|&k| k > 0 && nonzero_guarded)?;
-        limit_reg_bound = Some((lreg, k));
-        k
-    } else {
-        return None;
-    };
+    let (counter, end) = (scalar(src.first())?, constant(src.get(1))?);
     // The counter's value on entry: its last write before the loop, looked for in the entry block
     // and then back through blocks with exactly one predecessor, so every path into the loop runs it.
     let writes_counter = |i: &&Instruction| {
@@ -1093,165 +1038,49 @@ fn counter_loop(
     if after.clone().any(|i| writes_counter(&i)) {
         return None;
     }
-    let entry_const = |reg: u8| -> Option<u32> {
-        let writes_reg = |i: &&Instruction| {
-            let (mut read, mut write) = ([false; 128], [false; 128]);
-            collect_sgpr_rw(&i.fields(wave64), i.name().unwrap_or(""), &mut read, &mut write);
-            write[usize::from(reg)]
-        };
-        let mut from = entry;
-        let mut walked = vec![entry];
-        let set = loop {
-            if let Some(i) = cfg.blocks[from].insts.iter().rev().find(writes_reg) {
-                break i;
-            }
-            if from == 0 {
-                return None;
-            }
-            let [p] = preds[from][..] else {
-                return None;
-            };
-            if inside(p) || walked.contains(&p) || returns_into(from) {
-                return None;
-            }
-            walked.push(p);
-            from = p;
-        };
-        if set.name() != Some("s_mov_b32") {
+    let mut from = entry;
+    let mut walked = vec![entry];
+    let set = loop {
+        if let Some(i) = cfg.blocks[from].insts.iter().rev().find(writes_counter) {
+            break i;
+        }
+        if from == 0 {
             return None;
         }
-        let Fields::Sop { src: init, .. } = set.fields(wave64) else {
+        let [p] = preds[from][..] else {
             return None;
         };
-        constant(init.first())
-    };
-    let mut alias_step: Option<u32> = None;
-    let mut alias_reg: Option<u8> = None;
-    let start = match entry_const(counter) {
-        Some(s) => s,
-        None => {
-            // Shuffled counter (bloom PS filters): the compared reg's
-            // entry write is not a const mov, but its first compared
-            // value is alias+step where alias has a const entry and
-            // the body is exactly alias := counter (once, before the
-            // step) and counter := alias + step (once), with the
-            // first-entry target past the mov. Any other write to
-            // either reg disqualifies; reg-bound ends are excluded.
-            if limit_reg_bound.is_some() {
-                return None;
-            }
-            let writes_reg = |i: &Instruction, reg: u8| {
-                let (mut read, mut write) = ([false; 128], [false; 128]);
-                collect_sgpr_rw(&i.fields(wave64), i.name().unwrap_or(""), &mut read, &mut write);
-                write[usize::from(reg)]
-            };
-            let mut found = None;
-            for a in 0..128u8 {
-                if a == counter {
-                    continue;
-                }
-                let Some(astart) = entry_const(a) else { continue };
-                let mut mov_at: Option<usize> = None;
-                let mut step_k: Option<u32> = None;
-                let mut ok = true;
-                for &b in &body {
-                    for i in &cfg.blocks[b].insts {
-                        if writes_reg(i, a) {
-                            let is_mov = i.name() == Some("s_mov_b32")
-                                && matches!(i.fields(wave64), Fields::Sop { dst: Some(Operand::Scalar { code, dwords: 1 }), src, .. } if code == a && scalar(src.first()) == Some(counter));
-                            if is_mov && mov_at.is_none() {
-                                mov_at = Some(i.offset);
-                            } else {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if writes_reg(i, counter) {
-                            let mut k_here = None;
-                            if matches!(i.name(), Some("s_add_i32" | "s_add_u32")) {
-                                if let Fields::Sop { dst: Some(Operand::Scalar { code, dwords: 1 }), src, .. } = i.fields(wave64) {
-                                    if code == counter {
-                                        if scalar(src.first()) == Some(a) {
-                                            k_here = constant(src.get(1)).filter(|k| *k > 0);
-                                        } else if scalar(src.get(1)) == Some(a) {
-                                            k_here = constant(src.first()).filter(|k| *k > 0);
-                                        }
-                                    }
-                                }
-                            }
-                            match (k_here, step_k) {
-                                (Some(k), None) => step_k = Some(k),
-                                _ => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            if mov_at.is_none_or(|m| m > i.offset) {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if !ok {
-                        break;
-                    }
-                }
-                if ok {
-                    if let (Some(m), Some(k)) = (mov_at, step_k) {
-                        if cfg.blocks[entry_target].offset > m {
-                            alias_step = Some(k);
-                            alias_reg = Some(a);
-                            found = Some(astart.wrapping_add(k));
-                            break;
-                        }
-                    }
-                }
-            }
-            found?
+        if inside(p) || walked.contains(&p) || returns_into(from) {
+            return None;
         }
+        walked.push(p);
+        from = p;
     };
+    let Fields::Sop { src: init, .. } = set.fields(wave64) else {
+        return None;
+    };
+    if set.name() != Some("s_mov_b32") {
+        return None;
+    }
+    let start = constant(init.first())?;
     let mut outs: HashMap<usize, [Affine; 128]> = HashMap::new();
     let mut at: Vec<(usize, [Affine; 128])> = Vec::new();
-    // Fixed-point affine propagation over body (handles inner loops and non-head entries).
-    let init_st: [Affine; 128] = std::array::from_fn(|r| Some((r as u8, 0)));
-    for _iter in 0..(body.len() + 2) {
-        let mut changed = false;
-        at.clear();
-        for &b in &body {
-            let mut st: [Affine; 128] = if b == head || b == entry_target {
-                let mut st = init_st;
-                if b == entry_target && b != head {
-                    for &p in &preds[b] {
-                        if inside(p) {
-                            if let Some(o) = outs.get(&p) {
-                                for r in 0..128 {
-                                    if st[r] != o[r] {
-                                        st[r] = None;
-                                    }
-                                }
-                            }
-                        }
+    for &b in &body {
+        let mut st: [Affine; 128] = if b == head {
+            std::array::from_fn(|r| Some((r as u8, 0)))
+        } else {
+            let mut from = preds[b].iter().map(|p| outs.get(p));
+            let mut st = *from.next()??;
+            for o in from {
+                let o = o?;
+                for r in 0..128 {
+                    if st[r] != o[r] {
+                        st[r] = None;
                     }
                 }
-                st
-            } else {
-                let mut known: Option<[Affine; 128]> = None;
-                for &p in &preds[b] {
-                    if let Some(o) = outs.get(&p) {
-                        match &mut known {
-                            None => known = Some(*o),
-                            Some(cur) => {
-                                for r in 0..128 {
-                                    if cur[r] != o[r] {
-                                        cur[r] = None;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                let Some(st) = known else { continue; }; st
-            };
+            }
+            st
+        };
         for i in &cfg.blocks[b].insts {
             at.push((i.offset, st));
             let fields = i.fields(wave64);
@@ -1284,143 +1113,26 @@ fn counter_loop(
                 }
             }
         }
-            if outs.get(&b) != Some(&st) {
-                outs.insert(b, st);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
+        outs.insert(b, st);
     }
     let step = match outs.get(&latch)?[usize::from(counter)] {
         Some((h, d)) if h == counter && d != 0 => d,
-        // Shuffled counter: the entry-target merge nulls the counter's
-        // affine form at the latch (identity seed vs back-edge form
-        // differ by register), but the alias fallback already proved
-        // counter_{n+1} = counter_n + k by construction (sole writes:
-        // alias := counter before the step, counter := alias + k),
-        // so k is the step. Cross-checked when both are present.
-        _ if alias_step.is_some() => alias_step.unwrap(),
         _ => return None,
     };
-    if alias_step.is_some_and(|k| k != step) {
-        return None;
-    }
-    if limit_reg_bound.is_some() && (start != 0 || step != 1) {
-        return None;
-    }
     let span = end.checked_sub(start)?;
     if span == 0 || step > span || span % step != 0 {
         return None;
     }
     let most = end - step;
-    // Also detect scalar prefix-sum accumulators: acc initialized to 0 in entry, updated only by
-    // s_add_i32/u32 acc, val_reg, acc in head (executed on back-edges, i.e.,  times max),
-    // where val_reg is loaded via s_load_dword from a PC-relative u32 table indexed by .
-    let mut extra_bounds: Vec<(u8, u32)> = Vec::new();
-    if start == 0 && step == 1 && most <= 64 {
-        // Find all PC-relative base pairs (s_getpc_b64 s[lo:hi]; s_add_u32 s_lo, s_lo, K)
-        let mut pc_bases: HashMap<u8, usize> = HashMap::new();
-        for blk in &cfg.blocks {
-            let insts = &blk.insts;
-            for idx in 0..insts.len() {
-                if insts[idx].name() == Some("s_getpc_b64") {
-                    if let Fields::Sop { dst: Some(Operand::Scalar { code: lo, .. }), .. } = insts[idx].fields(wave64) {
-                        let pc_val = insts[idx].offset + insts[idx].words.len() * 4;
-                        if let Some(next) = insts.get(idx + 1) {
-                            if next.name() == Some("s_add_u32") {
-                                if let Fields::Sop { dst: Some(Operand::Scalar { code: dlo, .. }), src: asrc, .. } = next.fields(wave64) {
-                                    if dlo == lo {
-                                        if let Some(k) = constant(asrc.first()).or_else(|| constant(asrc.get(1))) {
-                                            pc_bases.insert(lo, pc_val.wrapping_add(k as usize));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // Look for s_add_i32/u32 acc, src_reg, acc in head
-        for hi in &cfg.blocks[head].insts {
-            if matches!(hi.name(), Some("s_add_i32" | "s_add_u32")) {
-                if let Fields::Sop { dst: Some(Operand::Scalar { code: acc, dwords: 1 }), src: asrc, .. } = hi.fields(wave64) {
-                    let other = if scalar(asrc.first()) == Some(acc) {
-                        scalar(asrc.get(1))
-                    } else if scalar(asrc.get(1)) == Some(acc) {
-                        scalar(asrc.first())
-                    } else {
-                        None
-                    };
-                    let Some(val_reg) = other else { continue };
-                    // Verify acc is initialized to 0 in entry and not written elsewhere in body
-                    let init_zero = cfg.blocks[entry].insts.iter().rev().find(|i| {
-                        let (mut r, mut w) = ([false; 128], [false; 128]);
-                        collect_sgpr_rw(&i.fields(wave64), i.name().unwrap_or(""), &mut r, &mut w);
-                        w[usize::from(acc)]
-                    }).is_some_and(|i| i.name() == Some("s_mov_b32") && matches!(i.fields(wave64), Fields::Sop { src, .. } if constant(src.first()) == Some(0)));
-                    let only_write = body.iter().all(|&b| cfg.blocks[b].insts.iter().all(|i| {
-                        if i.offset == hi.offset { return true; }
-                        let (mut r, mut w) = ([false; 128], [false; 128]);
-                        collect_sgpr_rw(&i.fields(wave64), i.name().unwrap_or(""), &mut r, &mut w);
-                        !w[usize::from(acc)]
-                    }));
-                    if !init_zero || !only_write { continue; }
-                    // Find s_load_dword val_reg, s[base:base+1], null in entry_target
-                    let et_insts = &cfg.blocks[entry_target].insts;
-                    for (idx, li) in et_insts.iter().enumerate() {
-                        if li.name() == Some("s_load_dword") {
-                            if let Fields::Smem { data: Some(Operand::Scalar { code: d, dwords: 1 }), base: Operand::Scalar { code: b_lo, .. }, .. } = li.fields(wave64) {
-                                if d != val_reg { continue; }
-                                // Look back in entry_target for s_add_u32 b_lo, _, tbl_base_lo
-                                for prev in et_insts[..idx].iter().rev() {
-                                    if prev.name() == Some("s_add_u32") {
-                                        if let Fields::Sop { dst: Some(Operand::Scalar { code: pd, .. }), src: psrc, .. } = prev.fields(wave64) {
-                                            if pd == b_lo {
-                                                let tbl_off = scalar(psrc.first()).and_then(|r| pc_bases.get(&r))
-                                                    .or_else(|| scalar(psrc.get(1)).and_then(|r| pc_bases.get(&r)));
-                                                if let Some(&toff) = tbl_off {
-                                                    // Sum the first  entries of the u32 table (since head runs on back-edges, at most  times)
-                                                    let mut sum: u32 = 0;
-                                                    let mut ok = true;
-                                                    for k in 0..most as usize {
-                                                        let pos = toff + k * 4;
-                                                        if let Some(bytes) = code.get(pos..pos + 4) {
-                                                            let w = u32::from_le_bytes(bytes.try_into().unwrap());
-                                                            if let Some(ns) = sum.checked_add(w) {
-                                                                sum = ns;
-                                                            } else { ok = false; break; }
-                                                        } else { ok = false; break; }
-                                                    }
-                                                    if ok && sum < (1 << 24) {
-                                                        extra_bounds.push((acc, sum));
-                                                    }
-                                                }
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
     Some(
         at.into_iter()
             .map(|(offset, st)| {
-                let mut bounds: Vec<(u8, u32)> = (0..128u8)
+                let bounds = (0..128u8)
                     .filter_map(|r| match st[usize::from(r)] {
                         Some((h, k)) if h == counter => most.checked_add(k).map(|m| (r, m)),
-                        Some((h, k)) if alias_reg == Some(r) && h == r => most.checked_add(k).map(|m| (r, m)),
                         _ => None,
                     })
                     .collect();
-                bounds.extend_from_slice(&extra_bounds);
                 (offset, bounds)
             })
             .collect(),
@@ -1460,7 +1172,6 @@ pub(crate) fn track(
         code,
         wave64,
         shared_from,
-        first_lanes: HashMap::new(),
         roots: roots.to_vec(),
         record: false,
         sites: HashMap::new(),
@@ -1472,7 +1183,8 @@ pub(crate) fn track(
             .collect(),
         swaps: find_swaps(cfg, wave64),
         swapped: HashMap::new(),
-        counters: counter_bounds(cfg, code, wave64),
+        counters: counter_bounds(cfg, wave64),
+        first_lanes: first_lane_runs(cfg, wave64),
     };
     CHAINS.with(|c| *c.borrow_mut() = Chains::default());
     TESTS.with(|c| *c.borrow_mut() = Chains::default());
@@ -2391,11 +2103,15 @@ impl Analysis<'_> {
     }
 
     fn step(&mut self, st: &mut State, inst: &Instruction) -> Result<(), SpirvError> {
-        for &(r, most) in self.counters.get(&inst.offset).map_or(&[][..], |v| v.as_slice()) {
-            match st.sgpr(r) {
-                Val::Data => st.set_sgpr(r, Val::upto(u64::from(most))),
-                Val::Upto(cur) if cur > most => st.set_sgpr(r, Val::upto(u64::from(most))),
-                _ => {}
+        if let Some(bounds) = self.counters.get(&inst.offset) {
+            for &(r, most) in &bounds.fixed {
+                st.bound(r, most);
+            }
+            if let Some(prefix) = &bounds.prefix
+                && let Some(pc) = self.pc_root()
+                && let Some(ceiling) = prefix.ceiling(st, self.code, pc)
+            {
+                st.bound(prefix.sum, ceiling);
             }
         }
         let name = inst.name().unwrap_or("");
@@ -2817,7 +2533,7 @@ impl Analysis<'_> {
                     } else {
                         src(0).join(st.vgpr(reg).lane(0))
                     };
-                    (vec![read_out(first, Some(0x8000_0000 | st.exec))], Val::Data)
+                    (vec![read_out(first, self.first_lanes.get(&inst.offset).copied())], Val::Data)
                 }
                 _ => (vec![src(0)], Val::Data),
             },
@@ -3122,10 +2838,6 @@ impl Analysis<'_> {
             _ => None,
         };
         let bits = match name {
-            "s_bfe_u32" => match s(1, 0) {
-                Val::Const(c) => (c >> 16) & 0x7f,
-                _ => return None,
-            },
             "s_and_b32" => u32::from(s(0, 0).bits().min(s(1, 0).bits())),
             "s_or_b32" => u32::from(s(0, 0).bits().max(s(1, 0).bits())),
             "s_lshl_b32" => {
@@ -3803,72 +3515,6 @@ mod tests {
             let data = 4 * (16 + tail.len() + if split { 2 } else { 0 });
             assert_eq!(split_loop_start(split, end, tail), floored.then_some(data), "case {case}");
         }
-    }
-
-    /// A shuffled-counter loop as the bloom PS filters have it (7c4efab7):
-    /// alias s4 init 0, compared counter s6 with no const entry write, body
-    /// at the head: s4 := s6, index from s4 sign-extended <<2, table load,
-    /// first entry skips the body (s_branch to the increment block, no
-    /// fallthrough into the head), then s6 := s4 + 1, cmp_eq s6, end.
-    /// With `alias` the body-top word is
-    /// the s_mov; without, the old double-add form writes the alias by an
-    /// add (counter s6 never carried) and must refuse.
-    fn bloom_loop_start(end: u32, alias: bool) -> Option<usize> {
-        let mut words = vec![
-            0xBE84_0380, // s_mov_b32 s4, 0 (alias init)
-            0xBE82_1F00, // s_getpc_b64 s[2:3]
-            0x8002_FF02, // s_add_u32 s2, s2, lit
-            0,
-            0x8203_8003, // s_addc_u32 s3, s3, 0
-            0, // s_branch to the increment block (patched below; no fallthrough)
-            0xBE84_0306, // s_mov_b32 s4, s6 (the head) -- or the add below
-            0x9105_9F04, // s_ashr_i32 s5, s4, 31
-            0x8F88_8204, // s_lshl_b64 s[8:9], s[4:5], 2
-            0x8008_0208, // s_add_u32 s8, s8, s2
-            0x8209_0309, // s_addc_u32 s9, s9, s3
-            0xF400_0304, 0xFA00_0000, // s_load_dword s12, s[8:9], null (at 44)
-            0x8106_8104, // s_add_i32 s6, s4, 1 (the increment block)
-            0xBF00_0006 | 6 << 16 | (128 + end) << 8, // s_cmp_eq_u32 s6, end
-            0xBF84_0000, // s_cbranch_scc0 to the head (patched below)
-            S_ENDPGM,
-        ];
-        if !alias {
-            words[6] = 0x8104_8102; // s_add_i32 s4, s2, 1 (no alias mov)
-        }
-        let data = 4 * words.len();
-        words[3] = (data - 8) as u32;
-        words[5] = 0xBF82_0000 | (13 - (5 + 1)) as u32;
-        words[15] = 0xBF84_0000 | ((6i32 - (15 + 1)) as u32 & 0xFFFF);
-        words.extend(0..TABLE_WORDS);
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let cfg = Cfg::build(&code, false, 0).unwrap();
-        let reads = match analyze_with(&cfg, &code, false, true, 256, &[], &[]) {
-            Ok((reads, _)) => reads,
-            Err(SpirvError::CodeAddress { offset: 44, reason }) => {
-                // end=1 refuses via the no-proven-lowest arm;
-                // alias=false control via the fallback arm (both
-                // words tainted through the adds). Both refuse
-                // the load; accept either text here (test-local).
-                if reason.starts_with("a load from the program's own code with no proven lowest address")
-                    || reason.starts_with("address built from")
-                {
-                    return None;
-                }
-                panic!("{reason}");
-            }
-            Err(e) => panic!("{e}"),
-        };
-        assert!(reads.reads(44), "the load reads the program's own code");
-        Some(reads.base)
-    }
-
-    #[test]
-    fn a_shuffled_loop_counter_keeps_the_table_floor() {
-        let data = 4 * 17;
-        assert_eq!(bloom_loop_start(4, true), Some(data));
-        assert_eq!(bloom_loop_start(9, true), Some(data));
-        assert_eq!(bloom_loop_start(1, true), None);
-        assert_eq!(bloom_loop_start(4, false), None);
     }
 
     fn fract_times(scale: f32) -> [u32; 4] {
