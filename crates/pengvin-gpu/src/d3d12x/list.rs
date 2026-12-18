@@ -2030,11 +2030,7 @@ impl CommandList {
 
     fn push_words_into(&mut self, pc: &mut [u32; 64], graphics: bool, pso: &pipeline::PipelineState, threads: Option<[u32; 3]>) -> u32 {
         // Diagnostic (run83_r18b): LiveX probe ring VA at words 36/37 (Evaluate only).
-        if std::env::var_os("PENGVIN_R18B_PROBE").is_some_and(|v| !v.is_empty() && v != "0") {
-            let ring = crate::d3d12x::ambient::R18B_RING_AT as u64;
-            pc[36] = ring as u32;
-            pc[37] = (ring >> 32) as u32;
-        }
+        write_r18b_probe(pc, r18b_probe());
         let mut low_filled = false;
         let mut has_low_stage = false;
         let mut has_amp = false;
@@ -3253,6 +3249,26 @@ impl CommandList {
     #[cfg(test)]
     pub(crate) fn stats(&self) -> (u64, u64, bool) {
         (self.draws_recorded, self.dispatches_recorded, self.rendering)
+    }
+}
+
+/// Diagnostic (run83_r18b): whether the LiveX probe ring VA is stamped into
+/// words 36/37. Read once: it cannot change during a run and the per-call
+/// lookup ran for every pushed word set.
+fn r18b_probe() -> bool {
+    static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PROBE.get_or_init(|| probe_enabled(std::env::var_os("PENGVIN_R18B_PROBE")))
+}
+
+fn probe_enabled(value: Option<std::ffi::OsString>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+fn write_r18b_probe(pc: &mut [u32; 64], probe: bool) {
+    if probe {
+        let ring = crate::d3d12x::ambient::R18B_RING_AT as u64;
+        pc[36] = ring as u32;
+        pc[37] = (ring >> 32) as u32;
     }
 }
 
@@ -5352,6 +5368,24 @@ mod tests {
             |param, declared, cap| cuts2.push((param, declared, cap)),
         );
         assert_eq!(cuts2, vec![(0, 300, 256), (0, u32::MAX, 64)]);
+    }
+
+    #[test]
+    fn r18b_probe_is_read_once_and_writes_stable_words() {
+        assert!(!super::probe_enabled(None), "unset");
+        assert!(!super::probe_enabled(Some("0".into())), "0");
+        assert!(!super::probe_enabled(Some("".into())), "empty");
+        assert!(super::probe_enabled(Some("1".into())), "1");
+
+        let ring = crate::d3d12x::ambient::R18B_RING_AT as u64;
+        let mut first = [0u32; 64];
+        super::write_r18b_probe(&mut first, super::r18b_probe());
+        let mut second = [0u32; 64];
+        super::write_r18b_probe(&mut second, super::r18b_probe());
+        assert_eq!(first, second, "the cached probe writes identical words on every call");
+        let expected = if super::r18b_probe() { (ring as u32, (ring >> 32) as u32) } else { (0, 0) };
+        assert_eq!((first[36], first[37]), expected);
+        assert!(first.iter().enumerate().all(|(i, &w)| i == 36 || i == 37 || w == 0));
     }
 }
 
