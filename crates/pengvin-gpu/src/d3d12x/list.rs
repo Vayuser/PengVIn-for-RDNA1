@@ -2475,11 +2475,13 @@ impl CommandList {
         let saved_draw = self.graphics.draw;
         let saved_draw_for = self.graphics.draw_for;
 
-        // 1. Single VS->CS barrier + leave dynamic rendering once for the whole batch.
-        crate::d3d12x::sync::mesh_vs_to_cs_barrier(cmd);
+        // 1. Leave dynamic rendering first, then a single VS->CS barrier for the whole batch.
+        // VUID-vkCmdPipelineBarrier2-srcStageMask-09556: VS/CS are not framebuffer-space
+        // stages, so the barrier must not be recorded inside a render pass.
         if self.rendering || self.twin_same.is_some() {
             self.end_rendering();
         }
+        crate::d3d12x::sync::mesh_vs_to_cs_barrier(cmd);
         vk.descriptors.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
 
         // 2. Dispatch all compute mesh shaders back-to-back into disjoint output slices.
