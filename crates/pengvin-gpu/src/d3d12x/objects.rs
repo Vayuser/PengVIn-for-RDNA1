@@ -113,6 +113,81 @@ pub(crate) fn rect_translation_key(vertex: &[u8; 32], pixel: &[u8; 32]) -> [u8; 
 /// Serials of the objects made, from 1: never one twice, where a driver's handle can be.
 static SERIAL: AtomicU64 = AtomicU64::new(1);
 
+/// `PENGVIN_PSO_WAIT_TRACE=1`: one `pso_ask` line per stage-object ask, with monotonic
+/// microsecond timestamps of the ask, its queueing for the producer, the producer's start and
+/// the object's making, and the wait's release. Off by default: unset, none of this runs.
+fn wait_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PENGVIN_PSO_WAIT_TRACE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Microseconds since the first traced event: monotonic, one clock for every thread.
+fn trace_us() -> u64 {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    BASE.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+/// The traced asks, from 1.
+static ASK_SERIAL: AtomicU64 = AtomicU64::new(1);
+
+/// What an ask that waits on another thread's make reads once it is released.
+struct Making {
+    /// When the producer began making the object.
+    dequeued_us: AtomicU64,
+    /// When the object was ready (published, before the waiters were told).
+    made_us: AtomicU64,
+    /// The name of the thread that made it.
+    thread: OnceLock<String>,
+}
+
+/// A segment between two traced instants: its length in microseconds, or `invalid`
+/// where a timestamp was never recorded (0) or the two are out of order, so a
+/// segment is never printed negative.
+fn trace_segment(from: u64, to: u64) -> String {
+    if from == 0 || to < from {
+        "invalid".to_string()
+    } else {
+        (to - from).to_string()
+    }
+}
+
+fn trace_ask(
+    ask: u64,
+    stage: u32,
+    key: &[u8; 32],
+    ask_us: u64,
+    queued: &Option<(u64, Arc<Making>)>,
+    own: Option<&Making>,
+    signal_us: u64,
+    outcome: &str,
+) {
+    let (queue_in_us, making) = match queued {
+        Some((at, making)) => (*at, Some(making.as_ref())),
+        None => (ask_us, own),
+    };
+    let (dequeue_us, made_us, producer) = making.map_or((0, 0, None), |m| {
+        (m.dequeued_us.load(Ordering::Relaxed), m.made_us.load(Ordering::Relaxed), m.thread.get().cloned())
+    });
+    let program = key[..4].iter().fold(0u32, |word, &byte| word << 8 | byte as u32);
+    tracing::info!(
+        ask,
+        stage = format_args!("{stage:#x}"),
+        program = format_args!("{program:08x}"),
+        ask_us,
+        queue_in_us,
+        dequeue_us,
+        made_us,
+        signal_us,
+        enqueue_us = %queue_in_us.saturating_sub(ask_us),
+        queueing_us = %trace_segment(queue_in_us, dequeue_us),
+        publish_us = %trace_segment(dequeue_us, made_us),
+        release_us = %trace_segment(made_us, signal_us),
+        outcome,
+        producer = ?producer,
+        "pso_ask: a stage object asked"
+    );
+}
+
 pub(crate) struct StageObject {
     shader: VkShaderEXT,
     stage: u32,
@@ -177,7 +252,7 @@ pub(crate) fn is_not_ready(err: &str) -> bool {
 }
 
 enum Slot {
-    Making,
+    Making(Arc<Making>),
     Made(Weak<StageObject>),
 }
 
@@ -201,7 +276,7 @@ impl Drop for Claim<'_> {
     fn drop(&mut self) {
         if self.held {
             let mut slots = self.registry.slots.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(slots.get(&self.key), Some(Slot::Making)) {
+            if matches!(slots.get(&self.key), Some(Slot::Making(_))) {
                 slots.remove(&self.key);
             }
             drop(slots);
@@ -277,26 +352,44 @@ impl Registry {
         make: impl FnOnce() -> Result<(VkShaderEXT, Made, Option<[u8; 32]>), String>,
         deadline: Option<Instant>,
     ) -> Result<(Arc<StageObject>, Made), String> {
+        let traced = wait_trace();
+        let ask = if traced { ASK_SERIAL.fetch_add(1, Ordering::Relaxed) } else { 0 };
+        let ask_us = if traced { trace_us() } else { 0 };
+        let mut queued: Option<(u64, Arc<Making>)> = None;
+        let making = Arc::new(Making {
+            dequeued_us: AtomicU64::new(0),
+            made_us: AtomicU64::new(0),
+            thread: OnceLock::new(),
+        });
         {
             let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 match slots.get(&key) {
                     Some(Slot::Made(object)) => {
                         if let Some(object) = object.upgrade() {
+                            if traced {
+                                trace_ask(ask, stage, &key, ask_us, &queued, None, trace_us(), "hit");
+                            }
                             return Ok((object, Made::Registry));
                         }
                         break;
                     }
-                    Some(Slot::Making) => {
+                    Some(Slot::Making(making)) => {
                         #[cfg(test)]
                         {
                             self.waiting.fetch_add(1, Ordering::SeqCst);
                             self.parked.notify_all();
                         }
+                        if queued.is_none() && traced {
+                            queued = Some((trace_us(), Arc::clone(making)));
+                        }
                         let expired = matches!(deadline, Some(d) if Instant::now() >= d);
                         if expired {
                             #[cfg(test)]
                             self.waiting.fetch_sub(1, Ordering::SeqCst);
+                            if traced {
+                                trace_ask(ask, stage, &key, ask_us, &queued, None, trace_us(), "expired");
+                            }
                             return Err(NOT_READY.into());
                         }
                         slots = match deadline {
@@ -316,10 +409,25 @@ impl Registry {
                     None => break,
                 }
             }
-            slots.insert(key, Slot::Making);
+            slots.insert(key, Slot::Making(Arc::clone(&making)));
+        }
+        if let Some((at, _)) = queued.take() {
+            queued = Some((at, Arc::clone(&making)));
+        }
+        if traced {
+            making.dequeued_us.store(trace_us(), Ordering::Relaxed);
+            let _ = making.thread.set(std::thread::current().name().unwrap_or("<unnamed>").to_string());
         }
         let mut claim = Claim { registry: self, key, held: true };
-        let (shader, how, spirv_key) = make()?;
+        let (shader, how, spirv_key) = match make() {
+            Ok(made) => made,
+            Err(why) => {
+                if traced {
+                    trace_ask(ask, stage, &key, ask_us, &queued, Some(&making), trace_us(), "failed");
+                }
+                return Err(why);
+            }
+        };
         let object = Arc::new(StageObject {
             shader,
             stage,
@@ -328,12 +436,18 @@ impl Registry {
             serial: SERIAL.fetch_add(1, Ordering::Relaxed),
             registry: self.clone(),
         });
+        if traced {
+            making.made_us.store(trace_us(), Ordering::Relaxed);
+        }
         self.slots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, Slot::Made(Arc::downgrade(&object)));
         claim.held = false;
         self.changed.notify_all();
+        if traced {
+            trace_ask(ask, stage, &key, ask_us, &queued, Some(&making), trace_us(), &format!("made:{how:?}"));
+        }
         Ok((object, how))
     }
 }
