@@ -18,7 +18,7 @@ This project is NOT fully complete and is in early alpha. Bugs and problems are 
 ## Requirements
 
 - Linux with an AVX2-capable CPU.
-- AMD, RDNA 2, 3 or 4. Currently mostly optimized for RDNA4.
+- AMD RDNA 1, 2, 3 or 4. All RDNA 1 cards are supported (developed and tested on Navi 12 / Radeon Pro V540).
 - Git, Rustup and a C compiler.
 - [Radicle](https://radicle.xyz) with a local identity (`rad auth`) and a running node (`rad node start`).
 
@@ -31,48 +31,4 @@ rad clone --scope followed --timeout 90s --signed-refs-feature-level parent rad:
 
 ## Credits
 
-- 2SHY
-- AnitaNothahit
-- Arisechikun
-- Boobaloo
-- Cadyx
-- cbd
-- cerealfordinner
-- Communist Austin Ayers
-- d@wgson
-- Dazd
-- deadkid14
-- eryk (larp)
-- Exo
-- FLOPPY
-- Florens
-- Fufunatorious
-- goldfishdev
-- Hellbound
-- HeroOfOlympus
-- Hufflez
-- igotinfected
-- Kroete
-- ligmaballs
-- lobomfz
-- LOCKhart
-- luke was here :)
-- Noranumi
-- owlw
-- P@bc
-- post
-- Rollins
-- sandhu-s
-- Semog
-- SenNerd
-- Smimo
-- tav5c
-- umceko
-- v.v
-- VC12
-- volcie
-- zocram
-
-## Extra credits
-
-my beautiful wife
+PengVIn team
