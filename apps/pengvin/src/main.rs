@@ -240,6 +240,16 @@ fn route_ended(end: &pengvin_loader::route::End) {
     }
 }
 
+fn drain_compiles_before_exit() {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+    if !pengvin_gpu::d3d12x::drain_pool_within(LIMIT) {
+        tracing::warn!(
+            seconds = LIMIT.as_secs_f64(),
+            "the compile pool did not drain in time: stages the title made may be made again on the next start"
+        );
+    }
+}
+
 fn installed(done: Result<(), run::failure::Failure>) -> ExitCode {
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -306,6 +316,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             let _ = CHANNEL.set(run::channel::Channel::adopt(channel_fd));
             pengvin_gpu::d3d12x::on_device_lost(device_lost);
             pengvin_loader::route::on_end(route_ended);
+            pengvin_win32::psm::after_suspend(drain_compiles_before_exit);
             settings::install(&handoff.settings);
             if let Some(fd) = handoff.probes {
                 profiling::attach(fd)?;

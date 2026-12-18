@@ -957,6 +957,25 @@ pub fn drain_pool() {
     }
 }
 
+#[doc(hidden)]
+pub fn drain_pool_within(limit: Duration) -> bool {
+    let p = pool();
+    let deadline = std::time::Instant::now() + limit;
+    let mut q = lock(p);
+    while !q.urgent.is_empty() || !q.first.is_empty() || !q.later.is_empty() || q.running > 0 {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        q = p
+            .idle
+            .wait_timeout(q, deadline - now)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    true
+}
+
 fn lock(p: &Pool) -> MutexGuard<'_, Queues> {
     p.queue.lock().unwrap_or_else(|e| e.into_inner())
 }
