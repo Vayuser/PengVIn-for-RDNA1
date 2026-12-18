@@ -2991,14 +2991,21 @@ fn use_graphics_mesh_fallback(
         link: objects::Link::default(),
         subgroups: vk.shader_object_subgroups(VK_SHADER_STAGE_COMPUTE_BIT, staged[ms_idx].2.wave64),
     };
+    let mut made_stages = Vec::new();
     let cs_arc = Arc::new(Ok(cs_words));
-    let (cs_obj, _) = objects::stage(
+    let (cs_obj, cs_made) = objects::stage(
         vk,
         &cs_input,
         &|key| vk.stored_object(key),
         &|sk| vk.stored_object_by_spirv(sk),
         &|| Arc::clone(&cs_arc),
     ).map_err(|why| tracing::warn!(%why, "mesh fallback compute stage object failed")).ok()?;
+    made_stages.push(MadeStage {
+        object: Arc::clone(&cs_obj),
+        made: cs_made,
+        took: std::time::Duration::ZERO,
+        program: 0,
+    });
 
     let vs_words = pengvin_shader::spirv::mesh_fallback::emit_mesh_fallback_vs(&layout);
     let mut vs_key_hasher = blake3::Hasher::new();
@@ -3018,13 +3025,19 @@ fn use_graphics_mesh_fallback(
         subgroups: vk.shader_object_subgroups(VK_SHADER_STAGE_VERTEX_BIT, false),
     };
     let vs_arc = Arc::new(Ok(vs_words));
-    let (vs_obj, _) = objects::stage(
+    let (vs_obj, vs_made) = objects::stage(
         vk,
         &vs_input,
         &|key| vk.stored_object(key),
         &|sk| vk.stored_object_by_spirv(sk),
         &|| Arc::clone(&vs_arc),
     ).map_err(|why| tracing::warn!(%why, "mesh fallback vertex stage object failed")).ok()?;
+    made_stages.push(MadeStage {
+        object: Arc::clone(&vs_obj),
+        made: vs_made,
+        took: std::time::Duration::ZERO,
+        program: 0,
+    });
 
     let mut gfx_objs = vec![vs_obj];
     if let Some(pi) = ps_idx {
@@ -3034,16 +3047,23 @@ fn use_graphics_mesh_fallback(
             link: objects::Link::default(),
             subgroups: vk.shader_object_subgroups(VK_SHADER_STAGE_FRAGMENT_BIT, staged[pi].2.wave64),
         };
-        let (ps_obj, _) = objects::stage(
+        let (ps_obj, ps_made) = objects::stage(
             vk,
             &ps_input,
             &|key| vk.stored_object(key),
             &|sk| vk.stored_object_by_spirv(sk),
             &|| translate_cached(&staged[pi].1, &staged[pi].2),
         ).map_err(|why| tracing::warn!(%why, "mesh fallback pixel stage object failed")).ok()?;
+        made_stages.push(MadeStage {
+            object: Arc::clone(&ps_obj),
+            made: ps_made,
+            took: std::time::Duration::ZERO,
+            program: 0,
+        });
         gfx_objs.push(ps_obj);
     }
 
+    keep_after_title(&made_stages);
     Bound::graphics(vk.stage_set(), gfx_objs)
         .map(|b| b.with_mesh_fallback(objects::MeshFallbackBound { compute: cs_obj, layout }))
         .inspect_err(|why| tracing::error!(%why, "mesh fallback graphics Bound failed"))
