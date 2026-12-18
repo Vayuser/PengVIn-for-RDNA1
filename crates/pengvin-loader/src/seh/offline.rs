@@ -75,6 +75,11 @@ impl Frames {
         pc >= self.base && pc - self.base < self.size
     }
 
+    pub fn instruction(&self, pc: u64) -> Option<&[u8]> {
+        let at = u32::try_from(pc.checked_sub(self.base)?).ok()?;
+        self.bytes(at, 15)
+    }
+
     fn entry(&self, pc: u64) -> Option<RuntimeFunction> {
         let rva = u32::try_from(pc.checked_sub(self.base)?).ok()?;
         let at = self.functions.partition_point(|function| function.begin <= rva).checked_sub(1)?;
