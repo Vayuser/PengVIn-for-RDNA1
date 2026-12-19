@@ -13,92 +13,25 @@
 
 ## Note
 
-Windows is not and will not be supported. Nvidia support will come later.
-
+This project is NOT fully complete and is in early alpha. Bugs and problems are to be expected. Windows is not and will not be supported. Nvidia support might come later.
 
 ## Requirements
 
 - Linux with an AVX2-capable CPU.
-- AMD, RDNA 2, 3 or 4. Currently mostly optimized for RDNA4.
-- Git, [Rustup](https://rustup.rs), a C compiler and glslang.
-- Radicle.
+- AMD RDNA 1. All RDNA 1 cards are supported (developed and tested on Navi 12 / Radeon Pro V540). RDNA 2, 3 and 4 are not supported.
+- Git, Rustup and a C compiler.
 
 ## Install
 
-PengVIn's releases are signed by its maintainer and shared over [Radicle](https://radicle.xyz). The installer and the launcher's updates fetch them from there, so you need Radicle even with a Git clone.
-
-Install Radicle:
-
 ```sh
-curl -sSf https://radicle.xyz/install | sh
-```
+git clone https://github.com/bobcatchris/PengVIn-for-RDNA1.git
+cd PengVIn-for-RDNA1
+cargo build --release -p pengvin
 
-In a new terminal, create your Radicle identity and start its node:
-
-```sh
-rad auth
-rad node start
-```
-
-Then install PengVIn. It builds from source, which takes a while, then opens; from then on it is in your application menu.
-
-```sh
-PATH="$HOME/.radicle/bin:$PATH" rad clone --scope followed --timeout 90s --signed-refs-feature-level parent rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b PengVIn &&
-  ./PengVIn/install.sh
+# Prebuilt binaries are attached to releases:
+# https://github.com/bobcatchris/PengVIn-for-RDNA1/releases
 ```
 
 ## Credits
 
-- 2SHY
-- AnitaNothahit
-- Arisechikun
-- Boobaloo
-- Cadyx
-- cbd
-- cerealfordinner
-- Class
-- ClosetPie
-- Communist Austin Ayers
-- d@wgson
-- Dazd
-- deadkid14
-- Dot
-- ę
-- eryk (larp)
-- Exo
-- FLOPPY
-- Florens
-- Freaknd
-- Fufunatorious
-- goldfishdev
-- Hellbound
-- HeroOfOlympus
-- Hufflez
-- igotinfected
-- Keldix
-- Kroete
-- ligmaballs
-- lobomfz
-- LOCKhart
-- luke was here :)
-- Noranumi
-- owlw
-- P@bc
-- post
-- Raptorbk45
-- Rollins
-- sandhu-s
-- Semog
-- SenNerd
-- Smimo
-- tav5c
-- umceko
-- v.v
-- Valak
-- VC12
-- volcie
-- zocram
-
-## Extra credits
-
-my beautiful wife
+PengVIn team
