@@ -20,7 +20,6 @@ This project is NOT fully complete and is in early alpha. Bugs and problems are 
 - Linux with an AVX2-capable CPU.
 - AMD RDNA 1, 2, 3 or 4. All RDNA 1 cards are supported (developed and tested on Navi 12 / Radeon Pro V540).
 - Git, Rustup and a C compiler.
-- [Radicle](https://radicle.xyz) with a local identity (`rad auth`) and a running node (`rad node start`).
 
 ## Install
 
