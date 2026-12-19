@@ -2707,7 +2707,7 @@ index dcc1717..30628c7 100644
     } else {
        const struct radv_physical_device *pdev = radv_device_physical(device);
        uint64_t alloc_size = align64(pAllocateInfo->allocationSize, 4096);
-@@ -275,6 +295,239 @@ radv_FreeMemory(VkDevice _device, VkDeviceMemory _mem, const VkAllocationCallbac
+@@ -275,6 +295,240 @@ radv_FreeMemory(VkDevice _device, VkDeviceMemory _mem, const VkAllocationCallbac
     radv_free_memory(device, pAllocator, mem);
  }
  
