@@ -18,7 +18,7 @@ This project is NOT fully complete and is in early alpha. Bugs and problems are 
 ## Requirements
 
 - Linux with an AVX2-capable CPU.
-- AMD RDNA 1. All RDNA 1 cards are supported (developed and tested on Navi 12 / Radeon Pro V540). RDNA 2, 3 and 4 are not supported.
+- AMD RDNA 1, 2, 3 or 4. Developed and tested on Navi 12 / Radeon Pro V540 (RDNA 1); RDNA 2, 3 and 4 are also supported.
 - Git, Rustup and a C compiler.
 
 ## Install
