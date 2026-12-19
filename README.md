@@ -25,8 +25,12 @@ This project is NOT fully complete and is in early alpha. Bugs and problems are 
 ## Install
 
 ```sh
-rad clone --scope followed --timeout 90s --signed-refs-feature-level parent rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b PengVIn &&
-  ./PengVIn/install.sh
+git clone https://github.com/bobcatchris/PengVIn-for-RDNA1.git
+cd PengVIn-for-RDNA1
+cargo build --release -p pengvin
+
+# Prebuilt binaries are attached to releases:
+# https://github.com/bobcatchris/PengVIn-for-RDNA1/releases
 ```
 
 ## Credits
