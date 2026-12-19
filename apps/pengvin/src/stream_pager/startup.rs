@@ -979,7 +979,30 @@ fn placed_by(map: *const u8, caller: usize) {
         unsafe { std::mem::transmute(runtime.addr(runtime.streamed.place.rva)) };
     stock(map);
     // SAFETY: the title's map, live until its caller clears it after this returns.
-    unsafe { super::ledger::placed(map, caller) };
+    let host_only = unsafe { super::ledger::placed(map, caller) };
+    for (at, len) in host_only {
+        give_host_only_ram(runtime, at, len);
+    }
+}
+
+/// A `host_only` placed chunk (texture dictionary; ray-tracing structures) is never copied into
+/// card memory: the card reads its bytes at window B from the title's RAM, the twin of window A.
+/// Every block the chunk touches that is bound to card memory gives its card memory back here, so
+/// window B shows the title's RAM there again.
+fn give_host_only_ram(runtime: &Runtime, at: usize, len: usize) {
+    const BLOCK: usize = super::backing::GRAIN;
+    let Some(w) = super::ledger::windows() else { return };
+    let (mut b, end) = (w.b_of(at), w.b_of(at).saturating_add(len));
+    let mut owner = super::held::hold(Holder::HostOnly, &runtime.owner);
+    let Some(owner) = owner.as_mut() else { return };
+    while b < end {
+        owner.pager.host_mut().give_window_b_ram(b);
+        let next = (b & !(BLOCK - 1)).saturating_add(BLOCK);
+        if next <= b {
+            break;
+        }
+        b = next;
+    }
 }
 
 /// In place of the place function's call by caller `I` of the place-count table.

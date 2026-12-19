@@ -12,7 +12,9 @@
 //!   the card memory under its window-B address when final: at placement, and for `map_data` and
 //!   `post_fixup` at their fix-up site's call on the placing thread (or the thread's next
 //!   placement, when the site was not reached). Writes the title makes after that reach the card
-//!   through [`super::vram::written`].
+//!   through [`super::vram::written`]. A `host_only` chunk (texture dictionary; ray-tracing
+//!   structures) is never copied: the card reads its window-B address from the title's RAM, so
+//!   the blocks it touches are given their RAM back at placement ([`placed`] returns them).
 //! - Drift (`dev.pager_drift = "all"`): each chunk's bytes are hashed by 4 KiB block when final and
 //!   again when released (`hash_drift`: what the title changed in between), and its card copy is
 //!   compared with window A at release (`vram_drift`: what the card did not see). Dev only: blake3
@@ -411,14 +413,15 @@ fn flush_held_here(site: usize) {
     }
 }
 
-/// The title placed the resource of `map`; `caller` indexes the caller table.
+/// The title placed the resource of `map`; `caller` indexes the caller table. Returns the placed
+/// ranges of `host_only` chunks, whose blocks must show the title's RAM at window B (no card copy).
 ///
 /// # Safety
 /// `map` is the title's live resource map, its chunks placed.
-pub(crate) unsafe fn placed(map: *const u8, caller: usize) {
+pub(crate) unsafe fn placed(map: *const u8, caller: usize) -> Vec<(usize, usize)> {
     let s = switches();
     if !s.vram {
-        return;
+        return Vec::new();
     }
     if HELD.with_borrow(|h| !h.is_empty()) {
         flush_held_here(2);
@@ -427,9 +430,10 @@ pub(crate) unsafe fn placed(map: *const u8, caller: usize) {
     // SAFETY: the caller's.
     let Some(ranges) = (unsafe { read_map(map) }) else {
         ledger(|l| l.tally.maps_unread += 1);
-        return;
+        return Vec::new();
     };
     let held = matches!(family, PlaceFamily::MapData | PlaceFamily::PostFixup);
+    let mut host_only = Vec::new();
     for range in ranges {
         let (at, len) = (range.start, range.len());
         let (stale, copy) = ledger(|l| {
@@ -442,8 +446,11 @@ pub(crate) unsafe fn placed(map: *const u8, caller: usize) {
             HELD.with_borrow_mut(|h| h.push((at, len)));
         } else if copy {
             super::vram::place(at, len, 0);
+        } else if family == PlaceFamily::HostOnly {
+            host_only.push((at, len));
         }
     }
+    host_only
 }
 
 /// A fix-up site's call was reached on this thread.

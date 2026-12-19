@@ -707,6 +707,18 @@ impl<V: Views> ProviderBacking<V> {
         true
     }
 
+    /// Gives the block holding window-B address `b` its RAM back if it is bound to card memory.
+    /// A `host_only` placed chunk gets no card copy: the card reads its bytes at window B from the
+    /// title's RAM (the twin of window A), so no block such a chunk touches stays bound.
+    pub(crate) fn give_window_b_ram(&mut self, b: usize) -> bool {
+        if !self.vram || b < self.card.start || b >= self.card.end {
+            return false;
+        }
+        let index = (b - self.card.start) / GRAIN;
+        let bound = self.blocks.get(&index).is_some_and(|block| block.vram);
+        bound && self.unbind_block(index)
+    }
+
     /// With card memory on, readies the made blocks of `blocks` for a commit of `kind`: a block
     /// holding live pages of the other memory refuses it (counted, logged); an idle one in card
     /// memory that RAM chunks now use is unbound. Blocks wanting card memory are bound after
@@ -2446,6 +2458,34 @@ mod tests {
         // Card memory is chosen before any block, and never for one shared window.
         assert!(!host.place_in_vram());
         assert!(!backing(A, WINDOW, Fake::default()).place_in_vram());
+    }
+
+    #[test]
+    fn vram_a_host_only_chunk_gives_its_block_its_ram_back() {
+        let mut host = vram_backing(Fake::default());
+        let b1 = B + GRAIN;
+        assert!(host.commit(block(1), PAGE, Kind::Gpu));
+        assert_eq!(host.views.vram_calls, [(true, b1)]);
+        assert!(host.blocks[&1].vram);
+        // A host_only placed chunk in window A inside the block: window B shows RAM again.
+        assert!(host.give_window_b_ram(b1 + PAGE));
+        assert!(!host.blocks[&1].vram);
+        assert_eq!(host.views.vram_calls.last(), Some(&(false, b1)));
+        assert_eq!(host.counts().vram_unbinds, 1);
+        // A block already in RAM, or outside the card window, is left alone.
+        assert!(!host.give_window_b_ram(b1));
+        assert!(!host.give_window_b_ram(B - GRAIN));
+        // While live pages remain, a later commit does not bind the block again...
+        assert!(host.commit(block(1) + PAGE, PAGE, Kind::Gpu));
+        assert!(!host.blocks[&1].vram);
+        assert_eq!(host.views.vram_calls.len(), 2);
+        assert_eq!(host.counts().vram_blocks, 0);
+        // ...and once it is empty again, a fresh commit binds it as before.
+        assert!(host.decommit(block(1), PAGE));
+        assert!(host.decommit(block(1) + PAGE, PAGE));
+        assert!(host.commit(block(1), PAGE, Kind::Gpu));
+        assert!(host.blocks[&1].vram);
+        assert_eq!(host.views.vram_calls.last(), Some(&(true, b1)));
     }
 
     #[test]

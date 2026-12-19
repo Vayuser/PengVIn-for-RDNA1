@@ -23,9 +23,11 @@ pub(super) enum Holder {
     Hide,
     /// The card-memory reclaimer's unbinds.
     Reclaim,
+    /// The unbind of a block a `host_only` placed chunk touches (placement hook).
+    HostOnly,
 }
 
-pub(super) const HOLDERS: usize = 12;
+pub(super) const HOLDERS: usize = 13;
 
 const NAMES: [&str; HOLDERS] = [
     "alloc",
@@ -40,6 +42,7 @@ const NAMES: [&str; HOLDERS] = [
     "stats",
     "hide",
     "reclaim",
+    "host_only",
 ];
 
 /// Calls, ns waiting for the title's lock, ns waiting for the owner's, ns held, longest hold (ns,
