@@ -19,13 +19,15 @@
 
 ## Benchmarks
 
-Baseline measured on an **AMD Radeon Pro V540** *(single Navi 12 die — identical silicon to V520 / BC-160)* at stock clocks (`1700 MHz` SCLK / `1200 MHz` HBM2), **1280×720 → 1920×1080 (Quality 67%)**, **Frame Generation OFF**, `mesh_stream` and `pager_vram` card placement enabled:
+Measured on an **AMD Radeon Pro V540** *(single Navi 12 die — identical silicon to V520 / BC-160)* on Linux (`performance` CPU governor, **1280×720 → 1920×1080 Quality 67%**, `mesh_stream` and `pager_vram` card placement enabled):
 
-| GPU | Settings | Performance | Stability |
+| Profile | Settings | Performance | Stability |
 | :--- | :--- | :---: | :---: |
-| **Radeon Pro V540 / V520 / BC-160** *(Navi 12, stock 1700 MHz)* | 1080p Quality (67%), FG Off | **~33 FPS** *(full tour; ~27 FPS heavy stress test)* | Zero GPU faults / resets |
+| **Navi 12 — Stock (`1700 MHz`)** | 1080p Quality (67%), Native (FG Off) | **32.4 FPS** | Zero GPU faults / resets |
+| **Navi 12 — Tuned (`1900 MHz`)** | 1080p Quality (67%), Native (FG Off) | **34.3 FPS** *(30.4 FPS full tour)* | Zero GPU faults / resets |
+| **Navi 12 — Tuned (`1900 MHz`)** | 1080p FSR 3.1.6 Quality + 2× FG | **61.7 FPS** *(55.7 FPS full tour; ~31 FPS base)* | Zero faults *(8 GB VRAM required)* |
 
-*Measured on Ubuntu 24.04.4 LTS, Linux `7.0.0`, Mesa `26.3.1` + `patches/mesa.patch` (patched RADV). Memory footprint: ~9.3 GiB system RAM (~2.3 GiB process + ~7.0 GiB GTT) and ~6.0–6.9 GiB VRAM.*
+*Tested on Ubuntu 24.04.4 LTS, Linux `7.0.0`, Mesa `26.3.1` + `patches/mesa.patch` (patched RADV), with `mclk 1200`. Native footprint: ~9.3 GiB system RAM (~2.3 GiB process + ~7.0 GiB GTT) and ~6.9 GiB VRAM (~7.8 GiB peak VRAM with 2× FG).*
 
 ---
 
@@ -100,7 +102,8 @@ cargo build --release -p pengvin
 
 * `pengvin setup mesa --dry-run` previews the Mesa build; the patched ICD installs to `~/.local/share/PengVIn/deps/mesa-inst/share/vulkan/icd.d/radeon_icd.x86_64.json` by default.
 * To force a specific ICD explicitly, export `VK_DRIVER_FILES=/path/to/radeon_icd.x86_64.json` or set `driver.vulkan` in config.
-* The verified Navi 12 baseline used `display.upscaler=title` (Quality 67%), Frame Generation off, `mesh_via_compute=true`, pager card placement on, and all eight `run.rdna1_*` flags set to `false`.
+* The verified Navi 12 baseline used the `performance` CPU governor, `display.upscaler=title` (Quality 67%), Frame Generation off, `mesh_via_compute=true`, pager card placement on, and all eight `run.rdna1_*` flags set to `false`.
+* **2× Frame Generation (8 GB GPUs):** Launch with `--set display.upscaler=fsr3 --set display.frame_generation=fsr` (or `fsr4`, which falls back to FSR 3.1.6 Quality on RDNA 1). Note that `display.upscaler=title` does not activate Frame Generation, and 2× FG uses ~7.8 GiB peak VRAM (keep FG off on 6 GB cards).
 
 ---
 
