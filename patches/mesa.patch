@@ -49,10 +49,10 @@ index aae6e0b..4b88954 100644
 +++ b/src/amd/common/ac_gpu_info.c
 @@ -245,6 +245,7 @@ ac_fill_compiler_info(struct radeon_info *info, const struct drm_amdgpu_info_dev
     struct ac_compiler_info *out = &info->compiler_info;
-
+ 
     out->gfx_level = info->gfx_level;
 +   out->is_navi3x = info->family == CHIP_NAVI31 || info->family == CHIP_NAVI32 || info->family == CHIP_NAVI33;
-
+ 
     if (info->gfx_level >= GFX10_3)
        out->max_waves_per_simd = 16;
 diff --git a/src/amd/common/ac_gpu_info.h b/src/amd/common/ac_gpu_info.h
@@ -62,12 +62,12 @@ index 04aa1ab..209453f 100644
 @@ -230,7 +230,8 @@ struct ac_compiler_info {
     uint32_t has_smem_with_null_prt_bug : 1;
     uint32_t has_desc_resource_level : 1;
-
+ 
 -   uint32_t reserved : 2;
 +   uint32_t is_navi3x : 1;
 +   uint32_t reserved : 1;
  };
-
+ 
  struct radeon_info {
 diff --git a/src/amd/common/nir/ac_nir.h b/src/amd/common/nir/ac_nir.h
 index 76d972e..74d8638 100644
@@ -75,11 +75,11 @@ index 76d972e..74d8638 100644
 +++ b/src/amd/common/nir/ac_nir.h
 @@ -521,7 +521,7 @@ bool
  ac_nir_assign_fs_input_locations(nir_shader *nir);
-
+ 
  bool
 -ac_nir_fixup_smem_loads_null_prt(nir_shader *shader, uint8_t address_prt_wa_control_bit);
 +ac_nir_fixup_smem_loads_null_prt(nir_shader *shader, uint8_t address_prt_wa_control_bit, bool fold_mask);
-
+ 
  bool
  ac_nir_lower_fs_input_loads(nir_shader *nir, const struct ac_shader_args *args);
 diff --git a/src/amd/common/nir/ac_nir_fixup_smem_loads_null_prt.c b/src/amd/common/nir/ac_nir_fixup_smem_loads_null_prt.c
@@ -203,7 +203,7 @@ index 1f57984..869059d 100644
  
 @@ -111,10 +97,11 @@ fixup_smem_loads_null_prt(nir_builder *b, nir_intrinsic_instr *intrin, void *dat
  }
-
+ 
  bool
 -ac_nir_fixup_smem_loads_null_prt(nir_shader *nir, uint8_t address_prt_wa_control_bit)
 +ac_nir_fixup_smem_loads_null_prt(nir_shader *nir, uint8_t address_prt_wa_control_bit, bool fold_mask)
@@ -212,7 +212,7 @@ index 1f57984..869059d 100644
        .control_bit = address_prt_wa_control_bit,
 +      .fold_mask = fold_mask,
     };
-
+ 
     return nir_shader_intrinsics_pass(nir, fixup_smem_loads_null_prt, nir_metadata_all, &s);
 diff --git a/src/amd/common/nir/ac_nir_lower_ngg_mesh.c b/src/amd/common/nir/ac_nir_lower_ngg_mesh.c
 index f71ace0..0b302c6 100644
@@ -224,12 +224,12 @@ index f71ace0..0b302c6 100644
     uint64_t per_primitive_outputs;
 +   uint64_t wide_half_outputs;
     unsigned vertices_per_prim;
-
+ 
     unsigned wave_size;
 @@ -359,6 +360,48 @@ ms_store_arrayed_output(nir_builder *b,
     }
  }
-
+ 
 +static uint64_t
 +ms_wide_half_outputs(nir_function_impl *impl, const lower_ngg_ms_state *s)
 +{
@@ -292,16 +292,16 @@ index f71ace0..0b302c6 100644
 -      !nir_src_is_divergent(&intrin->src[0]) && !nir_src_is_divergent(&intrin->src[1]);
 +      (s->ac->is_navi3x && nir_intrinsic_execution_scope(intrin) == SCOPE_WORKGROUP) ||
 +      (!nir_src_is_divergent(&intrin->src[0]) && !nir_src_is_divergent(&intrin->src[1]));
-
+ 
     /* If either the number of vertices or primitives is zero, set both of them to zero. */
     nir_def *num_vtx = nir_read_first_invocation(b, intrin->src[0].ssa);
 @@ -1453,6 +1500,7 @@ ac_nir_lower_ngg_mesh(nir_shader *shader, const ac_nir_lower_ngg_options *option
        ms_emit_legacy_workgroup_index(b, &state);
     ms_create_same_invocation_vars(b, &state);
-
+ 
 +   state.wide_half_outputs = ms_wide_half_outputs(impl, &state);
     lower_ms_intrinsics(shader, &state);
-
+ 
     emit_ms_finale(b, &state);
 diff --git a/src/amd/common/nir/ac_nir_lower_tex_coords.c b/src/amd/common/nir/ac_nir_lower_tex_coords.c
 index 67ba3a5..9b021e6 100644
@@ -347,6 +347,26 @@ index bdfa155..87a823e 100644
     /* lower remaining pseudo-instructions */
     if (instr->opcode == aco_opcode::p_constaddr_getpc) {
        ctx.constaddrs[instr->operands[0].constantValue()].getpc_end = out.size() + 1;
+diff --git a/src/amd/compiler/aco_insert_fp_mode.cpp b/src/amd/compiler/aco_insert_fp_mode.cpp
+index d0a6512..f847f61 100644
+--- a/src/amd/compiler/aco_insert_fp_mode.cpp
++++ b/src/amd/compiler/aco_insert_fp_mode.cpp
+@@ -418,6 +418,15 @@ emit_set_mode_block(fp_mode_ctx* ctx, Block* block)
+             instr->opcode = aco_opcode::v_fma_mixlo_f16;
+          else
+             instr->opcode = aco_opcode::v_fma_mixhi_f16;
++      } else if (instr->opcode == aco_opcode::p_v_add_f32_rtz ||
++                 instr->opcode == aco_opcode::p_v_mul_f32_rtz) {
++         instr_state.require(mode_round32, fp_round_tz);
++         instr_state.require(mode_denorm32, default_state.fields[mode_denorm32]);
++
++         if (instr->opcode == aco_opcode::p_v_add_f32_rtz)
++            instr->opcode = aco_opcode::v_add_f32;
++         else
++            instr->opcode = aco_opcode::v_mul_f32;
+       } else if (instr->opcode == aco_opcode::p_v_add_f64_rtne ||
+                  instr->opcode == aco_opcode::p_v_fract_f64_rtne) {
+          instr_state.require(mode_round16_64, fp_round_ne);
 diff --git a/src/amd/compiler/aco_insert_waitcnt.cpp b/src/amd/compiler/aco_insert_waitcnt.cpp
 index 1439b78..1ad29ca 100644
 --- a/src/amd/compiler/aco_insert_waitcnt.cpp
@@ -367,27 +387,27 @@ index e6dae47..a01fc06 100644
 --- a/src/amd/compiler/aco_interface.cpp
 +++ b/src/amd/compiler/aco_interface.cpp
 @@ -60,7 +60,7 @@ get_disasm_string(Program* program, enum radeon_family family, std::vector<uint3
-
+ 
  static std::string
  aco_postprocess_shader(const struct aco_compiler_options* options,
 -                       std::unique_ptr<Program>& program)
 +                       std::unique_ptr<Program>& program, bool* tried_lds = nullptr)
  {
     std::string llvm_ir;
-
+ 
 @@ -101,7 +101,7 @@ aco_postprocess_shader(const struct aco_compiler_options* options,
     live_var_analysis(program.get());
     if (program->collect_statistics)
        collect_presched_stats(program.get());
 -   spill(program.get());
 +   spill(program.get(), tried_lds);
-
+ 
     if (options->record_ir) {
        char* data = NULL;
 @@ -180,6 +180,25 @@ aco_postprocess_shader(const struct aco_compiler_options* options,
     return llvm_ir;
  }
-
+ 
 +static unsigned
 +allocated_waves(Program* program)
 +{
@@ -413,7 +433,7 @@ index e6dae47..a01fc06 100644
 @@ -250,22 +269,38 @@ aco_compile_shader(const struct aco_compiler_options* options, const struct aco_
  {
     init();
-
+ 
 -   ac_shader_config config = {0};
 -   std::unique_ptr<Program> program{new Program};
 -
@@ -450,7 +470,7 @@ index e6dae47..a01fc06 100644
 +          cycles_per_wave(candidate.program.get()) + rounding_margin >= cycles_per_wave(original.program.get()))
 +         selected = &original;
 +   }
-
+ 
     /* OpenGL combine multi shader parts into one continous code block,
      * so only last part need the s_endpgm instruction.
      */
@@ -458,7 +478,7 @@ index e6dae47..a01fc06 100644
 -   finish_program(program.get(), append_endpgm, llvm_ir, options, build_binary, binary);
 +   finish_program(selected->program.get(), append_endpgm, selected->ir, options, build_binary, binary);
  }
-
+ 
  void
 diff --git a/src/amd/compiler/aco_ir.h b/src/amd/compiler/aco_ir.h
 index 53f4ad5..5cb28e2 100644
@@ -473,6 +493,19 @@ index 53f4ad5..5cb28e2 100644
  void insert_waitcnt(Program* program);
  void insert_delay_alu(Program* program);
  void combine_delay_alu(Program* program);
+diff --git a/src/amd/compiler/aco_opcodes.py b/src/amd/compiler/aco_opcodes.py
+index e8ac5c3..7f17849 100644
+--- a/src/amd/compiler/aco_opcodes.py
++++ b/src/amd/compiler/aco_opcodes.py
+@@ -942,6 +942,8 @@ VOP2 = {
+    ("v_fmac_legacy_f32",   dst(F32),      src(F32, F32, F32), op(gfx10=0x06, gfx12=-1)), #GFX10.3+, v_fmac_dx9_zero_f32 in GFX11
+    ("v_mul_legacy_f32",    dst(F32),      src(F32, F32), op(0x07, gfx8=0x04, gfx10=0x07)), #v_mul_dx9_zero_f32 in GFX11
+    ("v_mul_f32",           dst(F32),      src(F32, F32), op(0x08, gfx8=0x05, gfx10=0x08)),
++   ("p_v_add_f32_rtz",     dst(F32),      src(F32, F32), op(-1)), # v_add_f32 rounded toward zero
++   ("p_v_mul_f32_rtz",     dst(F32),      src(F32, F32), op(-1)), # v_mul_f32 rounded toward zero
+    ("v_mul_i32_i24",       dst(U32),      src(U32, U32), op(0x09, gfx8=0x06, gfx10=0x09)),
+    ("v_mul_hi_i32_i24",    dst(U32),      src(U32, U32), op(0x0a, gfx8=0x07, gfx10=0x0a)),
+    ("v_mul_u32_u24",       dst(U32),      src(U32, U32), op(0x0b, gfx8=0x08, gfx10=0x0b)),
 diff --git a/src/amd/compiler/aco_optimizer.cpp b/src/amd/compiler/aco_optimizer.cpp
 index 3ca5f0d..a25d464 100644
 --- a/src/amd/compiler/aco_optimizer.cpp
@@ -571,7 +604,7 @@ index b6e2e7f..466fadc 100644
 @@ -1935,6 +1937,17 @@ get_reg(ra_ctx& ctx, const RegisterFile& reg_file, Temp temp,
           return *res;
     }
-
+ 
 +   if (ctx.program->gfx_level == GFX12 && operand_index == -1 &&
 +       temp.type() == RegType::sgpr && temp.size() <= 2 && instr->isSALU()) {
 +      bool vector_src = ctx.assignments[temp.id()].valu_read;
@@ -593,11 +626,11 @@ index b6e2e7f..466fadc 100644
 +            if (op.isTemp() && op.isOfType(RegType::sgpr) && instr->isVALU())
 +               ctx.assignments[op.tempId()].valu_read = true;
           }
-
+ 
           auto tied_defs = get_tied_defs(instr.get());
 @@ -3987,6 +4002,12 @@ register_allocation(Program* program, ra_test_policy policy)
           optimize_encoding(ctx, register_file, instr);
-
+ 
           assign_weights(ctx, instr);
 +         if (program->gfx_level == GFX12 && instr->isVALU()) {
 +            for (const Operand& op : instr->operands) {
@@ -605,7 +638,7 @@ index b6e2e7f..466fadc 100644
 +                  ctx.valu_pairs.set(op.physReg().reg() / 2);
 +            }
 +         }
-
+ 
           auto tied_defs = get_tied_defs(instr.get());
           handle_operands_tied_to_definitions(ctx, parallelcopy, instr, register_file, tied_defs);
 diff --git a/src/amd/compiler/aco_spill.cpp b/src/amd/compiler/aco_spill.cpp
@@ -614,7 +647,7 @@ index 21afe26..2ec248a 100644
 +++ b/src/amd/compiler/aco_spill.cpp
 @@ -43,9 +43,7 @@ template <> struct hash<aco::Temp> {
   */
-
+ 
  namespace aco {
 -
  namespace {
@@ -625,7 +658,7 @@ index 21afe26..2ec248a 100644
 @@ -56,9 +54,15 @@ struct loop_info {
     IDSet live_in;
  };
-
+ 
 +struct use_site {
 +   uint32_t remaining;
 +   uint32_t next;
@@ -637,10 +670,10 @@ index 21afe26..2ec248a 100644
 +   uint32_t next = 0;
     float score() { return static_cast<float>(last_use) / static_cast<float>(num_uses); }
  };
-
+ 
 @@ -75,6 +79,8 @@ struct spill_ctx {
     std::vector<loop_info> loop;
-
+ 
     std::vector<use_info> ssa_infos;
 +   std::vector<use_site> sgpr_uses;
 +   uint32_t remaining = 0;
@@ -648,13 +681,13 @@ index 21afe26..2ec248a 100644
     std::vector<std::vector<uint32_t>> affinities;
     std::vector<bool> is_reloaded;
 @@ -93,16 +99,22 @@ struct spill_ctx {
-
+ 
     unsigned max_lds_spill_slots;
     Temp lds_m0_zero;
 +   bool remat_vgpr_only;
 +   bool lds_vgpr_only;
 +   unsigned lds_vgpr_budget_used;
-
+ 
     spill_ctx(const RegisterDemand target_pressure_, Program* program_, unsigned extra_vgprs_,
 -             unsigned max_lds_spill_slots_)
 +             unsigned max_lds_spill_slots_, bool remat_vgpr_only_ = false,
@@ -670,10 +703,10 @@ index 21afe26..2ec248a 100644
 +         remat_vgpr_only(remat_vgpr_only_), lds_vgpr_only(lds_vgpr_only_),
 +         lds_vgpr_budget_used(0)
     {}
-
+ 
     void add_affinity(uint32_t first, uint32_t second)
 @@ -137,6 +149,14 @@ struct spill_ctx {
-
+ 
     uint32_t add_to_spills(Temp to_spill, aco::unordered_map<Temp, uint32_t>& spills)
     {
 +      if (lds_vgpr_only && to_spill.type() == RegType::vgpr) {
@@ -690,7 +723,7 @@ index 21afe26..2ec248a 100644
 @@ -166,10 +186,22 @@ struct spill_ctx {
        return next_spill_id++;
     }
-
+ 
 +   float score(Temp var)
 +   {
 +      use_info& info = ssa_infos[var.id()];
@@ -709,7 +742,7 @@ index 21afe26..2ec248a 100644
 -      return {-wasted, ssa_infos[var.id()].score()};
 +      return {-wasted, score(var)};
     }
-
+ 
     uint32_t next_spill_id = 0;
 @@ -182,16 +214,30 @@ struct spill_ctx {
   * Phi definitions are added to live-ins.
@@ -752,11 +785,11 @@ index 21afe26..2ec248a 100644
 -      instruction_idx += block.instructions.size();
     }
  }
-
+ 
 @@ -245,14 +289,86 @@ should_rematerialize(aco_ptr<Instruction>& instr)
     return true;
  }
-
+ 
 +bool
 +cheap_valu(Instruction* instr)
 +{
@@ -844,7 +877,7 @@ index 21afe26..2ec248a 100644
               "unsupported");
 @@ -265,11 +381,12 @@ do_reload(spill_ctx& ctx, Temp tmp, Temp new_name, uint32_t spill_id)
           res->salu().imm = instr->salu().imm;
-
+ 
        for (unsigned i = 0; i < instr->operands.size(); i++) {
 -         res->operands[i] = instr->operands[i];
           if (instr->operands[i].isTemp()) {
@@ -969,7 +1002,7 @@ index 21afe26..2ec248a 100644
 +   }
 +   return true;
 +}
-
+ 
  bool
  is_spillable(spill_ctx& ctx, Temp var)
 @@ -376,6 +575,10 @@ init_live_in_vars(spill_ctx& ctx, Block* block, unsigned block_idx)
@@ -986,7 +1019,7 @@ index 21afe26..2ec248a 100644
 @@ -385,7 +588,14 @@ init_live_in_vars(spill_ctx& ctx, Block* block, unsigned block_idx)
                  !is_spillable(ctx, var))
                 continue;
-
+ 
 -            unsigned can_remat = ctx.remat.count(var);
 +            auto rm_it = ctx.remat.find(var);
 +            if (ctx.remat_vgpr_only && rm_it == ctx.remat.end())
@@ -1002,7 +1035,7 @@ index 21afe26..2ec248a 100644
 @@ -394,7 +604,7 @@ init_live_in_vars(spill_ctx& ctx, Block* block, unsigned block_idx)
              }
           }
-
+ 
 -         if (score.second == 0.0) {
 +         if (to_spill == Temp() || score.second == 0.0) {
              spills_needed[type] = 0;
@@ -1010,24 +1043,24 @@ index 21afe26..2ec248a 100644
           }
 @@ -410,7 +620,7 @@ init_live_in_vars(spill_ctx& ctx, Block* block, unsigned block_idx)
        ctx.loop.emplace_back(std::move(info));
-
+ 
        /* shortcut */
 -      if (!loop_demand.exceeds(ctx.target_pressure))
 +      if (ctx.remat_vgpr_only || ctx.lds_vgpr_only || !loop_demand.exceeds(ctx.target_pressure))
           return spilled_registers;
-
+ 
        /* if reg pressure is too high at beginning of loop, add variables with furthest use */
 @@ -538,7 +748,7 @@ init_live_in_vars(spill_ctx& ctx, Block* block, unsigned block_idx)
           is_all_undef = false;
        }
-
+ 
 -      if (is_all_spilled && !is_all_undef) {
 +      if (!ctx.remat_vgpr_only && !ctx.lds_vgpr_only && is_all_spilled && !is_all_undef) {
           /* The phi is spilled at all predecessors. Keep it spilled. */
           ctx.add_to_spills(phi->definitions[0].getTemp(), ctx.spills_entry[block_idx]);
           spilled_registers += phi->definitions[0].getTemp();
 @@ -555,15 +765,33 @@ init_live_in_vars(spill_ctx& ctx, Block* block, unsigned block_idx)
-
+ 
     RegisterDemand spills_needed = reg_pressure - ctx.target_pressure;
     while (!spills_needed.empty()) {
 -      assert(!partial_spills.empty());
@@ -1043,7 +1076,7 @@ index 21afe26..2ec248a 100644
        bool is_partial_spill = false;
        std::pair<int, float> score{INT_MIN, 0.0};
 -      RegType type = get_spill_regtype(spills_needed);
-
+ 
        while (it != partial_spills.end()) {
           assert(!ctx.spills_entry[block_idx].count(it->first));
 +         if (ctx.remat_vgpr_only && !ctx.remat.count(it->first)) {
@@ -1059,7 +1092,7 @@ index 21afe26..2ec248a 100644
 +               continue;
 +            }
 +         }
-
+ 
           std::pair<int, float> var_score = ctx.get_score(it->first, spills_needed);
           if (it->first.type() == type && is_spillable(ctx, it->first) &&
 @@ -575,6 +803,10 @@ init_live_in_vars(spill_ctx& ctx, Block* block, unsigned block_idx)
@@ -1075,31 +1108,31 @@ index 21afe26..2ec248a 100644
        partial_spills.erase(to_spill);
 @@ -919,6 +1151,7 @@ process_block(spill_ctx& ctx, unsigned block_idx, Block* block, RegisterDemand s
     std::vector<Temp> call_spills;
-
+ 
     while (idx < block->instructions.size()) {
 +      --ctx.remaining;
        aco_ptr<Instruction>& instr = block->instructions[idx];
-
+ 
        /* Spilling is handled as part of phis (they should always have the same or higher register
 @@ -1000,6 +1233,8 @@ process_block(spill_ctx& ctx, unsigned block_idx, Block* block, RegisterDemand s
              unsigned avoid_respill = 0;
-
+ 
              RegType type = get_spill_regtype(spills_needed);
 +            if ((ctx.remat_vgpr_only || ctx.lds_vgpr_only) && type != RegType::vgpr)
 +               break;
-
+ 
              for (unsigned t : ctx.program->live.live_in[block_idx]) {
                 RegClass rc = ctx.program->temp_rc[t];
 @@ -1009,12 +1244,16 @@ process_block(spill_ctx& ctx, unsigned block_idx, Block* block, RegisterDemand s
                    continue;
-
+ 
                 unsigned can_rematerialize = ctx.remat.count(var);
 +               if (ctx.remat_vgpr_only && !can_rematerialize)
 +                  continue;
                 unsigned loop_variable = block->loop_nest_depth && ctx.loop.back().spills.count(var);
                 if (avoid_respill > loop_variable || do_rematerialize > can_rematerialize)
                    continue;
-
+ 
 +               float var_score = ctx.score(var);
 +
                 if (can_rematerialize > do_rematerialize || loop_variable > avoid_respill ||
@@ -1110,13 +1143,13 @@ index 21afe26..2ec248a 100644
                    bool can_spill = true;
 @@ -1060,9 +1299,13 @@ process_block(spill_ctx& ctx, unsigned block_idx, Block* block, RegisterDemand s
                       continue;
-
+ 
                    bool is_spilled_operand = is_operand && reloads.count(var);
 +                  if (ctx.lds_vgpr_only && !can_rematerialize && !loop_variable &&
 +                      !is_spilled_operand &&
 +                      (rc != v1 || ctx.lds_vgpr_budget_used >= ctx.max_lds_spill_slots))
 +                     continue;
-
+ 
                    to_spill = var;
 -                  score = ctx.ssa_infos[t].score();
 +                  score = var_score;
@@ -1130,7 +1163,7 @@ index 21afe26..2ec248a 100644
 +            if ((ctx.remat_vgpr_only || ctx.lds_vgpr_only) && to_spill == Temp())
 +               break;
              assert(to_spill != Temp());
-
+ 
              if (spill_is_operand) {
 @@ -1395,7 +1640,9 @@ spill_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& inst
        for (unsigned i = 0; i < temp.size(); i++) {
@@ -1180,22 +1213,22 @@ index 21afe26..2ec248a 100644
 @@ -1547,13 +1799,18 @@ assign_spill_slots_helper(spill_ctx& ctx, RegType type, std::vector<bool>& is_as
        if (ctx.interferences[vec[0]].first.type() != type)
           continue;
-
+ 
 +      bool any_reloaded = false;
        for (unsigned id : vec) {
           if (!ctx.is_reloaded[id])
              continue;
-
+ 
 +         any_reloaded = true;
           add_interferences(ctx, is_assigned, slots, slots_used, id);
        }
-
+ 
 +      if ((ctx.remat_vgpr_only || ctx.lds_vgpr_only) && !any_reloaded)
 +         continue;
 +
        unsigned slot = find_available_slot(
           slots_used, ctx.wave_size, ctx.interferences[vec[0]].first.size(), type == RegType::sgpr);
-
+ 
 @@ -1665,7 +1922,6 @@ assign_spill_slots(spill_ctx& ctx, unsigned spills_to_vgpr)
     /* replace pseudo instructions with actual hardware instructions */
     unsigned last_top_level_block_idx = 0;
@@ -1215,7 +1248,7 @@ index 21afe26..2ec248a 100644
 @@ -1812,10 +2067,67 @@ assign_spill_slots(spill_ctx& ctx, unsigned spills_to_vgpr)
     ctx.program->config->scratch_bytes_per_wave += scratch_slots_used * 4 * ctx.program->wave_size;
  }
-
+ 
 +void
 +improve_occupancy(Program* program, RegisterDemand limit, bool* tried_lds)
 +{
@@ -1274,7 +1307,7 @@ index 21afe26..2ec248a 100644
 +}
 +
  } /* end namespace */
-
+ 
  void
 -spill(Program* program)
 +spill(Program* program, bool* tried_lds)
@@ -1284,24 +1317,24 @@ index 21afe26..2ec248a 100644
 @@ -1871,9 +2183,10 @@ spill(Program* program)
        }
     }
-
+ 
 -   /* no spilling when register pressure is low enough */
 -   if (program->num_waves > 0)
 +   if (program->num_waves > 0) {
 +      improve_occupancy(program, limit, tried_lds);
        return;
 +   }
-
+ 
     /* lower to CSSA before spilling to ensure correctness w.r.t. phis */
     lower_to_cssa(program);
 @@ -1938,7 +2251,7 @@ spill(Program* program)
-
+ 
     /* initialize ctx */
     spill_ctx ctx(target, program, extra_vgprs, max_lds_spill_slots);
 -   gather_ssa_use_info(ctx);
 +   gather_ssa_use_info(ctx, (program->gfx_level == GFX10_3 || program->gfx_level == GFX11 || program->gfx_level == GFX12) && sgpr_spills);
     get_rematerialize_info(ctx);
-
+ 
     /* create spills and reloads */
 diff --git a/src/amd/compiler/instruction_selection/aco_isel_setup.cpp b/src/amd/compiler/instruction_selection/aco_isel_setup.cpp
 index a55dad3..b672223 100644
@@ -1750,12 +1783,12 @@ index 6fd56da..ebc31aa 100644
 +++ b/src/amd/vulkan/bvh/bvh_defines.h
 @@ -267,7 +267,8 @@ struct copy_args {
  };
-
+ 
  #define RADV_ENCODE_BUILD_FLAGS                                                                                        \
 -   (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | VK_BUILD_FLAG_HAS_QUADS | RADV_BUILD_FLAG_USE_BOX16 | RADV_BUILD_FLAG_NO_INFS)
 +   (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | VK_BUILD_FLAG_HAS_QUADS | RADV_BUILD_FLAG_USE_BOX16 | RADV_BUILD_FLAG_NO_INFS | \
 +    VK_BUILD_FLAG_DIRECT_LEAVES)
-
+ 
  struct encode_args {
     VOID_REF intermediate_bvh;
 diff --git a/src/amd/vulkan/bvh/encode.comp b/src/amd/vulkan/bvh/encode.comp
@@ -1764,7 +1797,7 @@ index ce7ab93..78c5694 100644
 +++ b/src/amd/vulkan/bvh/encode.comp
 @@ -50,7 +50,7 @@ radv_aabb_f16_to_f32(radv_aabb16 aabb16)
  }
-
+ 
  void
 -main()
 +encode_nodes()
@@ -1772,7 +1805,7 @@ index ce7ab93..78c5694 100644
     /* Encode leaf nodes. */
     uint32_t dst_leaf_offset =
 @@ -58,7 +58,10 @@ main()
-
+ 
     uint32_t ir_leaf_node_size = vk_ir_node_size(args.geometry_type);
     uint32_t output_leaf_node_size;
 -   if (gl_GlobalInvocationID.x < args.leaf_node_count) {
@@ -1786,7 +1819,7 @@ index ce7ab93..78c5694 100644
 @@ -207,10 +210,10 @@ main()
              uint32_t child_index = offset / ir_leaf_node_size;
              uint32_t dst_offset = dst_leaf_offset + child_index * output_leaf_node_size;
-
+ 
 -            if (type == vk_ir_node_instance) {
 +            if (type == vk_ir_node_instance && (BUILD_FLAGS & VK_BUILD_FLAG_DIRECT_LEAVES) == 0) {
                 vk_ir_instance_node src_node =
@@ -1821,7 +1854,7 @@ index b1f1943..89ad32f 100644
 --- a/src/amd/vulkan/bvh/encode.h
 +++ b/src/amd/vulkan/bvh/encode.h
 @@ -24,7 +24,14 @@ radv_encode_aabb_gfx10_3(VOID_REF dst_addr, vk_ir_aabb_node src)
-
+ 
  #if ((VK_USED_BUILD_FLAGS & VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS) != 0)
  void
 -radv_encode_instance_gfx10_3(VOID_REF dst_addr, vk_ir_instance_node src)
@@ -1835,26 +1868,26 @@ index b1f1943..89ad32f 100644
 +radv_encode_instance_gfx10_3(VOID_REF dst_addr, vk_ir_instance_node src, bool invert_matrix)
  {
     REF(radv_bvh_instance_node) dst = REF(radv_bvh_instance_node)(dst_addr);
-
+ 
 @@ -38,8 +45,8 @@ radv_encode_instance_gfx10_3(VOID_REF dst_addr, vk_ir_instance_node src)
     DEREF(dst).bvh_offset = blas_header.bvh_offset;
-
+ 
     mat4 transform = mat4(src.otw_matrix);
 -   mat4 inv_transform = transpose(inverse(transpose(transform)));
 -   DEREF(dst).wto_matrix = mat3x4(inv_transform);
 +   if (invert_matrix)
 +      radv_encode_inverse(dst, transform);
     DEREF(dst).otw_matrix = mat3x4(transform);
-
+ 
     DEREF(dst).custom_instance_and_mask = src.custom_instance_and_mask;
 diff --git a/src/amd/vulkan/bvh/leaf.comp b/src/amd/vulkan/bvh/leaf.comp
 index 17b2c1d..71c698d 100644
 --- a/src/amd/vulkan/bvh/leaf.comp
 +++ b/src/amd/vulkan/bvh/leaf.comp
 @@ -84,4 +84,25 @@ calculate_fine_instance_node_bounds(VOID_REF bvh, mat3x4 transform)
-
+ 
  #define CALCULATE_FINE_INSTANCE_NODE_BOUNDS calculate_fine_instance_node_bounds
-
+ 
 +#include "encode.h"
 +
 +void
@@ -2090,6 +2123,33 @@ index 5053bf4..4331b20 100644
     VkImageLayout src_image_layout = pResolveImageInfo->srcImageLayout;
     VkImageLayout dst_image_layout = pResolveImageInfo->dstImageLayout;
  
+diff --git a/src/amd/vulkan/nir/radv_nir.h b/src/amd/vulkan/nir/radv_nir.h
+index b46406a..d510f30 100644
+--- a/src/amd/vulkan/nir/radv_nir.h
++++ b/src/amd/vulkan/nir/radv_nir.h
+@@ -53,7 +53,7 @@ bool radv_nir_lower_fs_intrinsics(nir_shader *nir, const struct radv_shader_stag
+ bool radv_nir_lower_fs_input_attachment(nir_shader *nir);
+ 
+ bool radv_nir_lower_fs_barycentric(nir_shader *shader, const struct radv_graphics_state_key *gfx_state,
+-                                   unsigned num_raster_vertices_per_prim);
++                                   unsigned num_raster_vertices_per_prim, enum amd_gfx_level gfx_level);
+ 
+ bool radv_nir_lower_intrinsics_early(nir_shader *nir, bool lower_view_index_to_zero);
+ 
+diff --git a/src/amd/vulkan/nir/radv_nir_lower_abi.c b/src/amd/vulkan/nir/radv_nir_lower_abi.c
+index 8ac5bdb..cef7296 100644
+--- a/src/amd/vulkan/nir/radv_nir_lower_abi.c
++++ b/src/amd/vulkan/nir/radv_nir_lower_abi.c
+@@ -430,7 +430,8 @@ lower_abi_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
+       replacement = nir_imm_int(b, 0);
+       break;
+    case nir_intrinsic_load_provoking_vtx_amd:
+-      replacement = ac_nir_load_arg(b, &s->args->ac, s->args->ac.load_provoking_vtx);
++      replacement = s->gfx_level >= GFX10_3 ? ac_nir_load_arg(b, &s->args->ac, s->args->ac.load_provoking_vtx)
++                                           : nir_imm_int(b, 0);
+       break;
+    case nir_intrinsic_load_rasterization_primitive_amd:
+       /* Load the primitive topology from an user SGPR when it's unknown at compile time (GPL). */
 diff --git a/src/amd/vulkan/nir/radv_nir_lower_descriptors.c b/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
 index 163399e..2444595 100644
 --- a/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
@@ -2178,6 +2238,67 @@ index 163399e..2444595 100644
     }
  
     if (sampler_deref_instr || sampler_heap_offset) {
+diff --git a/src/amd/vulkan/nir/radv_nir_lower_fs_barycentric.c b/src/amd/vulkan/nir/radv_nir_lower_fs_barycentric.c
+index 93e49da..51ac811 100644
+--- a/src/amd/vulkan/nir/radv_nir_lower_fs_barycentric.c
++++ b/src/amd/vulkan/nir/radv_nir_lower_fs_barycentric.c
+@@ -16,6 +16,7 @@ typedef struct {
+    bool dynamic_rasterization_samples;
+    unsigned num_rasterization_samples;
+    unsigned num_raster_vertices_per_prim;
++   bool native_vertex_order;
+ } lower_fs_barycentric_state;
+ 
+ static nir_def *
+@@ -141,11 +142,14 @@ lower_line(nir_builder *b, nir_def *p1, nir_def *p2)
+ }
+ 
+ static nir_def *
+-lower_triangle(nir_builder *b, nir_def *p1, nir_def *p2)
++lower_triangle(nir_builder *b, nir_def *p1, nir_def *p2, bool native_vertex_order)
+ {
+    nir_def *v0_bary[3], *v1_bary[3], *v2_bary[3];
+    nir_def *coords[3];
+ 
++   if (native_vertex_order)
++      return nir_vec3(b, nir_fsub(b, nir_fsub_imm(b, 1.0f, p2), p1), p1, p2);
++
+    /* Compute the provoking vertex ID:
+     *
+     * quad_id = thread_id >> 2
+@@ -218,7 +222,7 @@ lower_load_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intrin, void *
+          }
+          nir_push_else(b, if_line);
+          {
+-            res_triangle = lower_triangle(b, p1, p2);
++            res_triangle = lower_triangle(b, p1, p2, state->native_vertex_order);
+          }
+          nir_pop_if(b, if_line);
+ 
+@@ -239,7 +243,7 @@ lower_load_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intrin, void *
+             new_dest = lower_line(b, p1, p2);
+          } else {
+             assert(state->num_raster_vertices_per_prim == 3);
+-            new_dest = lower_triangle(b, p1, p2);
++            new_dest = lower_triangle(b, p1, p2, state->native_vertex_order);
+          }
+       }
+    }
+@@ -251,12 +255,13 @@ lower_load_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intrin, void *
+ 
+ bool
+ radv_nir_lower_fs_barycentric(nir_shader *shader, const struct radv_graphics_state_key *gfx_state,
+-                              unsigned num_raster_vertices_per_prim)
++                              unsigned num_raster_vertices_per_prim, enum amd_gfx_level gfx_level)
+ {
+    lower_fs_barycentric_state state = {
+       .dynamic_rasterization_samples = gfx_state->dynamic_rasterization_samples,
+       .num_rasterization_samples = gfx_state->ms.rasterization_samples,
+       .num_raster_vertices_per_prim = num_raster_vertices_per_prim,
++      .native_vertex_order = gfx_level < GFX10_3,
+    };
+ 
+    return nir_shader_intrinsics_pass(shader, lower_load_barycentric_coord, nir_metadata_none, &state);
 diff --git a/src/amd/vulkan/nir/radv_nir_lower_ray_queries.c b/src/amd/vulkan/nir/radv_nir_lower_ray_queries.c
 index e95bf50..488cb71 100644
 --- a/src/amd/vulkan/nir/radv_nir_lower_ray_queries.c
@@ -2663,7 +2784,7 @@ index aa8c0d3..38e57f0 100644
 --- a/src/amd/vulkan/radv_acceleration_structure.c
 +++ b/src/amd/vulkan/radv_acceleration_structure.c
 @@ -317,6 +317,15 @@ radv_get_build_config(VkDevice _device, struct vk_acceleration_structure_build_s
-
+ 
     if (state->build_info->geometryCount == 1)
        state->config.build_flags |= RADV_BUILD_FLAG_UPDATE_SINGLE_GEOMETRY;
 +
@@ -2676,7 +2797,7 @@ index aa8c0d3..38e57f0 100644
 +      state->config.build_flags |= VK_BUILD_FLAG_DIRECT_LEAVES;
 +   }
  }
-
+ 
  static void
 @@ -1210,6 +1219,7 @@ radv_CmdBuildAccelerationStructuresKHR(VkCommandBuffer commandBuffer, uint32_t i
                                         const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos)
@@ -2734,7 +2855,7 @@ index 06dcc25..1c4ebb7 100644
  
        radv_rmv_log_buffer_bind(device, pBindInfos[i].buffer);
 diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
-index 6abb751..6a9a689 100644
+index 6abb751..ade9309 100644
 --- a/src/amd/vulkan/radv_cmd_buffer.c
 +++ b/src/amd/vulkan/radv_cmd_buffer.c
 @@ -9,6 +9,7 @@
@@ -4022,7 +4143,7 @@ index 5d2ebc6..8609e3e 100644
     struct radv_descriptor_state descriptors[MAX_BIND_POINTS];
  
 @@ -782,7 +796,10 @@ uint32_t radv_init_fmask(struct radv_cmd_buffer *cmd_buffer, struct radv_image *
-
+ 
  uint32_t radv_init_display_dcc(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, uint32_t value);
  
 +VKAPI_ATTR VkBool32 VKAPI_CALL radv_CmdBufferScopePENGVIN(VkCommandBuffer commandBuffer, const VkMemoryBarrier2 *barrier);
@@ -4043,6 +4164,18 @@ index 5d2ebc6..8609e3e 100644
  struct radv_vbo_info {
     uint64_t va;
  
+diff --git a/src/amd/vulkan/radv_cp_dma.c b/src/amd/vulkan/radv_cp_dma.c
+index 67ee7a2..5b7d19e 100644
+--- a/src/amd/vulkan/radv_cp_dma.c
++++ b/src/amd/vulkan/radv_cp_dma.c
+@@ -57,6 +57,7 @@ radv_emit_cp_dma(struct radv_cmd_buffer *cmd_buffer, uint64_t dst_va, uint64_t s
+ 
+    assert(size <= cp_dma_max_byte_count(pdev));
+ 
++   cmd_buffer->edge.dma = true;
+    radeon_check_space(device->ws, cs->b, 9);
+    if (pdev->info.gfx_level >= GFX9)
+       command |= S_506_BYTE_COUNT(size);
 diff --git a/src/amd/vulkan/radv_descriptors.h b/src/amd/vulkan/radv_descriptors.h
 index b43273b..f896b8b 100644
 --- a/src/amd/vulkan/radv_descriptors.h
@@ -4079,18 +4212,6 @@ index b43273b..f896b8b 100644
     }
  
     /* robustBufferAccess is relaxed enough to allow this (in combination with the alignment/size
-diff --git a/src/amd/vulkan/radv_cp_dma.c b/src/amd/vulkan/radv_cp_dma.c
-index 67ee7a2..5b7d19e 100644
---- a/src/amd/vulkan/radv_cp_dma.c
-+++ b/src/amd/vulkan/radv_cp_dma.c
-@@ -57,6 +57,7 @@ radv_emit_cp_dma(struct radv_cmd_buffer *cmd_buffer, uint64_t dst_va, uint64_t s
-
-    assert(size <= cp_dma_max_byte_count(pdev));
-
-+   cmd_buffer->edge.dma = true;
-    radeon_check_space(device->ws, cs->b, 9);
-    if (pdev->info.gfx_level >= GFX9)
-       command |= S_506_BYTE_COUNT(size);
 diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
 index da2a20c..e085368 100644
 --- a/src/amd/vulkan/radv_device.c
@@ -4500,7 +4621,7 @@ index 91eaeec..df49e56 100644
 @@ -1190,6 +1190,12 @@ radv_image_create_layout(struct radv_device *device, struct radv_image_create_in
           image->planes[plane].surface.u.gfx9.swizzle_mode = image->planes[0].surface.u.gfx9.swizzle_mode;
        }
-
+ 
 +      if (create_info.shadow_swizzle) {
 +         image->planes[plane].surface.flags &= ~RADEON_SURF_TC_COMPATIBLE_HTILE;
 +         image->planes[plane].surface.flags |= RADEON_SURF_FORCE_SWIZZLE_MODE;
@@ -4508,7 +4629,7 @@ index 91eaeec..df49e56 100644
 +      }
 +
        radv_surface_init(pdev, &info, &image->planes[plane].surface);
-
+ 
        if (plane == 0) {
 @@ -1862,6 +1868,17 @@ radv_BindImageMemory2(VkDevice _device, uint32_t bindInfoCount, const VkBindImag
  
@@ -4539,7 +4660,7 @@ index 3cbf6c0..8655559 100644
 +   uint8_t shadow_swizzle;
     const struct radeon_bo_metadata *bo_metadata;
  };
-
+ 
 diff --git a/src/amd/vulkan/radv_pengvin_probe.c b/src/amd/vulkan/radv_pengvin_probe.c
 new file mode 100644
 index 0000000..d33239f
@@ -5489,12 +5610,12 @@ index 7bc63a5..6ac703d 100644
  
 @@ -536,7 +538,8 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
     NIR_PASS(_, stage->nir, nir_lower_int64);
-
+ 
     if (compiler_info->key.mitigate_smem_with_null_prt)
 -      NIR_PASS(_, stage->nir, ac_nir_fixup_smem_loads_null_prt, compiler_info->hw.address_prt_wa_control_bit);
 +      NIR_PASS(_, stage->nir, ac_nir_fixup_smem_loads_null_prt, compiler_info->hw.address_prt_wa_control_bit,
 +               compiler_info->ac->is_navi3x);
-
+ 
     if (compiler_info->key.mitigate_smem_oob)
        NIR_PASS(_, stage->nir, ac_nir_fixup_mem_access_gfx6, &stage->args.ac, 4096, true, true);
 diff --git a/src/amd/vulkan/radv_pipeline_compute.c b/src/amd/vulkan/radv_pipeline_compute.c
@@ -5503,27 +5624,27 @@ index 5770fc4..c922d7a 100644
 +++ b/src/amd/vulkan/radv_pipeline_compute.c
 @@ -23,6 +23,7 @@
  #include "vk_util.h"
-
+ 
  #include "ac_binary.h"
 +#include "ac_shader_util.h"
  #include "aco_interface.h"
  #include "sid.h"
-
+ 
 @@ -87,8 +88,8 @@ radv_compute_pipeline_init(struct radv_compute_pipeline *pipeline, const struct
        pipeline->base.dynamic_offset_count = layout->dynamic_offset_count;
  }
-
+ 
 -struct radv_shader_binary *
 -radv_compile_cs(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *cs_stage, bool is_internal,
 +static struct radv_shader_binary *
 +compile_cs_variant(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *cs_stage, bool is_internal,
                  struct radv_shader_debug_info *dbg)
  {
-
+ 
 @@ -149,6 +150,103 @@ radv_compile_cs(const struct radv_compiler_info *compiler_info, struct radv_shad
     return cs_binary;
  }
-
+ 
 +static unsigned
 +resident_threads(const struct ac_compiler_info *ac, const struct radv_shader_binary *bin)
 +{
@@ -5624,6 +5745,19 @@ index 5770fc4..c922d7a 100644
  void
  radv_compute_pipeline_hash(const struct radv_device *device, const VkComputePipelineCreateInfo *pCreateInfo,
                             unsigned char *hash)
+diff --git a/src/amd/vulkan/radv_pipeline_graphics.c b/src/amd/vulkan/radv_pipeline_graphics.c
+index ecb61e0..f58e14a 100644
+--- a/src/amd/vulkan/radv_pipeline_graphics.c
++++ b/src/amd/vulkan/radv_pipeline_graphics.c
+@@ -2550,7 +2550,7 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
+ 
+    if (stages[MESA_SHADER_FRAGMENT].nir) {
+       NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_lower_fs_barycentric, gfx_state,
+-               num_raster_vertices_per_prim);
++               num_raster_vertices_per_prim, compiler_info->ac->gfx_level);
+ 
+       /* frag_depth = gl_FragCoord.z broadcasts to all samples of the fragment shader invocation,
+        * so only optimize it away if we know there is only one sample per invocation.
 diff --git a/src/amd/vulkan/radv_pipeline_graphics.h b/src/amd/vulkan/radv_pipeline_graphics.h
 index 531f31d..cc0a793 100644
 --- a/src/amd/vulkan/radv_pipeline_graphics.h
@@ -5708,7 +5842,7 @@ index 80cfc66..9bcd780 100644
 +            .compute_dispatch_interleave = pdev->info.compiler_info.is_navi3x ? 256 : 64,
           },
     };
-
+ 
 @@ -844,9 +850,114 @@ radv_init_graphics_state(struct radv_cmd_stream *cs, struct radv_device *device)
     }
  }
@@ -5885,7 +6019,7 @@ index 80cfc66..9bcd780 100644
 +      const struct radv_edge_ib *edges[128] = {0};
 +      const bool track_edges = queue->state.qf == RADV_QUEUE_GENERAL && !use_ace && !use_perf_counters &&
 +                               !submission->is_protected && radv_device_physical(device)->info.compiler_info.is_navi3x;
-
+ 
        if (radv_device_fault_detection_enabled(device))
           device->trace_data->primary_id = 0;
 @@ -1795,13 +1919,19 @@ radv_queue_submit_normal(struct radv_queue *queue, struct vk_queue_submit *submi
@@ -5901,10 +6035,10 @@ index 80cfc66..9bcd780 100644
 +         } else if (track_edges && num_submitted_cs && num_submitted_cs <= ARRAY_SIZE(edges)) {
 +            edges[num_submitted_cs - 1] = NULL;
           }
-
+ 
           chainable = can_chain_next ? cs->b : NULL;
        }
-
+ 
 +      submit.edges = track_edges && !submit_ace && num_submitted_cs <= ARRAY_SIZE(edges) ? edges : NULL;
        submit.cs_count = num_submitted_cs;
        submit.initial_preamble_count = submit_ace ? num_initial_preambles : num_1q_initial_preambles;
@@ -5916,7 +6050,7 @@ index e200bcb..1b5364c 100644
 @@ -174,7 +174,21 @@ struct radeon_winsys_bo {
     uint64_t obj_id;
  };
-
+ 
 +struct radv_edge_flush {
 +   unsigned first, last;
 +   uint32_t bits;
@@ -5987,7 +6121,7 @@ index e200bcb..1b5364c 100644
  
     enum radeon_bo_domain (*cs_domain)(const struct radeon_winsys *ws);
 diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
-index a47775a..139bbc6 100644
+index a47775a..4d8040c 100644
 --- a/src/amd/vulkan/radv_shader.c
 +++ b/src/amd/vulkan/radv_shader.c
 @@ -472,6 +472,17 @@ ycbcr_conversion_lookup(const void *data, uint32_t set, uint32_t binding, uint32
@@ -6018,7 +6152,17 @@ index a47775a..139bbc6 100644
        const struct nir_lower_sysvals_to_varyings_options sysvals_to_varyings = {
           .point_coord = true,
           .primitive_id = nir->info.stage == MESA_SHADER_FRAGMENT,
-@@ -2767,6 +2781,34 @@ radv_shader_binary_get_layout(struct radv_shader_binary_legacy *binary)
+@@ -2488,7 +2502,8 @@ radv_postprocess_binary_config(const struct radv_compiler_info *compiler_info, s
+    case MESA_SHADER_FRAGMENT:
+       if (gfx_level >= GFX10 && gfx_level <= GFX11_7)
+          config->rsrc1 |= S_00B028_MEM_ORDERED(config->mem_ordered);
+-      config->rsrc1 |= S_00B028_LOAD_PROVOKING_VTX(info->ps.load_provoking_vtx);
++      if (gfx_level >= GFX10_3)
++         config->rsrc1 |= S_00B028_LOAD_PROVOKING_VTX(info->ps.load_provoking_vtx);
+       config->rsrc2 |= S_00B02C_SHARED_VGPR_CNT(num_shared_vgpr_blocks) | S_00B02C_EXCP_EN(excp_en) |
+                        S_00B02C_LOAD_COLLISION_WAVEID(info->ps.pops && gfx_level < GFX11);
+       break;
+@@ -2767,6 +2782,34 @@ radv_shader_binary_get_layout(struct radv_shader_binary_legacy *binary)
     return layout;
  }
  
@@ -6053,7 +6197,7 @@ index a47775a..139bbc6 100644
  static bool
  radv_shader_binary_upload(struct radv_device *device, const struct radv_shader_binary *binary,
                            struct radv_shader *shader, void *dest_ptr)
-@@ -3169,6 +3211,8 @@ radv_shader_create_uncached(struct radv_device *device, const struct radv_shader
+@@ -3169,6 +3212,8 @@ radv_shader_create_uncached(struct radv_device *device, const struct radv_shader
        goto out;
     }
  
@@ -6062,6 +6206,20 @@ index a47775a..139bbc6 100644
     /* Precompute register values for faster emission. */
     radv_precompute_registers(device, shader);
  
+diff --git a/src/amd/vulkan/radv_shader_info.c b/src/amd/vulkan/radv_shader_info.c
+index ea5a415..22678d7 100644
+--- a/src/amd/vulkan/radv_shader_info.c
++++ b/src/amd/vulkan/radv_shader_info.c
+@@ -819,6 +819,9 @@ static void
+ gather_shader_info_fs(enum amd_gfx_level gfx_level, const nir_shader *nir,
+                       const struct radv_graphics_state_key *gfx_state, struct radv_shader_info *info)
+ {
++   if (gfx_level < GFX10_3)
++      info->ps.load_provoking_vtx = false;
++
+    info->ps.num_inputs = util_bitcount64(nir->info.inputs_read);
+    info->ps.can_discard = nir->info.fs.uses_discard;
+    info->ps.early_fragment_test =
 diff --git a/src/amd/vulkan/radv_shader_object.c b/src/amd/vulkan/radv_shader_object.c
 index 80d23fa..887d705 100644
 --- a/src/amd/vulkan/radv_shader_object.c
@@ -6259,13 +6417,13 @@ index ea78270..5881da7 100644
 @@ -9,11 +9,13 @@
   * SPDX-License-Identifier: MIT
   */
-
+ 
 +#include "radv_pengvin_probe.h"
  #include <stdio.h>
-
+ 
  #include "tools/radv_debug.h"
  #include "radv_amdgpu_bo.h"
-
+ 
 +#include <errno.h>
  #include <inttypes.h>
  #include <pthread.h>
@@ -6273,7 +6431,7 @@ index ea78270..5881da7 100644
 @@ -22,8 +24,10 @@
  #include <sys/mman.h>
  #include "ac_linux_drm.h"
-
+ 
 +#include "radv_um.h"
  #include "util/os_drm.h"
  #include "util/os_time.h"
@@ -6283,11 +6441,11 @@ index ea78270..5881da7 100644
  #include "util/u_memory.h"
 @@ -38,7 +42,7 @@ radv_amdgpu_bo_va_op(struct radv_amdgpu_winsys *ws, uint32_t bo_handle, uint64_t
     int r;
-
+ 
     if (bo_handle) {
 -      flags = AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_EXECUTABLE;
 +      flags |= AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_EXECUTABLE;
-
+ 
        if ((bo_flags & RADEON_FLAG_GL2_BYPASS) && ws->info.gfx_level >= GFX9)
           flags |= AMDGPU_VM_MTYPE_UC;
 @@ -137,6 +141,10 @@ radv_amdgpu_log_va_op(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_winsys_b
@@ -6300,11 +6458,11 @@ index ea78270..5881da7 100644
 +      return bo->base.va | (1ull << ws->info.address_prt_wa_control_bit);
     return bo->base.va & ~(1ull << ws->info.address_prt_wa_control_bit);
  }
-
+ 
 @@ -348,6 +356,2600 @@ radv_amdgpu_global_bo_list_del(struct radv_amdgpu_winsys *ws, struct radv_amdgpu
     u_rwlock_wrunlock(&ws->global_bo_list.lock);
  }
-
+ 
 +
 +
 +#include <stdatomic.h>
@@ -8905,7 +9063,7 @@ index ea78270..5881da7 100644
 @@ -355,12 +2957,21 @@ radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_w
     struct radv_amdgpu_winsys_bo *bo = radv_amdgpu_winsys_bo(_bo);
     int r;
-
+ 
 +   if (bo->um_mirror) {
 +      radv_amdgpu_um_mirror_destroy(ws, bo);
 +      return;
@@ -8915,7 +9073,7 @@ index ea78270..5881da7 100644
     if (r) {
        fprintf(stderr, "radv/amdgpu: Failed to clear a PRT VA region (%d).\n", r);
     }
-
+ 
     ac_drm_va_range_free(bo->va_handle);
 +   if (bo->va_handle_hi)
 +      ac_drm_va_range_free(bo->va_handle_hi);
@@ -8923,11 +9081,11 @@ index ea78270..5881da7 100644
 +      ac_drm_va_range_free(bo->va_handle_alias);
     FREE(bo);
  }
-
+ 
 @@ -377,6 +2988,11 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
        return;
     }
-
+ 
 +   radv_pv_memory((uint64_t)(uintptr_t)bo, bo->base.size,
 +                  (bo->base.initial_domain & RADEON_DOMAIN_VRAM) ? PV_PLACE_VRAM : PV_PLACE_GTT, false, 0);
 +
@@ -8935,19 +9093,19 @@ index ea78270..5881da7 100644
 +
     if (bo->cpu_map)
        munmap(bo->cpu_map, bo->base.size);
-
+ 
 @@ -392,6 +3008,7 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
     }
-
+ 
     radv_amdgpu_bo_va_op(ws, bo->bo_handle, 0, va_size, bo->base.va, 0, 0, AMDGPU_VA_OP_UNMAP);
 +   radv_amdgpu_bo_name_for_list(ws, bo, RADV_AMDGPU_LIST_NAME_GONE);
     ac_drm_bo_free(ws->dev, bo->bo);
-
+ 
     if (bo->base.initial_domain & RADEON_DOMAIN_VRAM) {
 @@ -405,6 +3022,9 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
     if (bo->base.initial_domain & RADEON_DOMAIN_GTT)
        p_atomic_add(&ws->alloc_tracker->allocated_gtt, -align64(bo->base.size, ws->info.gart_page_size));
-
+ 
 +   radv_amdgpu_bo_stat_update(ws, bo, bo->bo_class, -1);
 +   radv_amdgpu_bo_stats_maybe_report(ws);
 +
@@ -8957,7 +9115,7 @@ index ea78270..5881da7 100644
 @@ -433,6 +3053,7 @@ radv_amdgpu_init_null_prt_bo(struct radv_amdgpu_winsys *ws)
           return result;
        }
-
+ 
 +      radv_amdgpu_bo_set_class(ws, radv_amdgpu_winsys_bo(bo), RADV_AMDGPU_BO_CLASS_NULL_PRT);
        p_atomic_set(&ws->null_prt_bug.bo, bo);
     }
@@ -8965,7 +9123,7 @@ index ea78270..5881da7 100644
 @@ -470,19 +3091,48 @@ radv_amdgpu_winsys_virtual_bo_create(struct radeon_winsys *_ws, uint64_t size, u
     if (flags & RADEON_FLAG_EMULATE_SPARSE_RESIDENCY)
        replay_address &= ~(1ull << ws->info.address_prt_wa_control_bit);
-
+ 
 -   const uint64_t va_flags = AMDGPU_VA_RANGE_HIGH | (flags & RADEON_FLAG_32BIT ? AMDGPU_VA_RANGE_32_BIT : 0) |
 +   /* A fixed address in the low half of the space, where the title's addresses are (#755 D11), is a
 +    * place in the general range, not in the replayable high one. */
@@ -8974,7 +9132,7 @@ index ea78270..5881da7 100644
 +                             AMDGPU_VA_RANGE_HIGH | (flags & RADEON_FLAG_32BIT ? AMDGPU_VA_RANGE_32_BIT : 0) |
                               (flags & RADEON_FLAG_REPLAYABLE ? AMDGPU_VA_RANGE_REPLAYABLE : 0);
     const uint64_t va_gap_size = ws->debug_vm ? MAX2(4 * virt_alignment, 64 * 1024) : 0;
-
+ 
 -   r = ac_drm_va_range_alloc(ws->dev, amdgpu_gpu_va_range_general, size + va_gap_size, virt_alignment, replay_address,
 -                             &va, &va_handle, va_flags);
 -   if (r) {
@@ -9010,7 +9168,7 @@ index ea78270..5881da7 100644
 +         goto error_va_alloc;
 +      }
     }
-
+ 
     bo->base.va = va;
     bo->base.size = size;
 +   bo->va_handle_hi = va_handle_hi;
@@ -9020,7 +9178,7 @@ index ea78270..5881da7 100644
 @@ -494,7 +3144,31 @@ radv_amdgpu_winsys_virtual_bo_create(struct radeon_winsys *_ws, uint64_t size, u
           goto error_ranges_alloc;
        }
-
+ 
 -      bo->base.va |= 1ull << ws->info.address_prt_wa_control_bit;
 +      if (low_place) {
 +         /* #755 D11: the buffer stays at the title's address, and its alias goes above it, where the
@@ -9048,23 +9206,23 @@ index ea78270..5881da7 100644
 +         bo->base.va |= 1ull << ws->info.address_prt_wa_control_bit;
 +      }
     }
-
+ 
     /* Reserve a PRT VA region. */
 @@ -511,6 +3185,10 @@ radv_amdgpu_winsys_virtual_bo_create(struct radeon_winsys *_ws, uint64_t size, u
     return VK_SUCCESS;
-
+ 
  error_ranges_alloc:
 +   if (bo->va_handle_alias)
 +      ac_drm_va_range_free(bo->va_handle_alias);
 +   if (va_handle_hi)
 +      ac_drm_va_range_free(va_handle_hi);
     ac_drm_va_range_free(va_handle);
-
+ 
  error_va_alloc:
 @@ -691,10 +3369,23 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
     if (initial_domain & RADEON_DOMAIN_GTT)
        p_atomic_add(&ws->alloc_tracker->allocated_gtt, align64(bo->base.size, ws->info.gart_page_size));
-
+ 
 +   bo->bo_class = radv_amdgpu_bo_infer_class(priority, alignment, flags);
 +   radv_amdgpu_bo_stat_update(ws, bo, bo->bo_class, +1);
 +   radv_amdgpu_bo_name_for_list(ws, bo, RADV_AMDGPU_LIST_NAME_MADE);
@@ -9079,7 +9237,7 @@ index ea78270..5881da7 100644
     if (ws->debug_all_bos)
        radv_amdgpu_global_bo_list_add(ws, bo);
     radv_amdgpu_log_bo(ws, bo, false);
-
+ 
 +   radv_pv_memory((uint64_t)(uintptr_t)bo, size, (initial_domain & RADEON_DOMAIN_VRAM) ? PV_PLACE_VRAM : PV_PLACE_GTT,
 +                  true, flags);
     *out_bo = (struct radeon_winsys_bo *)bo;
@@ -9088,7 +9246,7 @@ index ea78270..5881da7 100644
 @@ -815,6 +3506,11 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
      */
     *out_bo = NULL;
-
+ 
 +   result = radv_amdgpu_um_mirror_create(ws, pointer, size, out_bo);
 +   if (result != VK_INCOMPLETE)
 +      return result;
@@ -9098,9 +9256,9 @@ index ea78270..5881da7 100644
     if (!bo)
        return VK_ERROR_OUT_OF_HOST_MEMORY;
 @@ -859,6 +3555,12 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
-
+ 
     p_atomic_add(&ws->alloc_tracker->allocated_gtt, align64(bo->base.size, ws->info.gart_page_size));
-
+ 
 +   /* Its own class, counted here as the destroy uncounts it (it was app_um by default, uncounted on create). */
 +   bo->bo_class = RADV_AMDGPU_BO_CLASS_USERPTR;
 +   bo->imported = true;
@@ -9113,7 +9271,7 @@ index ea78270..5881da7 100644
 @@ -962,6 +3664,12 @@ radv_amdgpu_winsys_bo_from_fd(struct radeon_winsys *_ws, int fd, unsigned priori
     if (bo->base.initial_domain & RADEON_DOMAIN_GTT)
        p_atomic_add(&ws->alloc_tracker->allocated_gtt, align64(bo->base.size, ws->info.gart_page_size));
-
+ 
 +   bo->bo_class = RADV_AMDGPU_BO_CLASS_IMPORTED;
 +   bo->imported = true;
 +   radv_amdgpu_bo_stat_update(ws, bo, bo->bo_class, +1);
@@ -9130,7 +9288,7 @@ index ea78270..5881da7 100644
 -   if (bo->base.is_local)
 +   if (bo->base.is_local || bo->base.is_virtual)
        return VK_SUCCESS;
-
+ 
     /* Do not add the BO twice to the global list if the allbos debug
 @@ -1324,6 +4032,14 @@ radv_amdgpu_bo_init_functions(struct radv_amdgpu_winsys *ws)
     ws->base.buffer_virtual_bind = radv_amdgpu_winsys_bo_virtual_bind;
@@ -9259,11 +9417,11 @@ index 7c01a41..80f617a 100644
  #include "vk_drm_syncobj.h"
  #include "vk_sync.h"
 @@ -38,6 +46,7 @@
-
+ 
  /* Maximum allowed total number of submitted IBs. */
  #define RADV_MAX_IBS_PER_SUBMIT 192
 +#define RADV_MAX_GFX_IBS_PER_SUBMIT 128
-
+ 
  struct radv_amdgpu_ib {
     struct radeon_winsys_bo *bo; /* NULL when not owned by the current CS object */
 @@ -72,6 +81,8 @@ struct radv_amdgpu_cs {
@@ -9272,7 +9430,7 @@ index 7c01a41..80f617a 100644
     bool is_secondary;
 +   bool nested;
 +   unsigned table_used;
-
+ 
     int buffer_hash_table[1024];
     unsigned hw_ip;
 @@ -80,6 +91,11 @@ struct radv_amdgpu_cs {
@@ -9628,7 +9786,7 @@ index 7c01a41..80f617a 100644
 +   cs->nested = false;
 +   p_atomic_set(&cs->table_used, 0);
     cs->last_cp_dma_header = NULL;
-
+ 
     for (unsigned i = 0; i < cs->num_buffers; ++i) {
 @@ -551,12 +847,72 @@ radv_amdgpu_cs_reset(struct ac_cmdbuf *_cs)
     if (!cs->ib_buffer)
@@ -9707,9 +9865,9 @@ index 7c01a41..80f617a 100644
  
     cs->ib.size = 0;
 @@ -605,6 +961,15 @@ radv_amdgpu_cs_chain(struct ac_cmdbuf *cs, struct ac_cmdbuf *next_cs, bool pre_e
-
+ 
     acs->chained_to = next_acs;
-
+ 
 +   /* The chained stream runs under whatever submission runs this one: until a submission names it, it is not
 +    * known idle. */
 +   simple_mtx_lock(&acs->ws->ib_cache.lock);
@@ -9740,7 +9898,7 @@ index 7c01a41..80f617a 100644
 @@ -699,6 +1072,9 @@ radv_amdgpu_cs_emit_secondary_ib2(struct radv_amdgpu_cs *parent, struct radv_amd
     assert(parent->ws->info.can_chain_ib2 || !child->chain_ib);
     const uint32_t num_ib2 = child->chain_ib ? 1 : child->num_ib_buffers;
-
+ 
 +   for (uint32_t i = num_ib2; i < child->num_ib_buffers; ++i)
 +      radv_amdgpu_ib_keep_out(parent->ws, child->ib_buffers[i].bo, RADV_AMDGPU_IB_IB2);
 +
@@ -9748,17 +9906,17 @@ index 7c01a41..80f617a 100644
        if (parent->base.cdw + 4 > parent->base.max_dw)
           radv_amdgpu_cs_grow(&parent->base, 4);
 @@ -707,6 +1083,7 @@ radv_amdgpu_cs_emit_secondary_ib2(struct radv_amdgpu_cs *parent, struct radv_amd
-
+ 
        const uint64_t va = child->ib_buffers[i].va;
        const uint32_t size = child->ib_buffers[i].cdw;
 +      radv_amdgpu_ib_keep_out(parent->ws, child->ib_buffers[i].bo, RADV_AMDGPU_IB_IB2);
-
+ 
        /* Not setting the CHAIN bit will launch an IB2. */
        ac_emit_cp_indirect_buffer(&parent->base, va, size, 0, false);
 @@ -730,6 +1107,7 @@ radv_amdgpu_cs_execute_secondary(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_c
        radv_amdgpu_cs_add_buffer_internal(parent, child->handles[i].bo_handle, child->handles[i].bo_priority);
     }
-
+ 
 +   parent->nested = true;
     if (use_ib2) {
        radv_amdgpu_cs_emit_secondary_ib2(parent, child);
@@ -9766,11 +9924,11 @@ index 7c01a41..80f617a 100644
 @@ -775,6 +1153,7 @@ radv_amdgpu_cs_execute_ib(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *bo, ui
     assert(ib_va && ib_va % cs->ws->info.ip[cs->hw_ip].ib_alignment == 0);
     assert(cs->hw_ip == AMD_IP_GFX && cdw <= ~C_3F3_IB_SIZE);
-
+ 
 +   cs->nested = true;
     ac_emit_cp_indirect_buffer(&cs->base, ib_va, cdw, 0, predicate);
  }
-
+ 
 @@ -940,19 +1319,29 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
                          struct ac_cmdbuf **initial_preamble_array, unsigned num_initial_preambles,
                          struct ac_cmdbuf **continue_preamble_array, unsigned num_continue_preambles,
@@ -10028,7 +10186,7 @@ index 7c01a41..80f617a 100644
 @@ -1019,13 +1593,281 @@ radv_amdgpu_count_submitted_ibs(struct ac_cmdbuf **cs_array, unsigned cs_count,
     return MAX2(initial_preamble_count, continue_preamble_count) + num_ibs + postamble_count;
  }
-
+ 
 +/* Records `request` as the last submission of one IB buffer it runs. A buffer whose previous submission ran on
 + * another ring or context and is not seen ended is kept out of the cache for good: one record cannot stand for
 + * two rings. Lock held. */
@@ -10307,15 +10465,15 @@ index 7c01a41..80f617a 100644
 +                                      bool secure, const struct radv_edge_ib *const *edges)
  {
     VkResult result;
-
+ 
 @@ -1035,18 +1877,32 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
-
+ 
     const unsigned num_ibs = radv_amdgpu_count_submitted_ibs(cs_array, cs_count, initial_preamble_count,
                                                              continue_preamble_count, postamble_count);
 -   const unsigned ib_array_size = MIN2(RADV_MAX_IBS_PER_SUBMIT, num_ibs);
 +   const unsigned submit_limit = last_cs->hw_ip == AMD_IP_GFX ? RADV_MAX_GFX_IBS_PER_SUBMIT : RADV_MAX_IBS_PER_SUBMIT;
 +   const unsigned ib_array_size = MIN2(submit_limit, num_ibs);
-
+ 
     STACK_ARRAY(struct radv_amdgpu_cs_ib_info, ibs, ib_array_size);
  
     struct drm_amdgpu_bo_list_entry *handles = NULL;
@@ -10355,7 +10513,7 @@ index 7c01a41..80f617a 100644
        .ibs = ibs,
        .number_of_ibs = 0, /* set below */
     };
-
+ 
     for (unsigned cs_idx = 0, cs_ib_idx = 0; cs_idx < cs_count;) {
 +      const bool first_job = cs_idx == 0 && cs_ib_idx == 0;
        struct ac_cmdbuf **preambles = cs_idx ? continue_preamble_cs : initial_preamble_cs;
@@ -10368,11 +10526,11 @@ index 7c01a41..80f617a 100644
 +      const unsigned ib_per_submit = submit_limit - preamble_count - postamble_count;
        unsigned num_submitted_ibs = 0;
        unsigned ibs_per_ip[AMD_NUM_IP_TYPES] = {0};
-
+ 
 @@ -1144,7 +2010,18 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
           ibs_per_ip[cs->hw_ip]++;
        }
-
+ 
 -      assert(num_submitted_ibs > preamble_count);
 +      if (num_submitted_ibs == preamble_count) {
 +         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -10386,11 +10544,11 @@ index 7c01a41..80f617a 100644
 +         num_submitted_ibs = preamble_count +
 +                             radv_amdgpu_compact_graphics(edges, cs_array, ibs + preamble_count, main_ibs);
 +      }
-
+ 
        /* Copy postambles to the submission. */
        for (unsigned i = 0; i < postamble_count; ++i) {
 @@ -1164,15 +2041,31 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
-
+ 
        /* Submit the CS. */
        request.number_of_ibs = num_submitted_ibs;
 +      sem_info->cs_emit_signal = cs_idx >= cs_count;
@@ -10411,7 +10569,7 @@ index 7c01a41..80f617a 100644
 +                    n);
 +      }
     }
-
+ 
     radv_assign_last_submit(ctx, &request);
  
  fail:
@@ -10428,7 +10586,7 @@ index 7c01a41..80f617a 100644
 -         submit->postamble_cs, submit->postamble_count, submit->uses_shadow_regs, submit->secure);
 +         submit->postamble_cs, submit->postamble_count, submit->uses_shadow_regs, submit->secure, submit->edges);
     }
-
+ 
  out:
 @@ -1566,6 +2459,9 @@ radv_amdgpu_ctx_create(struct radeon_winsys *_ws, enum radeon_ctx_priority prior
     if (result != VK_SUCCESS) {
@@ -10442,7 +10600,7 @@ index 7c01a41..80f617a 100644
     return VK_SUCCESS;
 @@ -1590,6 +2486,15 @@ radv_amdgpu_ctx_destroy(struct radeon_winsys_ctx *rwctx)
     }
-
+ 
     ctx->ws->base.buffer_destroy(&ctx->ws->base, ctx->fence_bo);
 +
 +   /* Before the handle is freed (the kernel may give it to the next context): no IB record of this or any older
@@ -10877,11 +11035,11 @@ index 6e1251a..72a16ce 100644
 @@ -24,46 +24,66 @@
  #include "nir.h"
  #include "nir_builder.h"
-
+ 
 +#include "util/bitset.h"
  #include "util/hash_table.h"
  #include "util/u_dynarray.h"
-
+ 
 +#define NU_MAX_HANDLES       4u
 +#define NU_MAX_SPAN_ACCESSES 16u
 +#define NU_MAX_SPAN_MID_ALU  64u
@@ -10891,7 +11049,7 @@ index 6e1251a..72a16ce 100644
     nir_def *handle;
     nir_def *first;
  };
-
+ 
 -struct nu_handle_key {
 -   uint32_t block_index;
 -   uint32_t access_group;
@@ -10912,13 +11070,13 @@ index 6e1251a..72a16ce 100644
 -   struct util_dynarray srcs;
 +   uint32_t channel_masks[NU_MAX_HANDLES];
  };
-
+ 
  struct nu_handle_src {
 -   nir_src *srcs[2];
 +   nir_src *srcs[NU_MAX_HANDLES];
 +   uint32_t local_idx;
  };
-
+ 
 -struct nu_access_group_state {
 +struct nu_span {
 +   nir_block *block;
@@ -10938,7 +11096,7 @@ index 6e1251a..72a16ce 100644
 +   BITSET_DECLARE(in_mid, NU_MAX_SPAN_WINDOW);
 +   uint32_t mid_count;
  };
-
+ 
  struct nu_state {
 -   struct hash_table *accesses;
 -   struct nu_access_group_state access_groups[nir_lower_non_uniform_access_type_count];
@@ -10950,7 +11108,7 @@ index 6e1251a..72a16ce 100644
 +   uint32_t block_base_ip;
 +   nir_instr **block_instrs;
  };
-
+ 
 +static inline uint32_t
 +nu_local_idx(const nir_instr *instr, uint32_t block_base_ip)
 +{
@@ -10964,7 +11122,7 @@ index 6e1251a..72a16ce 100644
 @@ -92,14 +112,21 @@ nu_handle_init(struct nu_handle *h, nir_src *src)
     }
  }
-
+ 
 +static nir_component_mask_t
 +nu_handle_channel_mask(const nir_lower_non_uniform_access_options *options,
 +                       const struct nu_handle *handle, const nir_src *src)
@@ -10984,13 +11142,13 @@ index 6e1251a..72a16ce 100644
 -      channel_mask = options->callback(src, options->callback_data);
 -   channel_mask &= nir_component_mask(handle->handle->num_components);
 +   nir_component_mask_t channel_mask = nu_handle_channel_mask(options, handle, src);
-
+ 
     nir_def *channels[NIR_MAX_VEC_COMPONENTS];
     for (unsigned i = 0; i < handle->handle->num_components; i++)
 @@ -134,74 +161,250 @@ nu_handle_rewrite(nir_builder *b, struct nu_handle *h, nir_src *src)
     }
  }
-
+ 
 +struct nu_first_use_ctx {
 +   uint32_t block_base_ip;
 +   uint32_t last_first_use;
@@ -11013,7 +11171,7 @@ index 6e1251a..72a16ce 100644
 +   }
     return true;
  }
-
+ 
 -static void
 -add_non_uniform_instr(struct nu_state *state, struct nu_handle *handles,
 -                      nir_src **srcs, uint32_t handle_count, bool group,
@@ -11032,7 +11190,7 @@ index 6e1251a..72a16ce 100644
 +      return false;
 +   }
 +}
-
+ 
 -   struct nu_access_group_state *access_group = &state->access_groups[ffs(access_type) - 1];
 +struct nu_fwd_ctx {
 +   nir_block *block;
@@ -11042,7 +11200,7 @@ index 6e1251a..72a16ce 100644
 +   const BITSET_WORD *forward;
 +   bool hit;
 +};
-
+ 
 -   if (group) {
 -      uint32_t first_use = UINT32_MAX;
 -      nir_foreach_def(instr, get_first_use, &first_use);
@@ -11062,7 +11220,7 @@ index 6e1251a..72a16ce 100644
 +   }
 +   return true;
 +}
-
+ 
 -      /* Avoid moving accesses below their first use. */
 -      if (instr->index >= access_group->last_first_use) {
 -         access_group->last_first_use = first_use;
@@ -11100,7 +11258,7 @@ index 6e1251a..72a16ce 100644
     }
 +   return true;
 +}
-
+ 
 -   struct nu_handle_key key;
 -   memset(&key, 0, sizeof(key));
 -   key.block_index = instr->block->index;
@@ -11112,7 +11270,7 @@ index 6e1251a..72a16ce 100644
 +{
 +   state->active_span = NULL;
 +}
-
+ 
 -   if (!group)
 -      key.instr_index = instr->index;
 +static bool
@@ -11121,13 +11279,13 @@ index 6e1251a..72a16ce 100644
 +{
 +   if (span->block != state->cur_block)
 +      return false;
-
+ 
 -   for (uint32_t i = 0; i < handle_count; i++)
 -      key.handle_indixes[i] = nir_def_instr(handles[i].handle)->index;
 +   uint32_t num_accesses = util_dynarray_num_elements(&span->accesses, struct nu_handle_src);
 +   if (num_accesses >= NU_MAX_SPAN_ACCESSES)
 +      return false;
-
+ 
 -   struct hash_entry *entry = _mesa_hash_table_search(state->accesses, &key);
 -   if (!entry) {
 -      struct nu_handle_data *data = ralloc(state->accesses, struct nu_handle_data);
@@ -11136,7 +11294,7 @@ index 6e1251a..72a16ce 100644
 +   uint32_t rel_cand = cand_idx - span->start_idx;
 +   if (rel_cand >= NU_MAX_SPAN_WINDOW)
 +      return false;
-
+ 
 -      for (uint32_t i = 0; i < handle_count; i++)
 -         data->handles[i] = handles[i];
 +   bool any_implicit_deriv = span->has_implicit_deriv || cand_implicit_deriv;
@@ -11193,7 +11351,7 @@ index 6e1251a..72a16ce 100644
 +      return false;
 +   if (span->mid_count + added_mid > NU_MAX_SPAN_MID_ALU)
 +      return false;
-
+ 
 -      util_dynarray_init(&data->srcs, state->accesses);
 +   BITSET_SET(span->in_g, rel_cand);
 +   for (uint32_t rel = 1; rel < rel_cand; rel++) {
@@ -11223,7 +11381,7 @@ index 6e1251a..72a16ce 100644
 +{
 +   nir_instr *instr = nir_src_use_instr(srcs[0]);
 +   uint32_t local_idx = nu_local_idx(instr, state->block_base_ip);
-
+ 
 -      struct nu_handle_key *key_copy = ralloc(state->accesses, struct nu_handle_key);
 -      memcpy(key_copy, &key, sizeof(key));
 +   struct nu_span_key key = { .handle_count = handle_count };
@@ -11231,7 +11389,7 @@ index 6e1251a..72a16ce 100644
 +      key.defs[i] = handles[i].handle;
 +      key.channel_masks[i] = nu_handle_channel_mask(state->options, &handles[i], srcs[i]);
 +   }
-
+ 
 -      entry = _mesa_hash_table_insert(state->accesses, key_copy, data);
 +   struct nu_first_use_ctx first_use_ctx = {
 +      .block_base_ip = state->block_base_ip,
@@ -11249,10 +11407,10 @@ index 6e1251a..72a16ce 100644
 +      util_dynarray_append(&span->accesses, src);
 +      return;
     }
-
+ 
 -   struct nu_handle_data *data = entry->data;
 +   nu_close_active_span(state);
-
+ 
 -   struct nu_handle_src src = { 0 };
 +   span = rzalloc(state->mem_ctx, struct nu_span);
 +   span->block = state->cur_block;
@@ -11274,17 +11432,17 @@ index 6e1251a..72a16ce 100644
        src.srcs[i] = srcs[i];
 +   util_dynarray_append(&span->accesses, src);
 +   util_dynarray_append(&state->spans, span);
-
+ 
 -   util_dynarray_append(&data->srcs, src);
 +   if (allow_merge)
 +      state->active_span = span;
  }
-
+ 
  static bool
 @@ -217,11 +420,8 @@ lower_non_uniform_tex_access(struct nu_state *state, nir_tex_instr *tex,
  {
     enum nir_lower_non_uniform_access_type base_access_type;
-
+ 
 -   bool offset_non_uniform = false;
 -   if (opts->types & nir_lower_non_uniform_texture_offset_access) {
 -      int idx = nir_tex_instr_src_index(tex, nir_tex_src_offset);
@@ -11292,13 +11450,13 @@ index 6e1251a..72a16ce 100644
 -   }
 +   bool offset_non_uniform = (opts->types & nir_lower_non_uniform_texture_offset_access) &&
 +                             is_offset_non_uniform(tex);
-
+ 
     switch (tex->op) {
     case nir_texop_txs:
 @@ -249,10 +449,9 @@ lower_non_uniform_tex_access(struct nu_state *state, nir_tex_instr *tex,
        break;
     }
-
+ 
 -   /* We can have at most one texture and one sampler handle */
     unsigned num_handles = 0;
 -   struct nu_handle handles[2];
@@ -11310,14 +11468,14 @@ index 6e1251a..72a16ce 100644
        case nir_tex_src_texture_offset:
 @@ -309,45 +508,89 @@ lower_non_uniform_tex_access(struct nu_state *state, nir_tex_instr *tex,
     tex->sampler_non_uniform = false;
-
+ 
     add_non_uniform_instr(state, handles, srcs, num_handles, true,
 -                         base_access_type);
 +                         nir_tex_instr_has_implicit_derivative(tex));
-
+ 
     return true;
  }
-
+ 
 +static bool
 +nu_intrin_is_store_or_atomic(nir_intrinsic_op op)
 +{
@@ -11363,30 +11521,30 @@ index 6e1251a..72a16ce 100644
 +   enum gl_access_qualifier access = nir_intrinsic_access(intrin);
 +   if (!(access & ACCESS_NON_UNIFORM))
        return false;
-
+ 
     nir_src *src = &intrin->src[handle_src];
-
+ 
     struct nu_handle handle;
     if (!nu_handle_init(&handle, src)) {
 -      nir_intrinsic_set_access(intrin, nir_intrinsic_access(intrin) & ~ACCESS_NON_UNIFORM);
 +      nir_intrinsic_set_access(intrin, access & ~ACCESS_NON_UNIFORM);
        return false;
     }
-
+ 
 -   nir_intrinsic_set_access(intrin, nir_intrinsic_access(intrin) & ~ACCESS_NON_UNIFORM);
 +   nir_intrinsic_set_access(intrin, access & ~ACCESS_NON_UNIFORM);
 +
 +   bool is_write = nu_intrin_is_store_or_atomic(intrin->intrinsic);
 +   bool volatile_or_coherent = (access & (ACCESS_VOLATILE | ACCESS_COHERENT)) != 0;
 +   bool allow_merge = !is_write && !volatile_or_coherent && nir_intrinsic_can_reorder(intrin);
-
+ 
 -   add_non_uniform_instr(state, &handle, &src, 1, nir_intrinsic_can_reorder(intrin),
 -                         access_type);
 +   add_non_uniform_instr(state, &handle, &src, 1, allow_merge, false);
-
+ 
     return true;
  }
-
+ 
  static void
 -handle_barrier(struct nu_state *state, bool affects_derivatives)
 +nu_finalize_block_spans(struct nu_state *state, uint32_t first_span_idx)
@@ -11413,11 +11571,11 @@ index 6e1251a..72a16ce 100644
 +      }
     }
  }
-
+ 
 @@ -357,16 +600,36 @@ nir_lower_non_uniform_access_impl(nir_function_impl *impl,
  {
     bool progress = false;
-
+ 
 +   void *mem_ctx = ralloc_context(NULL);
     struct nu_state state = {
 -      .accesses = nu_handle_key_table_create(NULL),
@@ -11428,11 +11586,11 @@ index 6e1251a..72a16ce 100644
 +
 +   struct util_dynarray blk_buf;
 +   util_dynarray_init(&blk_buf, mem_ctx);
-
+ 
     nir_metadata_require(impl, nir_metadata_instr_index | nir_metadata_block_index);
     if (options->types & nir_lower_non_uniform_texture_offset_access)
        nir_metadata_require(impl, nir_metadata_divergence);
-
+ 
     nir_foreach_block_safe(block, impl) {
 +      util_dynarray_clear(&blk_buf);
 +      uint32_t block_base_ip = block->start_ip + 1u;
@@ -11453,7 +11611,7 @@ index 6e1251a..72a16ce 100644
           case nir_instr_type_tex: {
              nir_tex_instr *tex = nir_instr_as_tex(instr);
 @@ -380,73 +643,89 @@ nir_lower_non_uniform_access_impl(nir_function_impl *impl,
-
+ 
           case nir_instr_type_intrinsic: {
              nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
 +            if (!nir_intrinsic_can_reorder(intrin) ||
@@ -11470,14 +11628,14 @@ index 6e1251a..72a16ce 100644
 -                                         intrin->intrinsic == nir_intrinsic_terminate);
 +               nu_close_active_span(&state);
                 break;
-
+ 
              case nir_intrinsic_load_ubo:
                 if ((options->types & nir_lower_non_uniform_ubo_access) &&
 -                   lower_non_uniform_access_intrin(&state, intrin, 0, nir_lower_non_uniform_ubo_access))
 +                   lower_non_uniform_access_intrin(&state, intrin, 0))
                    progress = true;
                 break;
-
+ 
              case nir_intrinsic_load_ssbo:
 +               if ((options->types & nir_lower_non_uniform_ssbo_access) &&
 +                   lower_non_uniform_access_intrin(&state, intrin, 0))
@@ -11492,7 +11650,7 @@ index 6e1251a..72a16ce 100644
 +                   lower_non_uniform_access_intrin(&state, intrin, 0))
                    progress = true;
                 break;
-
+ 
              case nir_intrinsic_store_ssbo:
 +               nu_close_active_span(&state);
                 /* SSBO Stores put the index in the second source */
@@ -11501,14 +11659,14 @@ index 6e1251a..72a16ce 100644
 +                   lower_non_uniform_access_intrin(&state, intrin, 1))
                    progress = true;
                 break;
-
+ 
              case nir_intrinsic_get_ssbo_size:
                 if ((options->types & nir_lower_non_uniform_get_ssbo_size) &&
 -                   lower_non_uniform_access_intrin(&state, intrin, 0, nir_lower_non_uniform_get_ssbo_size))
 +                   lower_non_uniform_access_intrin(&state, intrin, 0))
                    progress = true;
                 break;
-
+ 
              case nir_intrinsic_image_load:
              case nir_intrinsic_image_sparse_load:
 -            case nir_intrinsic_image_store:
@@ -11559,7 +11717,7 @@ index 6e1251a..72a16ce 100644
 +                   lower_non_uniform_access_intrin(&state, intrin, 0))
                    progress = true;
                 break;
-
+ 
 @@ -463,7 +742,7 @@ nir_lower_non_uniform_access_impl(nir_function_impl *impl,
              case nir_intrinsic_image_heap_size:
              case nir_intrinsic_image_heap_samples:
@@ -11568,7 +11726,7 @@ index 6e1251a..72a16ce 100644
 +                   lower_non_uniform_access_intrin(&state, intrin, 0))
                    progress = true;
                 break;
-
+ 
 @@ -471,12 +750,13 @@ nir_lower_non_uniform_access_impl(nir_function_impl *impl,
              case nir_intrinsic_load_tile_res_pan:
                 /* render target can be nonuniform, but not conversion descriptor */
@@ -11577,7 +11735,7 @@ index 6e1251a..72a16ce 100644
 +                   lower_non_uniform_access_intrin(&state, intrin, 2))
                    progress = true;
                 break;
-
+ 
              default:
 -               /* Nothing to do */
 +               if (nu_intrin_is_store_or_atomic(intrin->intrinsic))
@@ -11586,13 +11744,13 @@ index 6e1251a..72a16ce 100644
              }
              break;
 @@ -484,7 +764,7 @@ nir_lower_non_uniform_access_impl(nir_function_impl *impl,
-
+ 
           case nir_instr_type_call:
           case nir_instr_type_cmat_call:
 -            handle_barrier(&state, true);
 +            nu_close_active_span(&state);
              break;
-
+ 
           default:
 @@ -492,27 +772,41 @@ nir_lower_non_uniform_access_impl(nir_function_impl *impl,
              break;
@@ -11601,9 +11759,9 @@ index 6e1251a..72a16ce 100644
 +
 +      nu_finalize_block_spans(&state, first_span_idx);
     }
-
+ 
     nir_builder b = nir_builder_create(impl);
-
+ 
 -   hash_table_foreach(state.accesses, entry) {
 -      const struct nu_handle_key *key = entry->key;
 -      struct nu_handle_data data = *(struct nu_handle_data *)entry->data;
@@ -11627,9 +11785,9 @@ index 6e1251a..72a16ce 100644
 +         nir_instr_remove(pre_instrs[i]);
 +         nir_builder_instr_insert(&b, pre_instrs[i]);
 +      }
-
+ 
        nir_push_loop(&b);
-
+ 
        nir_def *all_equal_first = NULL;
 -      for (uint32_t i = 0; i < key->handle_count; i++) {
 -         if (i && data.handles[i].handle == data.handles[0].handle) {
@@ -11640,16 +11798,16 @@ index 6e1251a..72a16ce 100644
 +            span->handles[i].first = span->handles[0].first;
              continue;
           }
-
+ 
 -         nir_def *equal_first = nu_handle_compare(options, &b, &data.handles[i], first_src);
 +         nir_def *equal_first = nu_handle_compare(options, &b, &span->handles[i], accesses[0].srcs[i]);
           if (i == 0)
              all_equal_first = equal_first;
           else
 @@ -521,13 +815,30 @@ nir_lower_non_uniform_access_impl(nir_function_impl *impl,
-
+ 
        nir_push_if(&b, all_equal_first)->control = nir_selection_control_divergent_always_taken;
-
+ 
 -      util_dynarray_foreach(&data.srcs, struct nu_handle_src, src) {
 -         for (uint32_t i = 0; i < key->handle_count; i++)
 -            nu_handle_rewrite(&b, &data.handles[i], src->srcs[i]);
@@ -11663,7 +11821,7 @@ index 6e1251a..72a16ce 100644
 +         } else {
 +            take_access = accesses[ai].local_idx < nu_local_idx(mid_instrs[mi], span->block_base_ip);
 +         }
-
+ 
 -         nir_instr *instr = nir_src_use_instr(src->srcs[0]);
 -         nir_instr_remove(instr);
 -         nir_builder_instr_insert(&b, instr);
@@ -11681,17 +11839,35 @@ index 6e1251a..72a16ce 100644
 +            nir_builder_instr_insert(&b, instr);
 +         }
        }
-
+ 
        nir_jump(&b, nir_jump_break);
 @@ -536,7 +847,7 @@ nir_lower_non_uniform_access_impl(nir_function_impl *impl,
        nir_pop_loop(&b, NULL);
     }
-
+ 
 -   _mesa_hash_table_destroy(state.accesses, NULL);
 +   ralloc_free(mem_ctx);
-
+ 
     return nir_progress(progress, impl, nir_metadata_none);
  }
+diff --git a/src/compiler/nir/nir_opt_algebraic.py b/src/compiler/nir/nir_opt_algebraic.py
+index a466f6e..e42b947 100644
+--- a/src/compiler/nir/nir_opt_algebraic.py
++++ b/src/compiler/nir/nir_opt_algebraic.py
+@@ -420,8 +420,11 @@ for sz in (16, 32, 64):
+         ((f'ffma_weak@{sz}(contract)', a, b, c), ('fadd', ('fmul', a, b), c), f'!{keep_ffma_weak}'),
+ 
+         # Convert ffma_weak to backend supported ops
+-        ((f'ffma_weak@{sz}', a, b, c), ('ffma', a, b, c), f'!{keep_ffma_weak} && !{prefers_split} && {has_ffma}'),
+-        ((f'ffma_weak@{sz}', a, b, c), ('fadd', ('fmul', a, b), c), f'!{keep_ffma_weak} && ({prefers_split} || {has_fmad} || {has_none})'),
++        # Contract ffma_weak was already split by the rule above, so every
++        # ffma_weak reaching here is non-contract and must stay single-rounded:
++        # use ffma whenever it exists, even on prefers-split chips.
++        ((f'ffma_weak@{sz}', a, b, c), ('ffma', a, b, c), f'!{keep_ffma_weak} && {has_ffma}'),
++        ((f'ffma_weak@{sz}', a, b, c), ('fadd', ('fmul', a, b), c), f'!{keep_ffma_weak} && !{has_ffma} && ({has_fmad} || {has_none})'),
+     ]
+ 
+ optimizations += [
 diff --git a/src/compiler/nir/nir_opt_uadd_carry.c b/src/compiler/nir/nir_opt_uadd_carry.c
 index 92d9dbb..e8557fa 100644
 --- a/src/compiler/nir/nir_opt_uadd_carry.c
@@ -11765,7 +11941,7 @@ index fbb8d69..e98a5c2 100644
                          glsl_get_bit_size(sampled_type->type) != 64,
                          "Sampled type of OpTypeImage must be a 32 or 64-bit "
 @@ -2440,7 +2452,18 @@ vtn_handle_type(struct vtn_builder *b, SpvOp opcode,
-
+ 
        enum glsl_base_type sampled_base_type =
           glsl_get_base_type(sampled_type->type);
 +      if (sampled_base_type == GLSL_TYPE_FLOAT16)
@@ -11797,7 +11973,7 @@ index fbb8d69..e98a5c2 100644
        dest_type = nir_get_nir_type_for_glsl_base_type(ret_base);
 @@ -3630,7 +3656,15 @@ vtn_handle_texture(struct vtn_builder *b, SpvOp opcode,
     nir_builder_instr_insert(&b->nb, &instr->instr);
-
+ 
     nir_def *def = &instr->def;
 -   if (dest_bitsize != 32) {
 +   if (dest_bitsize == 64 && nir_alu_type_get_base_type(dest_type) != nir_type_float &&
@@ -11815,7 +11991,7 @@ index fbb8d69..e98a5c2 100644
 @@ -6309,6 +6343,23 @@ vtn_handle_abort(struct vtn_builder *b, const uint32_t *w, unsigned count)
     nir_abort(&b->nb, &deref->def);
  }
-
+ 
 +static void
 +vtn_mesh_uniform_cb(struct vtn_builder *b, UNUSED struct vtn_value *value, int member,
 +                    const struct vtn_decoration *dec, void *data)
@@ -11845,7 +12021,7 @@ index fbb8d69..e98a5c2 100644
 +         .execution_scope = vtn_mesh_workgroup_uniform(b, w[1]) && vtn_mesh_workgroup_uniform(b, w[2])
 +                            ? SCOPE_WORKGROUP : SCOPE_NONE);
        break;
-
+ 
     case SpvOpAllocateNodePayloadsAMDX:
 diff --git a/src/compiler/spirv/vtn_amd.c b/src/compiler/spirv/vtn_amd.c
 index 3adfaf8..724a461 100644
@@ -12604,7 +12780,7 @@ diff --git a/src/loader/loader_wayland_helper.c b/src/loader/loader_wayland_help
 index 4c420c5..2569c77 100644
 --- a/src/loader/loader_wayland_helper.c
 +++ b/src/loader/loader_wayland_helper.c
-@@ -309,7 +309,9 @@
+@@ -309,7 +309,9 @@ feedback_fini(struct loader_wayland_presentation_feedback_data *fd)
        free(fd->buffer_name);
  
     wp_presentation_feedback_destroy(fd->feedback);
@@ -12614,7 +12790,7 @@ index 4c420c5..2569c77 100644
     free(fd);
  }
  
-@@ -380,6 +382,7 @@
+@@ -380,6 +382,7 @@ loader_wayland_wrap_presentation(struct loader_wayland_presentation *lpf,
     lpf->presented_callback = presented_callback;
     lpf->discarded_callback = discarded_callback;
     lpf->teardown_callback = teardown_callback;
@@ -12622,7 +12798,7 @@ index 4c420c5..2569c77 100644
     list_inithead(&lpf->outstanding_list);
  }
  
-@@ -387,11 +390,19 @@
+@@ -387,11 +390,19 @@ void
  loader_wayland_presentation_destroy(struct loader_wayland_presentation *pres)
  {
     struct loader_wayland_presentation_feedback_data *fb, *tmp;
@@ -12643,7 +12819,7 @@ index 4c420c5..2569c77 100644
        if (pres->teardown_callback)
           pres->teardown_callback(fb->callback_data);
  
-@@ -399,6 +410,7 @@
+@@ -399,6 +410,7 @@ loader_wayland_presentation_destroy(struct loader_wayland_presentation *pres)
     }
     wl_proxy_wrapper_destroy(pres->presentation);
     pres->presentation = NULL;
@@ -12651,7 +12827,7 @@ index 4c420c5..2569c77 100644
  }
  
  void
-@@ -433,5 +445,7 @@
+@@ -433,5 +445,7 @@ loader_wayland_presentation_feedback(struct loader_wayland_presentation *pres,
     wp_presentation_feedback_add_listener(fd->feedback,
                                           &pres_feedback_listener,
                                           fd);
@@ -12671,7 +12847,7 @@ index 657582f..eb83720 100644
  #include "util/perf/cpu_trace.h"
  
  struct loader_wayland_presentation_feedback_data;
-@@ -58,6 +59,10 @@
+@@ -58,6 +59,10 @@ struct loader_wayland_presentation {
     void (*presented_callback)(void *data, uint64_t pres_time, uint32_t refresh);
     void (*discarded_callback)(void *data);
     void (*teardown_callback)(void *data);
@@ -12689,13 +12865,13 @@ index 5d39f55..07d1cdc 100644
 @@ -69,21 +69,30 @@ build_triangle(inout vk_aabb bounds, VOID_REF dst_ptr, vk_bvh_geometry_data geom
        vertices.vertex[2] = vec4(0);
     }
-
+ 
 -   REF(vk_ir_triangle_node) node = REF(vk_ir_triangle_node)(dst_ptr);
 +   vk_ir_triangle_node triangle;
-
+ 
     bounds.min = vec3(INFINITY);
     bounds.max = vec3(-INFINITY);
-
+ 
     for (uint32_t coord = 0; coord < 3; coord++)
     for (uint32_t comp = 0; comp < 3; comp++) {
 -      DEREF(node).coords[coord][comp] = vertices.vertex[coord][comp];
@@ -12703,7 +12879,7 @@ index 5d39f55..07d1cdc 100644
        bounds.min[comp] = min(bounds.min[comp], vertices.vertex[coord][comp]);
        bounds.max[comp] = max(bounds.max[comp], vertices.vertex[coord][comp]);
     }
-
+ 
 -   DEREF(node).base.aabb = bounds;
 -   DEREF(node).triangle_id = global_id;
 -   DEREF(node).geometry_id_and_flags = geom_data.geometry_id;
@@ -12719,7 +12895,7 @@ index 5d39f55..07d1cdc 100644
 +#endif
 +   REF(vk_ir_triangle_node) node = REF(vk_ir_triangle_node)(dst_ptr);
 +   DEREF(node) = triangle;
-
+ 
     if (VK_TEST_BUILD_FLAG_HAS_QUADS) {
        REF(vk_ir_triangle_node_quad) quad = vk_ir_triangle_node_get_quad_ref(node);
 @@ -154,7 +163,7 @@ calculate_instance_node_bounds(vk_aabb blas_aabb, mat3x4 otw_matrix)
@@ -12728,26 +12904,26 @@ index 5d39f55..07d1cdc 100644
  {
 -   REF(vk_ir_instance_node) node = REF(vk_ir_instance_node)(dst_ptr);
 +   vk_ir_instance_node node;
-
+ 
     AccelerationStructureInstance instance = DEREF(REF(AccelerationStructureInstance)(src_ptr));
-
+ 
 @@ -164,10 +173,10 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
     if (instance.accelerationStructureReference == 0 || instance.custom_instance_and_mask < (1u << 24u))
        return false;
-
+ 
 -   DEREF(node).base_ptr = instance.accelerationStructureReference;
 +   node.base_ptr = instance.accelerationStructureReference;
-
+ 
     mat4 transform = mat4(instance.transform);
 -   DEREF(node).otw_matrix = mat3x4(transform);
 +   node.otw_matrix = mat3x4(transform);
-
+ 
     vk_aabb blas_aabb = DEREF(REF(vk_aabb)(instance.accelerationStructureReference + BVH_BOUNDS_OFFSET));
-
+ 
 @@ -193,13 +202,16 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
     if (any(isnan(bounds.min)) || any(isnan(bounds.max)))
        return false;
-
+ 
 -   DEREF(node).base.aabb = bounds;
 -   DEREF(node).custom_instance_and_mask = instance.custom_instance_and_mask;
 -   DEREF(node).sbt_offset_and_flags = instance.sbt_offset_and_flags;
@@ -12757,13 +12933,13 @@ index 5d39f55..07d1cdc 100644
 +   node.sbt_offset_and_flags = instance.sbt_offset_and_flags;
 +   node.instance_id = global_id;
 +   node.root_flags = 0;
-
+ 
 -   if (!VK_TEST_BUILD_FLAG_PROPAGATE_CULL_FLAGS)
 +   if (!VK_TEST_BUILD_FLAG_PROPAGATE_CULL_FLAGS) {
 +      DEREF(REF(vk_ir_instance_node)(dst_ptr)) = node;
        return true;
 +   }
-
+ 
     uint32_t root_flags = 0;
     if ((instance.sbt_offset_and_flags & (VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR << 24)) != 0)
 @@ -208,7 +220,14 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
@@ -12779,26 +12955,26 @@ index 5d39f55..07d1cdc 100644
 +   }
 +#endif
 +   DEREF(REF(vk_ir_instance_node)(dst_ptr)) = node;
-
+ 
     return true;
  }
 @@ -248,6 +267,8 @@ main(void)
        }
-
+ 
        is_active = build_instance(bounds, src_ptr, dst_ptr, global_id);
 +      if ((BUILD_FLAGS & VK_BUILD_FLAG_DIRECT_LEAVES) != 0 && !is_active)
 +         DEREF(REF(vk_ir_leaf_bounds)(dst_ptr)).present = 0;
     }
-
+ 
     if (VK_TEST_BUILD_FLAG_ALWAYS_ACTIVE)
 diff --git a/src/vulkan/runtime/bvh/vk_bvh_defines.h b/src/vulkan/runtime/bvh/vk_bvh_defines.h
 index de6d804..1964466 100644
 --- a/src/vulkan/runtime/bvh/vk_bvh_defines.h
 +++ b/src/vulkan/runtime/bvh/vk_bvh_defines.h
 @@ -121,6 +121,12 @@ struct vk_ir_node {
-
+ 
  #define VK_BVH_BOX_FLAGS_INV_CULL_MASK_SHIFT 2
-
+ 
 +struct vk_ir_leaf_bounds {
 +   vk_ir_node base;
 +   uint32_t flags;
@@ -12809,7 +12985,7 @@ index de6d804..1964466 100644
     vk_ir_node base;
     uint32_t children[2];
 @@ -397,6 +403,7 @@ TYPE(vk_accel_struct_serialization_header, 8);
-
+ 
  TYPE(vk_ir_header, 4);
  TYPE(vk_ir_node, 4);
 +TYPE(vk_ir_leaf_bounds, 4);
@@ -12823,44 +12999,44 @@ index de6d804..1964466 100644
 -#define VK_BUILD_FLAG_COUNT 4
 +#define VK_BUILD_FLAG_DIRECT_LEAVES (1 << 4)
 +#define VK_BUILD_FLAG_COUNT 5
-
+ 
  #define VK_LEAF_BUILD_FLAGS (VK_BUILD_FLAG_ALWAYS_ACTIVE | VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | \
 -                             VK_BUILD_FLAG_HAS_QUADS)
 +                             VK_BUILD_FLAG_HAS_QUADS | VK_BUILD_FLAG_DIRECT_LEAVES)
-
+ 
  struct leaf_args {
     VOID_REF bvh;
     REF(vk_ir_header) header;
     VOID_REF ids;
 +   VOID_REF leaves;
-
+ 
     vk_bvh_geometry_data geom_data;
  };
 @@ -483,7 +492,7 @@ struct lbvh_main_args {
     uint32_t internal_node_base;
  };
-
+ 
 -#define VK_LBVH_GENERATE_IR_BUILD_FLAGS (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS)
 +#define VK_LBVH_GENERATE_IR_BUILD_FLAGS (VK_BUILD_FLAG_DIRECT_LEAVES | VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS)
-
+ 
  struct lbvh_generate_ir_args {
     VOID_REF bvh;
 @@ -494,7 +503,7 @@ struct lbvh_generate_ir_args {
-
+ 
  #define PLOC_WORKGROUP_SIZE 1024
-
+ 
 -#define VK_PLOC_BUILD_FLAGS (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | VK_BUILD_FLAG_64BIT_KEYS)
 +#define VK_PLOC_BUILD_FLAGS (VK_BUILD_FLAG_DIRECT_LEAVES | VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | VK_BUILD_FLAG_64BIT_KEYS)
-
+ 
  struct ploc_args {
     VOID_REF bvh;
 @@ -505,7 +514,7 @@ struct ploc_args {
     uint32_t internal_node_offset;
  };
-
+ 
 -#define VK_HPLOC_BUILD_FLAGS (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | VK_BUILD_FLAG_64BIT_KEYS)
 +#define VK_HPLOC_BUILD_FLAGS (VK_BUILD_FLAG_DIRECT_LEAVES | VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | VK_BUILD_FLAG_64BIT_KEYS)
-
+ 
  struct hploc_args {
     REF(vk_ir_header) header;
 diff --git a/src/vulkan/runtime/bvh/vk_bvh_helpers.h b/src/vulkan/runtime/bvh/vk_bvh_helpers.h
@@ -12897,7 +13073,7 @@ index 31d013d..ca2ef9c 100644
 +         VK_FROM_HANDLE(vk_acceleration_structure, dst, build_info->dstAccelerationStructure);
 +         leaf_consts.leaves = vk_acceleration_structure_get_va(dst) + states[i].leaf_nodes_offset;
 +      }
-
+ 
        for (unsigned j = 0; j < build_info->geometryCount; ++j) {
           const VkAccelerationStructureGeometryKHR *geom =
 diff --git a/src/vulkan/runtime/vk_acceleration_structure.h b/src/vulkan/runtime/vk_acceleration_structure.h
@@ -12906,11 +13082,11 @@ index 21dbcce..d4f5e04 100644
 +++ b/src/vulkan/runtime/vk_acceleration_structure.h
 @@ -140,6 +140,7 @@ struct vk_acceleration_structure_build_state {
     uint32_t morton_sort_passes;
-
+ 
     uint32_t last_encode_pass;
 +   uint32_t leaf_nodes_offset;
  };
-
+ 
  struct vk_acceleration_structure_build_args {
 @@ -255,6 +256,8 @@ void vk_accel_struct_cmd_end_debug_marker(VkCommandBuffer commandBuffer,
  static inline uint32_t
@@ -12931,30 +13107,30 @@ index f116e85..605eab2 100644
     int64_t min_delay = INT64_MAX;
 +   /* The busiest queue's GPU time: a queue runs its submissions in order, so their spans add up without overlap. */
 +   uint64_t busy_max = 0;
-
+ 
     /* For each queue, retrieve timestamp query results. */
     hash_table_foreach(&frame_pacer->queues, entry) {
        queue_context *queue_ctx = entry->data;
 +      uint64_t busy = 0;
-
+ 
        /* As this function must be externally synchronized and is the only place where queries are
         * free'd, we don't need to lock the query ringbuffer here in order to read the first entry.
 @@ -139,6 +142,7 @@ evaluate_frame(struct vk_frame_pacer *frame_pacer, struct vk_frame_time_info *fr
           cpu_start_time = MIN2(cpu_start_time, query_begin->submit_ts);
-
+ 
           for (unsigned i = 0; i < num_timestamps; i += 2) {
 +            const uint64_t begin_ts = query_begin->gpu_ts;
              /* Calibrate GPU begin timestamp. */
              uint64_t begin_gpu_ts =
                 frame_pacer->calibration.base_host_ts +
 @@ -155,6 +159,8 @@ evaluate_frame(struct vk_frame_pacer *frame_pacer, struct vk_frame_time_info *fr
-
+ 
              /* Take the maximum of all GPU end timestamps. */
              gpu_end_time = MAX2(gpu_end_time, query_end->gpu_ts);
 +            if (query_end->gpu_ts > begin_ts)
 +               busy += query_end->gpu_ts - begin_ts;
           }
-
+ 
           /* Reset Query Pool. */
 @@ -180,11 +186,15 @@ evaluate_frame(struct vk_frame_pacer *frame_pacer, struct vk_frame_time_info *fr
           num_timestamps = queue_ctx->num_submits[frame_idx] * 2;
@@ -12962,7 +13138,7 @@ index f116e85..605eab2 100644
        assert(queue_ctx->num_submits[frame_idx] == 0);
 +      busy_max = MAX2(busy_max, busy);
     }
-
+ 
     /* Populate vk_frame_time_info. */
     if (gpu_end_time) {
 -      frame->frame_time = (double)(gpu_end_time - gpu_start_time) *
@@ -13033,141 +13209,3 @@ index 3d2cd7d..fd0a692 100644
  
     VkDevice device;
     VkAllocationCallbacks alloc;
-diff --git a/src/amd/compiler/aco_insert_fp_mode.cpp b/src/amd/compiler/aco_insert_fp_mode.cpp
-index d0a6512..f847f61 100644
---- a/src/amd/compiler/aco_insert_fp_mode.cpp
-+++ b/src/amd/compiler/aco_insert_fp_mode.cpp
-@@ -418,6 +418,15 @@ emit_set_mode_block(fp_mode_ctx* ctx, Block* block)
-             instr->opcode = aco_opcode::v_fma_mixlo_f16;
-          else
-             instr->opcode = aco_opcode::v_fma_mixhi_f16;
-+      } else if (instr->opcode == aco_opcode::p_v_add_f32_rtz ||
-+                 instr->opcode == aco_opcode::p_v_mul_f32_rtz) {
-+         instr_state.require(mode_round32, fp_round_tz);
-+         instr_state.require(mode_denorm32, default_state.fields[mode_denorm32]);
-+
-+         if (instr->opcode == aco_opcode::p_v_add_f32_rtz)
-+            instr->opcode = aco_opcode::v_add_f32;
-+         else
-+            instr->opcode = aco_opcode::v_mul_f32;
-       } else if (instr->opcode == aco_opcode::p_v_add_f64_rtne ||
-                  instr->opcode == aco_opcode::p_v_fract_f64_rtne) {
-          instr_state.require(mode_round16_64, fp_round_ne);
-diff --git a/src/amd/compiler/aco_opcodes.py b/src/amd/compiler/aco_opcodes.py
-index e8ac5c3..7f17849 100644
---- a/src/amd/compiler/aco_opcodes.py
-+++ b/src/amd/compiler/aco_opcodes.py
-@@ -942,6 +942,8 @@ VOP2 = {
-    ("v_fmac_legacy_f32",   dst(F32),      src(F32, F32, F32), op(gfx10=0x06, gfx12=-1)), #GFX10.3+, v_fmac_dx9_zero_f32 in GFX11
-    ("v_mul_legacy_f32",    dst(F32),      src(F32, F32), op(0x07, gfx8=0x04, gfx10=0x07)), #v_mul_dx9_zero_f32 in GFX11
-    ("v_mul_f32",           dst(F32),      src(F32, F32), op(0x08, gfx8=0x05, gfx10=0x08)),
-+   ("p_v_add_f32_rtz",     dst(F32),      src(F32, F32), op(-1)), # v_add_f32 rounded toward zero
-+   ("p_v_mul_f32_rtz",     dst(F32),      src(F32, F32), op(-1)), # v_mul_f32 rounded toward zero
-    ("v_mul_i32_i24",       dst(U32),      src(U32, U32), op(0x09, gfx8=0x06, gfx10=0x09)),
-    ("v_mul_hi_i32_i24",    dst(U32),      src(U32, U32), op(0x0a, gfx8=0x07, gfx10=0x0a)),
-    ("v_mul_u32_u24",       dst(U32),      src(U32, U32), op(0x0b, gfx8=0x08, gfx10=0x0b)),
-diff --git a/src/amd/vulkan/nir/radv_nir.h b/src/amd/vulkan/nir/radv_nir.h
-index b46406a..d510f30 100644
---- a/src/amd/vulkan/nir/radv_nir.h
-+++ b/src/amd/vulkan/nir/radv_nir.h
-@@ -53,7 +53,7 @@ bool radv_nir_lower_fs_intrinsics(nir_shader *nir, const struct radv_shader_stag
- bool radv_nir_lower_fs_input_attachment(nir_shader *nir);
-
- bool radv_nir_lower_fs_barycentric(nir_shader *shader, const struct radv_graphics_state_key *gfx_state,
--                                   unsigned num_raster_vertices_per_prim);
-+                                   unsigned num_raster_vertices_per_prim, enum amd_gfx_level gfx_level);
-
- bool radv_nir_lower_intrinsics_early(nir_shader *nir, bool lower_view_index_to_zero);
-
-diff --git a/src/amd/vulkan/nir/radv_nir_lower_fs_barycentric.c b/src/amd/vulkan/nir/radv_nir_lower_fs_barycentric.c
-index 93e49da..51ac811 100644
---- a/src/amd/vulkan/nir/radv_nir_lower_fs_barycentric.c
-+++ b/src/amd/vulkan/nir/radv_nir_lower_fs_barycentric.c
-@@ -16,6 +16,7 @@ typedef struct {
-    bool dynamic_rasterization_samples;
-    unsigned num_rasterization_samples;
-    unsigned num_raster_vertices_per_prim;
-+   bool native_vertex_order;
- } lower_fs_barycentric_state;
-
- static nir_def *
-@@ -141,11 +142,14 @@ lower_line(nir_builder *b, nir_def *p1, nir_def *p2)
- }
-
- static nir_def *
--lower_triangle(nir_builder *b, nir_def *p1, nir_def *p2)
-+lower_triangle(nir_builder *b, nir_def *p1, nir_def *p2, bool native_vertex_order)
- {
-    nir_def *v0_bary[3], *v1_bary[3], *v2_bary[3];
-    nir_def *coords[3];
-
-+   if (native_vertex_order)
-+      return nir_vec3(b, nir_fsub(b, nir_fsub_imm(b, 1.0f, p2), p1), p1, p2);
-+
-    /* Compute the provoking vertex ID:
-     *
-     * quad_id = thread_id >> 2
-@@ -218,7 +222,7 @@ lower_load_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intrin, void *
-          }
-          nir_push_else(b, if_line);
-          {
--            res_triangle = lower_triangle(b, p1, p2);
-+            res_triangle = lower_triangle(b, p1, p2, state->native_vertex_order);
-          }
-          nir_pop_if(b, if_line);
-
-@@ -239,7 +243,7 @@ lower_load_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intrin, void *
-             new_dest = lower_line(b, p1, p2);
-          } else {
-             assert(state->num_raster_vertices_per_prim == 3);
--            new_dest = lower_triangle(b, p1, p2);
-+            new_dest = lower_triangle(b, p1, p2, state->native_vertex_order);
-          }
-       }
-    }
-@@ -251,12 +255,13 @@ lower_load_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intrin, void *
-
- bool
- radv_nir_lower_fs_barycentric(nir_shader *shader, const struct radv_graphics_state_key *gfx_state,
--                              unsigned num_raster_vertices_per_prim)
-+                              unsigned num_raster_vertices_per_prim, enum amd_gfx_level gfx_level)
- {
-    lower_fs_barycentric_state state = {
-       .dynamic_rasterization_samples = gfx_state->dynamic_rasterization_samples,
-       .num_rasterization_samples = gfx_state->ms.rasterization_samples,
-       .num_raster_vertices_per_prim = num_raster_vertices_per_prim,
-+      .native_vertex_order = gfx_level < GFX10_3,
-    };
-
-    return nir_shader_intrinsics_pass(shader, lower_load_barycentric_coord, nir_metadata_none, &state);
-diff --git a/src/amd/vulkan/radv_pipeline_graphics.c b/src/amd/vulkan/radv_pipeline_graphics.c
-index ecb61e0..f58e14a 100644
---- a/src/amd/vulkan/radv_pipeline_graphics.c
-+++ b/src/amd/vulkan/radv_pipeline_graphics.c
-@@ -2550,7 +2550,7 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
-
-    if (stages[MESA_SHADER_FRAGMENT].nir) {
-       NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_lower_fs_barycentric, gfx_state,
--               num_raster_vertices_per_prim);
-+               num_raster_vertices_per_prim, compiler_info->ac->gfx_level);
-
-       /* frag_depth = gl_FragCoord.z broadcasts to all samples of the fragment shader invocation,
-        * so only optimize it away if we know there is only one sample per invocation.
-diff --git a/src/compiler/nir/nir_opt_algebraic.py b/src/compiler/nir/nir_opt_algebraic.py
-index a466f6e..e42b947 100644
---- a/src/compiler/nir/nir_opt_algebraic.py
-+++ b/src/compiler/nir/nir_opt_algebraic.py
-@@ -420,8 +420,11 @@ for sz in (16, 32, 64):
-         ((f'ffma_weak@{sz}(contract)', a, b, c), ('fadd', ('fmul', a, b), c), f'!{keep_ffma_weak}'),
-
-         # Convert ffma_weak to backend supported ops
--        ((f'ffma_weak@{sz}', a, b, c), ('ffma', a, b, c), f'!{keep_ffma_weak} && !{prefers_split} && {has_ffma}'),
--        ((f'ffma_weak@{sz}', a, b, c), ('fadd', ('fmul', a, b), c), f'!{keep_ffma_weak} && ({prefers_split} || {has_fmad} || {has_none})'),
-+        # Contract ffma_weak was already split by the rule above, so every
-+        # ffma_weak reaching here is non-contract and must stay single-rounded:
-+        # use ffma whenever it exists, even on prefers-split chips.
-+        ((f'ffma_weak@{sz}', a, b, c), ('ffma', a, b, c), f'!{keep_ffma_weak} && {has_ffma}'),
-+        ((f'ffma_weak@{sz}', a, b, c), ('fadd', ('fmul', a, b), c), f'!{keep_ffma_weak} && !{has_ffma} && ({has_fmad} || {has_none})'),
-     ]
-
- optimizations += [
