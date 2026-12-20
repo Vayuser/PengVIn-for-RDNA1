@@ -109,6 +109,12 @@ cargo build --release -p pengvin
 
 ## Community Benchmarks
 
+Community-submitted results (not independently verified; missing fields are marked `missing`):
+
+| User | GPU / VRAM / Clocks | CPU / RAM | Distro / Kernel / ReBAR | Settings | Avg FPS / 1% Low | Stability / Notes |
+| :--- | :--- | :--- | :--- | :--- | :---: | :--- |
+| [podval88](https://github.com/podval88) ([#1](https://github.com/bobcatchris/PengVIn-for-RDNA1/issues/1)) | RX 5700 / 8 GB / 1700 | Xeon 2667v4 / 32 GB | CachyOS / missing / missing | 1080p, Quality 67%, 2× FG | 21–30 FPS / missing | Good; follow-up: 30–60 FPS with FSR 3 50%, FG off |
+
 Running **PengVIn-RDNA1** on an **RX 5700 / 5700 XT**, **RX 5600 XT**, **RX 5500 XT**, **BC-160**, **V520**, or **V540**? [Share your FPS report](../../issues/new?template=fps-report.md) to get added to the benchmark table:
 
 * **GPU / VRAM / Clocks**
