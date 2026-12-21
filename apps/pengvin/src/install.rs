@@ -437,7 +437,21 @@ pub fn update(
         return Ok(Updated::Already(current.commit));
     }
     fit_config(reporter, &current.exe);
+    note_mesa_pin(reporter);
     Ok(Updated::To(current.commit))
+}
+
+/// Shares the Mesa pin helper with update: warn when the bundled RADV marker is stale or unreadable.
+/// Read-only; never rebuilds Mesa.
+fn note_mesa_pin(reporter: &Reporter) {
+    use crate::setup::mesa::{Mesa, MesaPinStatus};
+    let Ok(resolved) = crate::settings::resolve(None, None, &[]) else { return };
+    let report = Mesa::of(&resolved.settings).pin_report(true);
+    if matches!(report.status, MesaPinStatus::Stale | MesaPinStatus::Unknown)
+        && let Some(warning) = report.warning
+    {
+        reporter.note(&format!("update: {warning}"));
+    }
 }
 
 fn fit_config(reporter: &Reporter, exe: &Path) {
