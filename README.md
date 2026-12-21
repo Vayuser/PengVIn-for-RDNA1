@@ -58,6 +58,8 @@ This fork fixes the fault without disabling `mesh_stream` or local VRAM placemen
 * **Upstream `0.3.0` fast paths & RDNA 2–4 parity intact:** Keeps upstream's `Gfx10_1` shader translator and `mesh_via_compute` paths untouched. RDNA 2, 3, and 4 cards run their standard upstream paths and inherit the `pager_vram` fix.
 * **RDNA 1 RADV provoking-vertex fixes:** `patches/mesa.patch` includes three functional gates (`radv_nir_lower_abi.c`, `radv_shader.c`, `radv_shader_info.c`) that restrict `LOAD_PROVOKING_VTX` handling to `gfx_level >= GFX10_3`, so `pengvin setup mesa` builds the matching RDNA 1 RADV driver out of the box.
 * **Direct GitHub installer:** Replaced the Radicle/Distrobox installer with a standard GitHub `install.sh` (`install`, `--check`, `--update`).
+* **GitHub updater fixes (v0.3.0-rdna1.2):** `install.sh --check` now performs a bounded, read-only lookup against the canonical `bit-twins/PengVIn-for-RDNA1` repository and prints only the 40-character commit SHA; updates fetch that canonical repository directly, and retired unstable/restore/clean-build options are disabled gracefully for legacy saved preferences.
+* **Opt-in custom FSR 4 DLL (`paths.custom_fsr4_dll`):** Optional third-party FidelityFX Vulkan upscalers can be selected without replacing the pinned files in `deps/fsr4`; see [Optional: Third-Party Vulkan Upscalers](#optional-third-party-vulkan-upscalers).
 
 ---
 
@@ -77,7 +79,7 @@ This fork fixes the fault without disabling `mesh_stream` or local VRAM placemen
 ### Option A: Automated Installer
 
 ```bash
-git clone https://github.com/bobcatchris/PengVIn-for-RDNA1.git
+git clone https://github.com/bit-twins/PengVIn-for-RDNA1.git
 cd PengVIn-for-RDNA1
 ./install.sh
 ```
@@ -86,7 +88,7 @@ cd PengVIn-for-RDNA1
 
 ```bash
 # 1. Clone the repo
-git clone https://github.com/bobcatchris/PengVIn-for-RDNA1.git
+git clone https://github.com/bit-twins/PengVIn-for-RDNA1.git
 cd PengVIn-for-RDNA1
 
 # 2. Build PengVIn-RDNA1
@@ -105,6 +107,34 @@ cargo build --release -p pengvin
 * The verified Navi 12 baseline used the `performance` CPU governor, `display.upscaler=title` (Quality 67%), Frame Generation off, `mesh_via_compute=true`, pager card placement on, and all eight `run.rdna1_*` flags set to `false`.
 * **2× Frame Generation (8 GB GPUs):** Launch with `--set display.upscaler=fsr3 --set display.frame_generation=fsr` (or `fsr4`, which falls back to FSR 3.1.6 Quality on RDNA 1). Note that `display.upscaler=title` does not activate Frame Generation, and 2× FG uses ~7.8 GiB peak VRAM (keep FG off on 6 GB cards).
 
+### Updating from v0.3.0-rdna1.1 or earlier
+
+Launchers built before v0.3.0-rdna1.2 (`78d3af0` / `2236850`) embed the old updater call and can fail with exit 12. Update once from a terminal with the new installer:
+
+```bash
+git clone https://github.com/bit-twins/PengVIn-for-RDNA1.git /tmp/pengvin-rdna1.2 && /tmp/pengvin-rdna1.2/install.sh --update
+```
+
+After that one-time update, future **Check** and **Update** actions in the launcher work normally. Build tools are required for the one-time update, the same as a fresh install.
+
+---
+
+## Optional: Third-Party Vulkan Upscalers
+
+PengVIn can serve a user-supplied FidelityFX Vulkan upscaler DLL instead of the pinned stock AMD upscaler. Nothing third-party is bundled or downloaded by PengVIn, and the stock frame generation DLL and license in `deps/fsr4` remain pinned and verified.
+
+1. Put the DLL somewhere you control, for example `~/.local/share/PengVIn/custom/amd_fidelityfx_upscaler_vk.dll`.
+2. Point `config.toml` at it:
+
+   ```toml
+   [paths]
+   custom_fsr4_dll = "/home/you/.local/share/PengVIn/custom/amd_fidelityfx_upscaler_vk.dll"
+   ```
+
+   You can also pass `--set paths.custom_fsr4_dll=/path/to/amd_fidelityfx_upscaler_vk.dll` for one launch. Select `display.upscaler = "fsr4"`. If the configured file is missing or unreadable, PengVIn stops with a clear configuration error before launch. Remove the key to return to the pinned stock upscaler.
+
+Canonical Navi 12 result with a user-supplied HelixSR `HLX FSR 4` 3.4.1 DLL (`1900 MHz`, 1280×720 → 1920×1080 Quality 67%, frame generation off): **32.4 FPS native**, with provider `HLX FSR 4 (4.1.2)` tier 3. With 2× FG, the same configuration measured **61.1 FPS presented** in spins and **45.3 FPS presented** in the paced built-in benchmark. On 8 GB cards this is a strict VRAM floor: roughly **320–400 MiB free VRAM** at worst. Third-party DLLs are user-supplied and not supported by PengVIn's authors; check their source and license yourself.
+
 ---
 
 ## Community Benchmarks
@@ -113,7 +143,7 @@ Community-submitted results (not independently verified; missing fields are mark
 
 | User | GPU / VRAM / Clocks | CPU / RAM | Distro / Kernel / ReBAR | Settings | Avg FPS / 1% Low | Stability / Notes |
 | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
-| [podval88](https://github.com/podval88) ([#1](https://github.com/bobcatchris/PengVIn-for-RDNA1/issues/1)) | RX 5700 / 8 GB / 1700 | Xeon 2667v4 / 32 GB | CachyOS / missing / missing | 1080p, Quality 67%, 2× FG | 21–30 FPS / missing | Good; follow-up: 30–60 FPS with FSR 3 50%, FG off |
+| [podval88](https://github.com/podval88) ([#1](https://github.com/bit-twins/PengVIn-for-RDNA1/issues/1)) | RX 5700 / 8 GB / 1700 | Xeon 2667v4 / 32 GB | CachyOS / missing / missing | 1080p, Quality 67%, 2× FG | 21–30 FPS / missing | Good; follow-up: 30–60 FPS with FSR 3 50%, FG off |
 
 Running **PengVIn-RDNA1** on an **RX 5700 / 5700 XT**, **RX 5600 XT**, **RX 5500 XT**, **BC-160**, **V520**, or **V540**? [Share your FPS report](../../issues/new?template=fps-report.md) to get added to the benchmark table:
 
