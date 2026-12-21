@@ -172,6 +172,18 @@ Running **PengVIn-RDNA1** on an **RX 5700 / 5700 XT**, **RX 5600 XT**, **RX 5500
 
 ---
 
+## Contributing & Maintenance
+
+RDNA 1 maintenance follows a sustainable cadence: major upstream PengVIn rebases plus focused, tested RDNA 1 fixes. Contributions are welcome from Linux, Rust, and RADV developers, especially RX 5700 / RX 5700 XT owners for testing and triage. See [CONTRIBUTING.md](CONTRIBUTING.md) for hard rules and minimum PR checks.
+
+## Support
+
+`PengVIn-for-RDNA1` is free and open-source. If you'd like to help cover dev/API token costs and test-rig power, voluntary tips are welcome on [Ko-fi](https://ko-fi.com/bobcatchris) or [Buy Me a Coffee](https://buymeacoffee.com/bobcatchris).
+
+Tips are optional and do not paywall builds, prioritize fixes, or create any support or SLA promise.
+
+---
+
 ## Credits & License
 
 * Built on upstream **PengVIn** (hosted on Radicle). All credit for the core runtime, shader translator, and RADV patches goes to the upstream PengVIn developers.

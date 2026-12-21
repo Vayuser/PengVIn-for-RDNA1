@@ -1,0 +1,80 @@
+name: Bug report
+description: Report a reproducible problem with PengVIn-for-RDNA1 on RDNA 1.
+title: "[Bug] "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please keep reports DMCA-clean: no commercial game title names, executable filenames, leaked folder or scene names, or screenshots. Paste redacted text logs only.
+  - type: input
+    id: gpu_vram
+    attributes:
+      label: GPU model and VRAM
+      description: Include the model, PCI ID if known, and explicitly state 8 GB vs 6 GB.
+      placeholder: "e.g. Radeon RX 5700 XT, 8 GB"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: PengVIn version / commit SHA
+      description: From the launcher, release tag, or `pengvin --version` plus the installed folder prefix.
+      placeholder: "e.g. v0.3.0-rdna1.2, commit prefix 12 hex characters"
+    validations:
+      required: true
+  - type: input
+    id: driver_source
+    attributes:
+      label: Vulkan driver / Mesa ICD source
+      description: Bundled patched RADV, external diag or system Mesa, and radv_patch status if available.
+      placeholder: "bundled | external manifest | system; radv_patch match/stale/unknown/not-bundled"
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant configuration (redacted)
+      description: Upscaler and quality, custom_fsr4_dll set or unset, frame_generation on/off, frame_start, and RDNA 1 flags. Remove personal paths and any non-DMCA-safe names.
+      placeholder: |
+        upscaler = fsr4
+        custom_fsr4_dll = set | unset
+        frame_generation = off
+        frame_start = off
+        run.rdna1_* = false
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Minimal steps to reproduce. Describe the game scene generically; do not include title names, executable names, or screenshots.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log tail (text only, redacted)
+      description: Paste the last relevant log lines as text. Remove game title names, leaked paths, scene names, executable names, and screenshots.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs actual behavior
+      description: What happened and what you expected instead.
+    validations:
+      required: true
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Confirmations
+      options:
+        - label: I included GPU/VRAM, PengVIn version/commit, Vulkan driver/ICD source, configuration, reproduction steps, and redacted text logs.
+          required: true
+        - label: I did not include game titles, executable or leaked folder/scene names, or screenshots.
+          required: true
+        - label: I confirm there are no closed-source DLLs attached or requested to be bundled.
+          required: true
