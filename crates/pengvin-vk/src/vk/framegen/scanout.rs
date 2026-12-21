@@ -130,6 +130,9 @@ unsafe fn present(queue: usize, info: *const c_void) -> Option<i32> {
     let (domain, deadline) = {
         let mut guard = FEEDBACK.lock().unwrap_or_else(|e| e.into_inner());
         let f = guard.as_mut().filter(|f| f.swapchain == sc)?;
+        if !f.anchor.timing_enabled {
+            return None;
+        }
         shown::reports(ctx, get, sc, |kind, id, time| {
             let out = time.and_then(|t| shown::scanout_ns(ctx, sc, &f.domains, kind, id, t));
             f.anchor.record_scanout(out.unwrap_or_default());
@@ -154,16 +157,20 @@ unsafe fn present(queue: usize, info: *const c_void) -> Option<i32> {
     crate::pacing::sleep_until(deadline);
     let now = crate::frame::monotonic_ns();
     let res = unsafe { send(queue, &pi) };
-    if matches!(res, VK_SUCCESS | VK_SUBOPTIMAL_KHR) {
-        let mut guard = FEEDBACK.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(f) = guard.as_mut().filter(|f| f.swapchain == sc) {
-            f.anchor.record_call(now);
+    let mut guard = FEEDBACK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = guard.as_mut().filter(|f| f.swapchain == sc) {
+        // Like shown::time_asked, only pair Mesa's anonymous timing records with VK_SUCCESS.
+        // In particular a suboptimal present is accepted but need not leave a timing record.
+        f.anchor.record_present(now, res == VK_SUCCESS);
+        if res != VK_SUCCESS {
+            tracing::debug!(result = res, "frame generation: scanout feedback off until swapchain recreation");
         }
     }
     Some(res)
 }
 
 struct PresentAnchor {
+    timing_enabled: bool,
     last_out_ns: u64,
     step_ema_ns: f64,
     p2s_floor_ns: f64,
@@ -179,6 +186,7 @@ impl PresentAnchor {
 
     const fn new() -> Self {
         Self {
+            timing_enabled: true,
             last_out_ns: 0,
             step_ema_ns: 0.0,
             p2s_floor_ns: Self::DEFAULT_P2S_FLOOR_NS,
@@ -186,19 +194,21 @@ impl PresentAnchor {
         }
     }
 
-    #[cfg(test)]
-    fn reset(&mut self) {
-        self.last_out_ns = 0;
-        self.step_ema_ns = 0.0;
-        self.p2s_floor_ns = Self::DEFAULT_P2S_FLOOR_NS;
-        self.call_times.clear();
-    }
-
-    fn record_call(&mut self, call_ns: u64) {
-        self.call_times.push_back(call_ns);
+    fn record_present(&mut self, call_ns: u64, recorded: bool) {
+        if !recorded {
+            // The driver may not have queued a record. Do not line up any later records
+            // with the wrong calls, or use stale feedback to delay a later present.
+            self.timing_enabled = false;
+            self.call_times.clear();
+        } else if self.timing_enabled {
+            self.call_times.push_back(call_ns);
+        }
     }
 
     fn record_scanout(&mut self, out_ns: u64) {
+        if !self.timing_enabled {
+            return;
+        }
         let call_ns = self.call_times.pop_front();
         if out_ns == 0 || out_ns <= self.last_out_ns {
             return;
@@ -231,7 +241,8 @@ impl PresentAnchor {
     }
 
     fn compute_nudge_ns(&self, now_ns: u64) -> u64 {
-        if self.last_out_ns == 0
+        if !self.timing_enabled
+            || self.last_out_ns == 0
             || self.step_ema_ns < Self::MIN_STEP_FOR_NUDGE_NS
             || now_ns < self.last_out_ns
             || now_ns - self.last_out_ns >= Self::MAX_FRESH_GAP_NS
@@ -262,7 +273,7 @@ mod present_anchor_tests {
         let t0 = 1_000_000_000u64;
         for i in 0..4u64 {
             let out = t0 + i * 12_500_000;
-            a.record_call(out - 1_200_000);
+            a.record_present(out - 1_200_000, true);
             a.record_scanout(out);
         }
         let last = t0 + 3 * 12_500_000;
@@ -280,8 +291,38 @@ mod present_anchor_tests {
         assert_eq!(a.compute_nudge_ns(last + 60_000_000), 0);
         assert_eq!(a.compute_nudge_ns(last - 1_000_000), 0);
 
-        a.reset();
+        let fresh_swapchain = PresentAnchor::new();
+        assert_eq!(fresh_swapchain.compute_nudge_ns(last + 8_000_000), 0);
+    }
+
+    #[test]
+    fn a_present_without_confirmed_timing_stops_the_fifo_until_recreated() {
+        let mut a = PresentAnchor::new();
+        let t0 = 1_000_000_000;
+        for i in 0..3 {
+            let out = t0 + i * 12_500_000;
+            a.record_present(out - 1_200_000, true);
+            a.record_scanout(out);
+        }
+        let last = a.last_out_ns;
+        assert_ne!(a.compute_nudge_ns(last + 8_000_000), 0);
+
+        a.record_present(last + 9_000_000, true); // An earlier accepted call is still pending.
+        a.record_present(last + 10_000_000, false);
+        assert!(!a.timing_enabled);
+        assert!(a.call_times.is_empty());
+        a.record_scanout(last + 11_000_000); // A late record cannot restart pacing.
+        a.record_present(last + 12_000_000, true);
+        assert!(a.call_times.is_empty());
+        assert_eq!(a.last_out_ns, last);
         assert_eq!(a.compute_nudge_ns(last + 8_000_000), 0);
+
+        let mut fresh_swapchain = PresentAnchor::new();
+        assert!(fresh_swapchain.timing_enabled);
+        fresh_swapchain.record_present(last + 20_000_000, true);
+        assert_eq!(fresh_swapchain.call_times.len(), 1);
+        fresh_swapchain.record_scanout(last + 22_000_000);
+        assert!(fresh_swapchain.call_times.is_empty());
     }
 
     #[test]
@@ -290,7 +331,7 @@ mod present_anchor_tests {
         let t0 = 2_000_000_000u64;
         for i in 0..4u64 {
             let out = t0 + i * 8_333_000;
-            a.record_call(out - 1_200_000);
+            a.record_present(out - 1_200_000, true);
             a.record_scanout(out);
         }
         let last = t0 + 3 * 8_333_000;
