@@ -300,7 +300,9 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
     }
     let host_dll = HostPolicy::default().allows(&file)
         || (file.eq_ignore_ascii_case("vulkan-1.dll")
-            && (super::fidelityfx::xess::requested() || pengvin_gpu::vk::dlssg::apex::available()));
+            && (super::fidelityfx::serving()
+                || super::fidelityfx::xess::requested()
+                || pengvin_gpu::vk::dlssg::apex::available()));
     if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(&file)) {
         if load {
             tracing::info!(dll = file, "loaded as a pseudo module");

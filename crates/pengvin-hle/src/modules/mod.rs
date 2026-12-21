@@ -17,6 +17,7 @@ pub(crate) mod rpcrt4;
 pub(crate) mod speech;
 pub(crate) mod storage;
 pub mod title_set;
+pub(crate) mod ucrt_shims;
 pub(crate) mod xasync;
 pub(crate) mod xg;
 pub(crate) mod xgame;
@@ -57,6 +58,7 @@ fn all_for(host_structures: bool) -> Vec<HleModule> {
     all.push(apu::module());
     all.push(dstorage::module());
     all.push(files::module());
+    all.push(ucrt_shims::module());
     all.push(rpcrt4::module());
     all.push(xmem::module());
     all.push(xsystem::module());

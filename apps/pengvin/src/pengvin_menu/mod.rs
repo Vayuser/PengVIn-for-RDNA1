@@ -182,7 +182,7 @@ pub fn prepare_boot_output(data_dir: &Path) {
 
     let ups = config::upscaler_backend();
     let qual = config::upscaler_quality();
-    let fsr_files = crate::settings::get().paths.fsr4().join(pengvin_hle::modules::fidelityfx::DLL).is_file();
+    let fsr_files = crate::settings::get().paths.fsr4_upscaler().is_file();
     let preset = display.fidelityfx().preset().filter(|_| fsr_files || display.upscaler == pengvin_loader::resolution::Upscaler::Xess);
     let fsr_active = preset.is_some();
     match preset {

@@ -728,12 +728,14 @@ fn session_event(run_id: &str, at_ns: u64, event: BenchmarkSessionEvent) {
             run.upscaling = Some((active, dispatches));
         }
         let confirmed = run.upscaling.is_some_and(|(provider, start)| provider == active && dispatches > start);
+        let custom_fsr4 = crate::settings::get().paths.custom_fsr4_dll.is_some();
         let upscaler = match active.provider() {
             _ if !confirmed => String::new(),
             Provider::Fsr3 => format!("fsr3:{quality}"),
             Provider::Fsr4 => format!("fsr4:{quality}"),
             Provider::Dlss => format!("{}:{quality}", active.dlss().tag()),
             Provider::Xess => format!("xess:{quality}"),
+            Provider::Unknown if custom_fsr4 => format!("fsr4:{quality}"),
             Provider::Unknown => String::new(),
         };
         run.unsent.push(Message::BenchmarkDisplay {

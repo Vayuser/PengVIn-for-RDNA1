@@ -204,10 +204,11 @@ fn fsr4_asked() -> Option<pengvin_loader::resolution::Fsr4Preset> {
         settings.display.upscaler == pengvin_loader::resolution::Upscaler::Fsr3,
     );
     let dir = settings.paths.fsr4();
+    let upscaler = settings.paths.fsr4_upscaler();
     if preset.is_none() {
         pengvin_hle::modules::fidelityfx::defer_attach();
     }
-    match pengvin_hle::modules::fidelityfx::ask(&dir) {
+    match pengvin_hle::modules::fidelityfx::ask_with(&dir, Some(&upscaler)) {
         Ok(what) => {
             println!("fsr4: {what}{}", if preset.is_some() { "" } else { " (ready for the menu to switch to)" });
             preset
@@ -350,6 +351,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
 
     let settings = crate::settings::get();
     let display = &settings.display;
+    let upscaler = settings.paths.fsr4_upscaler();
     pengvin_hle::modules::fidelityfx::models::choose(display.fsr4_model);
     pengvin_hle::modules::fidelityfx::set_sharpness(display.fsr_sharpness);
     let rr_dir = (execute && settings.amd_ray_regeneration()).then(|| settings.paths.ray_regeneration());
@@ -361,8 +363,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         pengvin_gpu::external::want_fp8();
     }
     let xess = execute && display.upscaler == pengvin_loader::resolution::Upscaler::Xess;
-    let shared = execute && settings.live_upscaling()
-        && settings.paths.fsr4().join(pengvin_hle::modules::fidelityfx::DLL).is_file();
+    let shared = execute && settings.live_upscaling() && upscaler.is_file();
     if shared {
         pengvin_hle::modules::fidelityfx::enable_switching(
             display.upscaler, display.upscaler_quality,
@@ -371,7 +372,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         ).map_err(anyhow::Error::msg)?;
     }
     let fsr4 = if xess && !shared {
-        pengvin_hle::modules::fidelityfx::xess::ask(&settings.paths.xess(), &settings.paths.fsr4(), display.upscaler_quality)
+        pengvin_hle::modules::fidelityfx::xess::ask_with(&settings.paths.xess(), &settings.paths.fsr4(), Some(&upscaler), display.upscaler_quality)
             .map_err(anyhow::Error::msg)?;
         Some(display.upscaler_quality)
     } else if execute {

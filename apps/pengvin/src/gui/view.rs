@@ -9,7 +9,7 @@ use pengvin_gui::{
     StepState,
 };
 
-use pengvin_hle::modules::fidelityfx::{DLL, FRAMEGEN_DLL};
+use pengvin_hle::modules::fidelityfx::FRAMEGEN_DLL;
 use pengvin_loader::frame_rate::Interval;
 use pengvin_loader::resolution::{Fsr4Preset, Upscaler};
 
@@ -187,6 +187,7 @@ fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]
     use crate::settings::FrameGeneration;
     let display = &resolved.settings.display;
     let fsr_path = resolved.settings.paths.fsr4();
+    let fsr_upscaler = resolved.settings.paths.fsr4_upscaler();
     let fsr_gen = display.frame_generation == FrameGeneration::Fsr;
     let mfg = fsr_gen && display.frame_generation_frames.get() >= 3;
     entries.retain(|entry| match entry.key.as_str() {
@@ -278,7 +279,7 @@ fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]
                     Upscaler::Xess if !resolved.settings.verified_xess() => "XeSS installs before launch.",
                     Upscaler::Xess => "Intel XeSS on Vulkan.",
                     Upscaler::Dlss if !Step::Dlss.installed(&resolved.settings) => "Missing models install before launch. The first download can exceed 1 GB.",
-                    _ if fsr && !fsr_path.join(DLL).is_file() => "AMD FSR installs before launch.",
+                    _ if fsr && !fsr_upscaler.is_file() => "AMD FSR installs before launch.",
                     _ => "Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install in Setup.",
                 };
             }

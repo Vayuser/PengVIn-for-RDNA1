@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::mem::offset_of;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, OnceLock};
 use pengvin_gpu::external::dlss;
@@ -278,7 +278,8 @@ macro_rules! once {
     }};
 }
 
-static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+static DIR: OnceLock<PathBuf> = OnceLock::new();
+static UPSCALER: OnceLock<PathBuf> = OnceLock::new();
 
 fn framegen_asked() -> bool {
     crate::settings::settings().frame_generation
@@ -286,12 +287,23 @@ fn framegen_asked() -> bool {
 
 /// Call before the import registry is first built (once) so the title's own console DLL is not mapped.
 pub fn ask(dir: &Path) -> Result<String, String> {
+    ask_with(dir, None)
+}
+
+/// As [`ask`], with an optional custom upscaler DLL path while frame generation stays in `dir`.
+pub fn ask_with(dir: &Path, upscaler: Option<&Path>) -> Result<String, String> {
     let dir = std::path::absolute(dir).map_err(|e| e.to_string())?;
-    if (switching() || !xess::requested()) && !dir.join(DLL).is_file() {
-        return Err(format!("no {DLL} in {}", dir.display()));
+    let stock = dir.join(DLL);
+    let upscaler = match upscaler {
+        Some(path) => std::path::absolute(path).map_err(|e| e.to_string())?,
+        None => stock.clone(),
+    };
+    if (switching() || !xess::requested()) && !upscaler.is_file() {
+        return Err(format!("no {DLL} at {}", upscaler.display()));
     }
     let framegen = dir.join(FRAMEGEN_DLL).is_file();
     DIR.set(dir.clone()).ok().ok_or_else(|| String::from("FidelityFX is already asked for"))?;
+    UPSCALER.set(upscaler.clone()).ok().ok_or_else(|| String::from("FidelityFX is already asked for"))?;
     // FSR 4's FP8 network runs on FP8 cooperative matrices: the device is made with them only for it.
     if switching() || !xess::requested() {
         pengvin_gpu::external::want_fp8();
@@ -302,6 +314,8 @@ pub fn ask(dir: &Path) -> Result<String, String> {
     }
     let mut what = if xess::requested() && !switching() {
         String::from("Intel XeSS on Vulkan")
+    } else if upscaler != stock {
+        format!("AMD's FidelityFX upscaler from {} (custom)", upscaler.display())
     } else {
         format!("AMD's FidelityFX upscaler from {}", dir.display())
     };
@@ -366,7 +380,9 @@ fn host() -> Option<&'static Host> {
 }
 
 fn serve_from(dir: &Path) -> Result<String, String> {
-    let (host, version, base) = load(dir, DLL)?;
+    let upscaler = UPSCALER.get().map_or_else(|| dir.join(DLL), Clone::clone);
+    let custom = upscaler != dir.join(DLL);
+    let (host, version, base) = load_path(&upscaler, DLL)?;
     // SAFETY: the DLL was just mapped and attached; no context exists yet.
     match unsafe { models::hook(base) } {
         Ok(()) => tracing::info!(chosen = models::chosen().short(), "FidelityFX: FSR 4's network is PengVIn's to choose"),
@@ -379,7 +395,10 @@ fn serve_from(dir: &Path) -> Result<String, String> {
     HOST.set(host).ok().ok_or_else(|| String::from("FidelityFX is already served"))?;
     let names: Vec<_> = without_device.into_iter().map(|(_, n)| n).collect();
     let what = format!("AMD's FidelityFX upscaler {version} (FSR 4 where the device can run it; without a device it offers {})", names.join(", "));
-    tracing::info!(folder = %dir.display(), what, "FidelityFX: AMD's upscaler DLL serves the title's upscaler");
+    tracing::info!(folder = %dir.display(), upscaler = %upscaler.display(), custom, what, "FidelityFX: AMD's upscaler DLL serves the title's upscaler");
+    if custom {
+        tracing::info!(dll = %upscaler.display(), "FidelityFX: custom FSR 4 upscaler DLL is active");
+    }
     Ok(what)
 }
 
@@ -435,19 +454,23 @@ pub fn set_sharpness(strength: crate::settings::FsrSharpness) {
 /// After `NativeTitle::finish`, on a thread with a TEB, once the title's runtime DLLs it imports
 /// are mapped and attached.
 pub unsafe fn map(dir: &Path, dll: &str) -> Result<(usize, Option<String>), String> {
-    let path = dir.join(dll);
-    let version = std::fs::read(&path).ok().and_then(|file| pengvin_win32::version::file_version(&file));
+    unsafe { map_path(&dir.join(dll), dll) }
+}
+
+unsafe fn map_path(path: &Path, dll: &str) -> Result<(usize, Option<String>), String> {
+    let dir = path.parent().ok_or_else(|| format!("no parent folder for {}", path.display()))?;
+    let version = std::fs::read(path).ok().and_then(|file| pengvin_win32::version::file_version(&file));
     let resolver = crate::HleResolver::new(crate::HostPolicy::none());
     // SAFETY: the caller's contract; the runtime DLLs are bound by name.
     let (base, late) = unsafe { pengvin_loader::load_late(dll, dir, &|_| false, &resolver, false) }
         .map_err(|e| format!("cannot load {dll}: {e:#}"))?
-        .ok_or_else(|| format!("no {dll} in {}", dir.display()))?;
+        .ok_or_else(|| format!("no {dll} at {}", path.display()))?;
     let missing: Vec<&String> = late.iter().flat_map(|l| &l.bound.missing).collect();
     if !missing.is_empty() {
         return Err(format!("{dll} imports what nothing answers natively: {missing:?}"));
     }
-    crate::runtime::set_image_path(base, &path);
-    tracing::info!(dll, version = version.as_deref().unwrap_or("none"), base = format_args!("{base:#x}"), "FidelityFX: AMD's DLL loaded");
+    crate::runtime::set_image_path(base, path);
+    tracing::info!(dll, path = %path.display(), version = version.as_deref().unwrap_or("none"), base = format_args!("{base:#x}"), "FidelityFX: AMD's DLL loaded");
     Ok((base, version))
 }
 
@@ -475,9 +498,13 @@ fn bind_mfg(dir: &Path, amd: &Host) -> Result<Option<(Host, u32)>, String> {
 }
 
 fn load(dir: &Path, dll: &str) -> Result<(Host, String, usize), String> {
+    load_path(&dir.join(dll), dll)
+}
+
+fn load_path(path: &Path, dll: &str) -> Result<(Host, String, usize), String> {
     // SAFETY: `attach`'s caller is after `finish`, on a thread with a TEB, the title's runtime
     // DLLs attached.
-    let (base, version) = unsafe { map(dir, dll) }?;
+    let (base, version) = unsafe { map_path(path, dll) }?;
     let version = version.unwrap_or_else(|| String::from("with no version resource"));
     let export = |name: &str| {
         pengvin_loader::proc_address(base, name, &|_, _| None).ok_or_else(|| format!("{dll} exports no {name}"))

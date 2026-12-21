@@ -23,9 +23,13 @@ static API: OnceLock<Api> = OnceLock::new();
 static CONTEXTS: Mutex<BTreeMap<usize, Arc<Mutex<Option<Context>>>>> = Mutex::new(BTreeMap::new());
 
 pub fn ask(dir: &Path, framegen_dir: &Path, quality: Fsr4Preset) -> Result<(), String> {
+    ask_with(dir, framegen_dir, None, quality)
+}
+
+pub fn ask_with(dir: &Path, framegen_dir: &Path, upscaler: Option<&Path>, quality: Fsr4Preset) -> Result<(), String> {
     offer(dir, quality)?;
     xess::request();
-    super::ask(framegen_dir)?;
+    super::ask_with(framegen_dir, upscaler)?;
     Ok(())
 }
 

@@ -346,6 +346,9 @@ impl Plan {
         if let Some(problem) = driver.problem(settings) {
             problems.push(Failure::Driver(problem));
         }
+        if let Some(problem) = settings.paths.custom_fsr4_error() {
+            problems.push(Failure::Config(problem));
+        }
         if settings.input.keyboard_mouse && let rico::settings::KeyBinds::File(path) = &settings.input.key_binds
             && let Err(why) = crate::settings::binding_file(path)
         {

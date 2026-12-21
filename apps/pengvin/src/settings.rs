@@ -72,6 +72,9 @@ pengvin_core::section! {
         #[title = "Components"]
         #[help = "Patched RADV and AMD FSR files."]
         pub deps: Place = Place::new(paths::data_home().join("deps")),
+        #[title = "Custom FSR 4 DLL"]
+        #[help = "Optional user-supplied amd_fidelityfx_upscaler_vk.dll to serve FSR 4 instead of the pinned stock upscaler; stock frame generation and license stay verified in deps/fsr4."]
+        pub custom_fsr4_dll: Option<Place> = None,
     }
 }
 
@@ -122,6 +125,22 @@ impl Paths {
 
     pub fn fsr4(&self) -> PathBuf {
         self.deps.join("fsr4")
+    }
+
+    pub fn fsr4_upscaler(&self) -> PathBuf {
+        self.custom_fsr4_dll
+            .as_deref()
+            .map_or_else(|| self.fsr4().join(pengvin_hle::modules::fidelityfx::DLL), Path::to_path_buf)
+    }
+
+    pub fn custom_fsr4_error(&self) -> Option<String> {
+        let custom = self.custom_fsr4_dll.as_deref()?;
+        if !custom.is_file() {
+            return Some(format!("paths.custom_fsr4_dll: {} is not a file", custom.display()));
+        }
+        std::fs::File::open(custom)
+            .err()
+            .map(|error| format!("paths.custom_fsr4_dll: cannot read {}: {error}", custom.display()))
     }
 }
 
@@ -2806,5 +2825,28 @@ mod_menu = false
         assert_eq!(clean.villain_wear, Some(false));
         assert_eq!(clean.cheat_menu, Some(false));
         assert_eq!(clean.villain_wear_dir, Some(PathBuf::from("/custom/vw")));
+    }
+
+    #[test]
+    fn custom_fsr4_dll_validates_and_becomes_the_upscaler_path() {
+        let mut defaults = Settings::default();
+        assert!(defaults.paths.custom_fsr4_dll.is_none());
+        assert_eq!(
+            defaults.paths.fsr4_upscaler(),
+            defaults.paths.fsr4().join(pengvin_hle::modules::fidelityfx::DLL)
+        );
+        assert!(defaults.paths.custom_fsr4_error().is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.dll");
+        defaults.paths.custom_fsr4_dll = Some(Place::new(missing.clone()));
+        assert_eq!(defaults.paths.fsr4_upscaler(), missing);
+        assert!(defaults.paths.custom_fsr4_error().expect("missing custom DLL").contains("paths.custom_fsr4_dll"));
+
+        let present = dir.path().join("custom.dll");
+        std::fs::write(&present, b"user supplied").unwrap();
+        defaults.paths.custom_fsr4_dll = Some(Place::new(present.clone()));
+        assert_eq!(defaults.paths.fsr4_upscaler(), present);
+        assert!(defaults.paths.custom_fsr4_error().is_none());
     }
 }

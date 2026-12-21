@@ -223,6 +223,7 @@ pub struct Sdk {
     name: &'static str,
     url: &'static str,
     pieces: &'static [Piece],
+    skip_upscaler: bool,
 }
 
 impl Sdk {
@@ -232,6 +233,7 @@ impl Sdk {
             name: "AMD FSR",
             url: FSR,
             pieces: &AMD,
+            skip_upscaler: settings.paths.custom_fsr4_dll.is_some(),
         }
     }
 
@@ -241,6 +243,7 @@ impl Sdk {
             name: "Intel XeSS",
             url: XESS,
             pieces: &INTEL,
+            skip_upscaler: false,
         }
     }
 
@@ -250,7 +253,14 @@ impl Sdk {
             name: "Intel XeFG",
             url: XESS,
             pieces: &XEFG,
+            skip_upscaler: false,
         }
+    }
+
+    fn pieces(&self) -> impl Iterator<Item = &'static Piece> + '_ {
+        self.pieces
+            .iter()
+            .filter(move |piece| !(self.skip_upscaler && piece.name == DLL))
     }
 
     fn source(&self, piece: &Piece) -> Download {
@@ -274,12 +284,11 @@ impl Sdk {
     }
 
     pub fn downloads(&self) -> Vec<Download> {
-        self.pieces.iter().map(|piece| self.source(piece)).collect()
+        self.pieces().map(|piece| self.source(piece)).collect()
     }
 
     fn lacking(&self) -> impl Iterator<Item = &'static Piece> + '_ {
-        self.pieces
-            .iter()
+        self.pieces()
             .filter(|p| !verified(&self.dir.join(p.name), p.sha256))
     }
 
@@ -365,6 +374,37 @@ pub fn apex_download() -> Download {
         name: ADDON.rsplit('/').next().unwrap_or(ADDON).to_owned(),
         url: ADDON.to_owned(),
         sha256: ADDON_SHA,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pengvin_core::paths::Place;
+    use std::path::PathBuf;
+
+    fn with_custom(custom: Option<PathBuf>) -> Settings {
+        let mut settings = Settings::default();
+        settings.paths.deps = Place::new("/deps");
+        settings.paths.custom_fsr4_dll = custom.map(Place::new);
+        settings
+    }
+
+    #[test]
+    fn custom_fsr4_dll_excludes_only_the_upscaler_dll_from_setup() {
+        let stock = Sdk::fsr4(&with_custom(None));
+        let default_names: Vec<_> = stock.lacking().map(|piece| piece.name).collect();
+        assert!(default_names.contains(&DLL), "stock upscaler is verified by default");
+        assert!(default_names.contains(&FRAMEGEN_DLL));
+        assert!(default_names.contains(&"license.md"));
+        assert!(stock.downloads().iter().any(|piece| piece.name == DLL));
+
+        let custom = Sdk::fsr4(&with_custom(Some(PathBuf::from("/custom/amd_fidelityfx_upscaler_vk.dll"))));
+        let custom_names: Vec<_> = custom.lacking().map(|piece| piece.name).collect();
+        assert!(!custom_names.contains(&DLL), "custom upscaler is not installed or overwritten");
+        assert!(custom_names.contains(&FRAMEGEN_DLL), "stock frame generation stays verified");
+        assert!(custom_names.contains(&"license.md"), "stock license stays verified");
+        assert!(!custom.downloads().iter().any(|piece| piece.name == DLL));
     }
 }
 
