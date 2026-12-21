@@ -53,6 +53,16 @@ fn yes() -> bool {
     true
 }
 
+impl Stored {
+    /// Unsupported choices from earlier builds load as the GitHub installer's supported defaults.
+    fn downgrade_legacy(&mut self) {
+        if self.update_channel == Channel::Unstable {
+            self.update_channel = Channel::Stable;
+        }
+        self.clean_builds = false;
+    }
+}
+
 pub fn file() -> PathBuf {
     pengvin_core::paths::config_home().join("gui.json")
 }
@@ -134,6 +144,11 @@ impl Preferences {
     }
 
     pub fn set_update_channel(&mut self, channel: Channel) -> Result<(), Failure> {
+        if channel == Channel::Unstable {
+            return Err(Failure::Requirement(
+                "Unstable updates are not supported by the GitHub installer. Use Stable.".into(),
+            ));
+        }
         self.update(|stored| stored.update_channel = channel)
     }
 
@@ -188,16 +203,34 @@ impl Preferences {
 
 /// What the file holds, or the defaults when there is no file yet.
 fn read(file: &Path) -> Result<Stored, Failure> {
-    match std::fs::read_to_string(file) {
-        Ok(text) => serde_json::from_str::<Stored>(&text).map_err(|error| Failure::Config(format!("{}: {error}", file.display()))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Stored::default()),
-        Err(error) => Err(error).at(file.display()),
-    }
+    let mut stored = match std::fs::read_to_string(file) {
+        Ok(text) => serde_json::from_str::<Stored>(&text).map_err(|error| Failure::Config(format!("{}: {error}", file.display())))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Stored::default(),
+        Err(error) => return Err(error).at(file.display()),
+    };
+    stored.downgrade_legacy();
+    Ok(stored)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_unstable_channel_and_clean_builds_load_as_supported_defaults() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("gui.json");
+        std::fs::write(&file, r#"{"update_channel": "unstable", "clean_builds": true, "theme": "dark"}"#).unwrap();
+        let mut preferences = Preferences::load_from(file.clone()).unwrap();
+        assert_eq!(preferences.update_channel(), Channel::Stable);
+        assert!(!preferences.clean_builds());
+        assert!(preferences.set_update_channel(Channel::Unstable).is_err());
+        preferences.set_theme(Theme::Light).unwrap();
+        let reloaded = Preferences::load_from(file).unwrap();
+        assert_eq!(reloaded.update_channel(), Channel::Stable);
+        assert!(!reloaded.clean_builds());
+        assert_eq!(reloaded.theme(), Theme::Light);
+    }
 
     #[test]
     fn theme_pref_round_trips_and_defaults_to_original() {

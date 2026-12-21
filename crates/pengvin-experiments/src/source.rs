@@ -7,7 +7,6 @@ use std::{
     collections::HashMap,
     fs,
     io::Write,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -66,58 +65,49 @@ pub fn checkout() -> PathBuf {
     built
 }
 
-async fn releases(refresh: bool) -> Vec<(PathBuf, String)> {
-    let mut installer = tokio::process::Command::new("bash");
-    installer
-        .args([
-            "-c",
-            include_str!("../../../install.sh"),
-            "install.sh",
-            "--check",
-            "--sources",
-        ])
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    if refresh {
-        installer.arg("--refresh");
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteDiscovery {
+    Disabled,
+}
+
+pub const REMOTE_DISCOVERY_DISABLED: &str =
+    "Remote experiment discovery is disabled for the GitHub installer. Local Git checkouts are still supported.";
+
+pub fn remote_discovery() -> RemoteDiscovery {
+    RemoteDiscovery::Disabled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_discovery_is_explicitly_disabled() {
+        assert_eq!(remote_discovery(), RemoteDiscovery::Disabled);
+        assert!(REMOTE_DISCOVERY_DISABLED.contains("disabled"));
     }
-    let Ok(output) = installer.output().await else {
-        return Vec::new();
-    };
-    let mut fields = output.stdout.split(|&byte| byte == 0);
-    let repo = Path::new(std::ffi::OsStr::from_bytes(
-        fields.next().unwrap_or_default(),
-    ));
-    if !output.status.success() || !repo.is_absolute() {
-        return Vec::new();
-    }
-    fields
-        .filter_map(|raw| std::str::from_utf8(raw).ok())
-        .filter(|id| model::hex(id, 40))
-        .map(|id| (repo.to_owned(), id.to_owned()))
-        .collect()
 }
 
 pub struct Sources {
     refs: Vec<(PathBuf, String)>,
     history: Option<HashMap<String, usize>>,
-    refresh: bool,
 }
 
 impl Sources {
-    pub async fn open(checkout: &Path, refresh: bool) -> Self {
+    /// Remote discovery is disabled on the GitHub channel. Only local installed/development Git
+    /// repositories are visited; this never shells out to the installer or needs the network.
+    pub async fn open(checkout: &Path, _refresh: bool) -> Self {
         let installed = storage::data().join("src");
-        let mut refs = vec![
+        let refs = vec![
             (installed.clone(), "refs/pengvin/main".into()),
             (installed, "refs/pengvin/unstable".into()),
             (checkout.to_owned(), "refs/remotes/origin/main".into()),
         ];
-        refs.extend(releases(false).await);
-        Self {
-            refs,
-            history: None,
-            refresh,
-        }
+        Self { refs, history: None }
+    }
+
+    pub fn remote_discovery(&self) -> RemoteDiscovery {
+        remote_discovery()
     }
 
     pub fn bases(&self) -> Vec<Base> {
@@ -171,15 +161,7 @@ impl Sources {
         if known.contains(&best.base) {
             return None;
         }
-        let mut base = self.lookup(build);
-        if base.is_none() && build.best(known).is_none() && std::mem::take(&mut self.refresh) {
-            let signed = releases(true).await;
-            if !signed.is_empty() {
-                self.refs.extend(signed);
-                self.history = None;
-                base = self.lookup(build);
-            }
-        }
+        let base = self.lookup(build);
         base.filter(|b| !known.contains(&b.id))
     }
 }

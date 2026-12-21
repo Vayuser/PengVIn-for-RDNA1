@@ -134,12 +134,10 @@ pub fn install(args: &Args) -> Result<Installed, Failure> {
     let name = format!("{}-{}", short(revision::COMMIT), &hasher.finalize().to_hex()[..8]);
     let folder = versions().join(&name);
     let to = folder.join(EXE);
-    if !to.is_file() {
-        std::fs::create_dir_all(&folder).at(folder.display())?;
-        let partial = folder.join(".partial");
-        std::fs::copy(&exe, &partial).at(partial.display())?;
-        std::fs::rename(&partial, &to).at(to.display())?;
-    }
+    std::fs::create_dir_all(&folder).at(folder.display())?;
+    let partial = tempfile::NamedTempFile::new_in(&folder).at(folder.display())?;
+    std::fs::copy(&exe, partial.path()).at(partial.path().display())?;
+    partial.persist(&to).map_err(|error| error.error).at(to.display())?;
     // The Mods page lists the default mods folder once the install made it, with the mods it offers to build.
     let _ = std::fs::create_dir_all(paths::mods());
     // The mods are extra: whatever happens to them, the install stands.
@@ -292,13 +290,60 @@ pub enum Channel {
     Unstable,
 }
 
-fn installer(mode: &str, channel: Channel) -> Command {
+fn installer(mode: &str, channel: Channel) -> Result<Command, Failure> {
+    if channel == Channel::Unstable {
+        return Err(Failure::Requirement(
+            "The GitHub installer supports only the Stable channel. Select Stable to continue.".into(),
+        ));
+    }
     let mut command = Command::new("bash");
     command.args(["-c", include_str!("../../../install.sh"), "install.sh", mode]);
-    if channel == Channel::Unstable {
-        command.arg("--unstable");
+    Ok(command)
+}
+
+fn update_command(
+    channel: Channel,
+    restore: Option<&str>,
+    clean_builds: bool,
+    progress: bool,
+) -> Result<Command, Failure> {
+    if restore.is_some() {
+        return Err(Failure::Requirement(
+            "Restoring an older build is not supported by the GitHub installer.".into(),
+        ));
     }
-    command
+    if clean_builds {
+        return Err(Failure::Requirement(
+            "Clean builds are not supported by the GitHub installer. Turn off clean_builds to update.".into(),
+        ));
+    }
+    let mut command = installer("--update", channel)?;
+    if progress {
+        command
+            .arg("--progress")
+            .env("CARGO_TERM_PROGRESS_WHEN", "always")
+            .env("CARGO_TERM_PROGRESS_WIDTH", "120")
+            .env("CARGO_TERM_COLOR", "never");
+    }
+    Ok(command)
+}
+
+fn hex40(text: &str) -> bool {
+    text.len() == 40 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn build_commit() -> Option<&'static str> {
+    hex40(revision::COMMIT).then_some(revision::COMMIT)
+}
+
+/// The full embedded build SHA when it belongs to the installed folder; otherwise its recorded prefix.
+fn current_identity(current: &Installed) -> String {
+    match build_commit() {
+        Some(full) if full.to_ascii_lowercase().starts_with(&current.commit.to_ascii_lowercase()) => {
+            full.to_owned()
+        }
+        _ => current.commit.clone(),
+    }
 }
 
 pub struct Build {
@@ -318,51 +363,46 @@ pub struct Releases {
     pub previous: Vec<Build>,
 }
 
-pub fn available(channel: Channel, refresh: bool) -> Result<Releases, Failure> {
+/// Checks the GitHub branch head. Legacy Unstable preferences downgrade to Stable here, and both
+/// startup and manual checks use the same bare read-only `--check` call.
+pub fn available(_channel: Channel, _refresh: bool) -> Result<Releases, Failure> {
     let current = installed().ok_or_else(|| Failure::Source("No installed build found".into()))?;
-    let mut command = installer("--check", channel);
-    if refresh {
-        command.arg("--refresh");
-    }
-    let output = command.arg("--history").output().at("update check")?;
+    let output = installer("--check", Channel::Stable)?.output().at("update check")?;
     if !output.status.success() {
         let why = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let why = if why.is_empty() {
+            "Could not read the latest GitHub release.".to_owned()
+        } else {
+            why
+        };
         return Err(if output.status.code() == Some(12) {
             Failure::Requirement(why)
         } else {
             Failure::Fetch(why)
         });
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let (history, notes) = text.split_once('\0').unwrap_or((&text, ""));
-    let mut lines = history.lines();
-    let newest = lines.next().unwrap_or_default();
-    if newest.len() != 40 || !newest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(Failure::Fetch("Invalid signed release ID".into()));
+    parse_releases(&current_identity(&current), &String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_releases(current: &str, text: &str) -> Result<Releases, Failure> {
+    let mut lines = text.lines();
+    let newest = lines.next().unwrap_or_default().trim_end_matches('\r');
+    if !hex40(newest) || lines.any(|line| !line.trim().is_empty()) {
+        return Err(Failure::Fetch("Invalid GitHub release ID".into()));
     }
-    let previous = lines
-        .filter_map(|line| {
-            let mut fields = line.splitn(3, '\t');
-            let commit = fields.next()?;
-            if commit.len() != 40
-                || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
-                || short(commit) == current.commit
-            {
-                return None;
-            }
-            Some(Build {
-                commit: commit.to_owned(),
-                date: fields.next()?.to_owned(),
-                subject: fields.next()?.to_owned(),
-            })
-        })
-        .collect();
+    let up_to_date = if current == "unknown" {
+        false
+    } else if hex40(current) {
+        newest.eq_ignore_ascii_case(current)
+    } else {
+        short(newest).eq_ignore_ascii_case(current)
+    };
     Ok(Releases {
-        offer: (current.commit != short(newest)).then(|| Offer {
+        offer: (!up_to_date).then(|| Offer {
             commit: short(newest).to_owned(),
-            notes: notes.trim().to_owned(),
+            notes: String::new(),
         }),
-        previous,
+        previous: Vec::new(),
     })
 }
 
@@ -378,40 +418,21 @@ pub fn update(
     restore: Option<&str>,
     clean_builds: bool,
 ) -> Result<Updated, Failure> {
+    let command = update_command(channel, restore, clean_builds, reporter.listens())?;
     let previous = installed();
-    reporter.note("update: syncing with Radicle");
-    let mut command = installer("--update", channel);
-    if let Some(commit) = restore {
-        command.arg(format!("--restore={commit}"));
-    }
-    if clean_builds {
-        command.arg("--clean-builds");
-    }
-    if reporter.listens() {
-        command
-            .arg("--progress")
-            .env("CARGO_TERM_PROGRESS_WHEN", "always")
-            .env("CARGO_TERM_PROGRESS_WIDTH", "120")
-            .env("CARGO_TERM_COLOR", "never");
-    }
+    reporter.note("update: syncing with GitHub");
     let status = tool::status(command, reporter).at("update")?;
     if !status.success() {
         return Err(match status.code() {
             Some(12) => Failure::Requirement("Missing update requirements".into()),
             Some(14) => Failure::Locked("Another update is running".into()),
-            Some(20) => Failure::Fetch("Could not fetch a verified release".into()),
+            Some(20) => Failure::Fetch("Could not fetch the GitHub release".into()),
             Some(30) => Failure::Source("Could not update the source checkout".into()),
             Some(40) => Failure::Build("Could not install the release".into()),
             _ => Failure::Tool(format!("update: {status}")),
         });
     }
     let current = installed().ok_or_else(|| Failure::Build("No installed build found".into()))?;
-    if restore.is_some_and(|commit| short(commit) != current.commit) {
-        return Err(Failure::Build(
-            "The installed build does not match the selected commit".into(),
-        ));
-    }
-    // A switch of channel onto the build already installed is no new build.
     if previous.is_some_and(|previous| previous.commit == current.commit && previous.exe == current.exe) {
         return Ok(Updated::Already(current.commit));
     }
@@ -481,6 +502,60 @@ fn offset(text: &str, line: usize, column: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_installer_uses_only_the_supported_modes() {
+        let check = installer("--check", Channel::Stable).unwrap();
+        let update = update_command(Channel::Stable, None, false, true).unwrap();
+        assert_eq!(check.get_args().skip(3).collect::<Vec<_>>(), [std::ffi::OsStr::new("--check")]);
+        assert_eq!(
+            update.get_args().skip(3).collect::<Vec<_>>(),
+            [std::ffi::OsStr::new("--update"), std::ffi::OsStr::new("--progress")]
+        );
+        assert!(installer("--check", Channel::Unstable).is_err());
+        assert!(update_command(Channel::Unstable, None, false, true).is_err());
+        assert!(update_command(Channel::Stable, Some("0123456789ab"), false, true).is_err());
+        assert!(update_command(Channel::Stable, None, true, true).is_err());
+    }
+
+    #[test]
+    fn github_check_accepts_one_full_sha_and_handles_legacy_or_unknown_identities() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let stdout = format!("{commit}\n");
+        assert!(parse_releases(commit, &stdout).unwrap().offer.is_none());
+        assert!(parse_releases(&commit.to_ascii_uppercase(), &stdout).unwrap().offer.is_none());
+        assert!(parse_releases(&commit[..12], &stdout).unwrap().offer.is_none());
+        for current in ["unknown", "fedcba987654", "fedcba9876543210fedcba9876543210fedcba98"] {
+            let offer = parse_releases(current, &stdout).unwrap().offer.expect(current);
+            assert_eq!(offer.commit, &commit[..12]);
+            assert!(offer.notes.is_empty());
+            assert!(parse_releases(current, &stdout).unwrap().previous.is_empty());
+        }
+        let bads = [
+            String::new(),
+            "0123456789ab\n".to_owned(),
+            "not-a-commit\n".to_owned(),
+            format!("{commit}\nextra\n"),
+            format!("{commit}\0notes\n"),
+        ];
+        for bad in &bads {
+            assert!(parse_releases(commit, bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn full_build_identity_is_used_only_when_it_matches_the_installed_folder() {
+        let exe = PathBuf::from("/tmp/pengvin");
+        let prefix = short(revision::COMMIT).to_owned();
+        let matching = Installed { commit: prefix.clone(), exe: exe.clone(), channel: Channel::Stable };
+        if let Some(full) = build_commit() {
+            assert_eq!(current_identity(&matching), full);
+        } else {
+            assert_eq!(current_identity(&matching), short("unknown"));
+        }
+        let other = Installed { commit: "0123456789ab".into(), exe, channel: Channel::Stable };
+        assert_eq!(current_identity(&other), "0123456789ab");
+    }
 
     #[test]
     fn only_an_unstable_record_of_this_build_counts_as_unstable() {

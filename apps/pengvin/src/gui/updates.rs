@@ -12,7 +12,7 @@ impl App {
     pub(super) fn start_update(&self, restore: Option<&str>) {
         let app = self.app();
         app.set_update_progress(UpdateProgress {
-            detail: s("Checking the signed release"),
+            detail: s("Checking the GitHub release"),
             target: s(restore.map_or("", crate::install::short)),
             ..Default::default()
         });
@@ -51,15 +51,15 @@ pub(super) fn keep_line(app: &Ui<'_>, line: &str) -> bool {
         let (stage, job, detail) = match event {
             "sync" => (
                 UpdateStage::Sync,
-                "Syncing with Radicle",
-                "Fetching the latest signed release",
+                "Syncing with GitHub",
+                "Fetching the latest GitHub release",
             ),
             "verify" => {
                 progress.target = s(value);
                 (
                     UpdateStage::Verify,
                     "Verifying the release",
-                    "Checking the signed source and local changes",
+                    "Checking the fetched source and local changes",
                 )
             }
             "build" => (
@@ -75,7 +75,7 @@ pub(super) fn keep_line(app: &Ui<'_>, line: &str) -> bool {
             "confirm" => (
                 UpdateStage::Install,
                 "Checking the installation",
-                "Matching the installed build to the signed release",
+                "Matching the installed build to the GitHub release",
             ),
             _ => return false,
         };

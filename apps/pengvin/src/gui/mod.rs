@@ -426,7 +426,7 @@ impl App {
             app.set_has_install(snapshot.installed.is_some());
             app.set_has_shortcut(install::has_shortcut());
             app.set_installed(s(snapshot.installed.as_ref().map_or("", |installed| installed.commit.as_str())));
-            app.set_on_unstable(snapshot.installed.as_ref().is_some_and(|installed| installed.channel == Channel::Unstable));
+            app.set_on_unstable(false);
             app.set_running(s(view::running()));
             app.set_restart_offered(snapshot.installed.is_some() && !snapshot.runs_installed);
         }
@@ -1032,7 +1032,7 @@ impl App {
             Activity::SettingUp(step) => (Shown::SettingUp, "Installing…", format!("pengvin setup {}", step.name())),
             Activity::Reviewing => (Shown::Previewing, "Checking revisions…", "preview".to_owned()),
             Activity::Previewing => (Shown::Previewing, "Building preview…", "preview".to_owned()),
-            Activity::Updating => (Shown::Updating, "Syncing with Radicle", "pengvin update".to_owned()),
+            Activity::Updating => (Shown::Updating, "Syncing with GitHub", "pengvin update".to_owned()),
             Activity::Benchmarking => (Shown::Benchmarking, "Starting benchmark…", "pengvin benchmark".to_owned()),
         };
         app.set_stopping(false);
@@ -1349,8 +1349,7 @@ impl App {
                     app.set_has_install(true);
                     app.set_has_shortcut(install::has_shortcut());
                     app.set_restart_offered(!install::runs_installed());
-                    // Also when the build stayed: a switch onto the build already installed changes its channel.
-                    app.set_on_unstable(install::installed().is_some_and(|installed| installed.channel == Channel::Unstable));
+                    app.set_on_unstable(false);
                     if let Updated::To(commit) = updated {
                         app.set_installed(s(commit));
                         app.set_update_message(s("Update installed"));
@@ -2040,9 +2039,8 @@ impl App {
         app.on_cancel_cleanup(move || me.cancel_cleanup());
         let me = self.clone();
         app.on_restore_build(move |index| {
-            if let Some(build) = me.app().get_previous_builds().row_data(index as usize) {
-                me.start_job(Activity::Updating, Some(build.id.to_string()));
-            }
+            let _ = index;
+            me.app().set_message(s("Restoring an older build is not supported by the GitHub installer."));
         });
         let me = self.clone();
         app.on_check_updates(move || me.check_updates(true));
@@ -2085,11 +2083,15 @@ impl App {
         });
         let me = self.clone();
         app.on_set_unstable_updates(move |unstable| {
-            let channel = if unstable { Channel::Unstable } else { Channel::Stable };
-            if !me.app().get_free() || me.state.borrow().notices.channel == channel {
+            if unstable {
+                me.app().set_unstable_updates(false);
+                me.app().set_message(s("Unstable updates are not supported by the GitHub installer. Use Stable."));
                 return;
             }
-            let saved = me.state.borrow_mut().preferences.set_update_channel(channel);
+            if !me.app().get_free() || me.state.borrow().notices.channel == Channel::Stable {
+                return;
+            }
+            let saved = me.state.borrow_mut().preferences.set_update_channel(Channel::Stable);
             me.preference_saved(saved);
         });
         let me = self.clone();

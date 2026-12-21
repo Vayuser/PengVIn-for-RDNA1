@@ -611,7 +611,12 @@ async fn list(
     let mut blocked = std::collections::HashMap::new();
     ensure!(
         !bases.is_empty(),
-        "No source snapshot is available for experiments."
+        "{}",
+        if sources.remote_discovery() == source::RemoteDiscovery::Disabled {
+            source::REMOTE_DISCOVERY_DISABLED
+        } else {
+            "No source snapshot is available for experiments."
+        }
     );
     let profile = (services.profile)(profile.as_deref())?;
     let compiler = sandbox::last_compiler().unwrap_or_else(|| "unknown".into());
