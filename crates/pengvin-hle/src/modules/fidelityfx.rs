@@ -438,6 +438,14 @@ pub fn serving() -> bool {
     DIR.get().is_some()
 }
 
+/// Whether the active upscaler context was loaded from a custom path rather than `deps/fsr4/DLL`.
+pub fn custom_upscaler_active() -> bool {
+    HOST.get().is_some()
+        && DIR.get()
+            .zip(UPSCALER.get())
+            .is_some_and(|(dir, upscaler)| *upscaler != dir.join(DLL))
+}
+
 static SHARPNESS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub fn sharpness() -> crate::settings::FsrSharpness {

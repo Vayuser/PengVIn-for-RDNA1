@@ -142,6 +142,18 @@ fn find_dll(dirs: &[PathBuf], names: &[&str]) -> Option<(PathBuf, Vec<u32>)> {
     None
 }
 
+fn fsr4_served() -> bool {
+    matches!(
+        pengvin_gpu::upscaler::dispatch().provider(),
+        pengvin_gpu::upscaler::Provider::Fsr4
+    ) || pengvin_hle::modules::fidelityfx::custom_upscaler_active()
+        || crate::settings::get()
+            .paths
+            .custom_fsr4_dll
+            .as_deref()
+            .is_some_and(Path::is_file)
+}
+
 fn probe() -> GpuCaps {
     let (adapter_name, menu, card) = query_primary_gpu();
     let rdna = menu.rdna;
@@ -166,7 +178,11 @@ fn probe() -> GpuCaps {
 
     let fsr3_verdict = Verdict::ok();
 
-    let fsr4_verdict = if !menu.radeon {
+    let fsr4_verdict = if fsr4_served() {
+        // A user-supplied custom DLL (for example HLX FSR 4) or an already served FSR 4 provider
+        // keeps FSR 4 selectable and labeled correctly even on RDNA 1.
+        Verdict::ok()
+    } else if !menu.radeon {
         Verdict::no("AMD FSR 4 (ML) requires an AMD Radeon RDNA 2+ GPU (unsupported on NVIDIA/Intel).")
     } else if rdna == Rdna::None {
         Verdict::no("AMD FSR 4 (ML) requires AMD RDNA 2 or newer.")
