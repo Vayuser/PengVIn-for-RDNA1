@@ -1194,12 +1194,14 @@ fn prepare_generation(
         frame_ms: f(2),
         // Not the title's reset: it says reset on most upscalings (5708 of 7568), which would reset frame generation history.
         reset: false,
+        upscale_reset: title.settings[4] & 0xff != 0,
         near: f(5),
         far: f(6),
         fov: f(7),
         metres: f(8),
         // The title's rendered camera, read by the script hook's last tick.
         camera: camera.unwrap_or_default(),
+        camera_available: camera.is_some(),
     });
     pengvin_gpu::vk::dlssg::prepare(cmd, depth, motion, pengvin_gpu::vk::dlssg::Prepare {
         render: title.render_size,

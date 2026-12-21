@@ -829,21 +829,52 @@ pub struct Prepare {
     pub motion_scale: [f32; 2],
     pub frame_ms: f32,
     pub reset: bool,
+    /// The upscaler's request, not a frame-generation history reset.
+    pub upscale_reset: bool,
     pub near: f32,
     pub far: f32,
     pub fov: f32,
     pub metres: f32,
     /// The camera in world space: position, up, right, forward (unit vectors); zeros when it is not known.
     pub camera: [[f32; 3]; 4],
+    pub camera_available: bool,
+}
+
+impl Prepare {
+    fn resets_history(&self, resuming: bool) -> bool {
+        self.reset || resuming
+    }
+}
+
+// Keep per-frame input diagnostics bounded even if an effect repeatedly refuses work.
+const INPUT_EVENT_LIMIT: u64 = 2048;
+
+fn reserve_input_event(counter: &AtomicU64) -> bool {
+    counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        (n < INPUT_EVENT_LIMIT).then(|| n + 1)
+    }).is_ok()
+}
+
+#[inline]
+fn preparation_skipped(reason: &'static str) {
+    static EVENTS: AtomicU64 = AtomicU64::new(0);
+    if cfg!(feature = "diagnostics") && switched_on() && reserve_input_event(&EVENTS) {
+        tracing::info!(target: "pengvin_fg_inputs", reason,
+            last_prepared = COUNTS.prepared.load(Ordering::Relaxed),
+            benchmark_suppressed = crate::frame::pauses_frame_generation(),
+            "Frame generation: preparation skipped");
+    }
 }
 
 pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &crate::upscaler::Image, values: Prepare) {
     let Some(fns) = FNS.get() else {
+        preparation_skipped("provider_unavailable");
         return;
     };
     let mut effect = EFFECT.lock().unwrap_or_else(|e| e.into_inner());
     let swapchain = SWAPCHAIN.load(Ordering::Acquire);
     if swapchain == 0 {
+        preparation_skipped("swapchain_unavailable");
         return;
     }
     if effect.is_none() {
@@ -853,10 +884,12 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &cr
         }
     }
     let Some(e) = effect.as_mut() else {
+        preparation_skipped("effect_unavailable");
         return;
     };
     if rate_paused() {
         e.resume = true;
+        preparation_skipped("base_rate_paused");
         return;
     }
     let frame = COUNTS.prepared.load(Ordering::Relaxed) + 1;
@@ -867,8 +900,10 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &cr
         configure_effect(fns, e, swapchain as VkSwapchainKHR, true, frame)
     };
     if !configured {
+        preparation_skipped("configure_rejected");
         return;
     }
+    let history_reset = values.resets_history(e.resume);
     let resource = |i: &crate::upscaler::Image| Resource { resource: i.image as usize as *mut c_void, description: i.description, state: STATE_COMMON };
     let mut prepare = PrepareV2 {
         header: Header { kind: PREPARE_V2, next: null_mut() },
@@ -879,7 +914,7 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &cr
         jitter: values.jitter,
         motion_scale: values.motion_scale,
         frame_ms: values.frame_ms,
-        reset: values.reset || e.resume,
+        reset: history_reset,
         near: values.near,
         far: values.far,
         fov: values.fov,
@@ -894,6 +929,16 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &cr
         let _one = DISPATCH.lock().unwrap_or_else(|e| e.into_inner());
         calling("prepare", || unsafe { (fns.dispatch)(&mut e.context, &mut prepare.header) })
     };
+    static PREPARE_EVENTS: AtomicU64 = AtomicU64::new(0);
+    if cfg!(feature = "diagnostics") && reserve_input_event(&PREPARE_EVENTS) {
+        tracing::info!(target: "pengvin_fg_inputs", frame, code, accepted = code == OK,
+            upscale_reset = values.upscale_reset, resume_reset = e.resume, history_reset,
+            camera_available = values.camera_available, render = ?values.render, jitter = ?values.jitter,
+            motion_scale = ?values.motion_scale, frame_ms = values.frame_ms,
+            depth_size = ?&depth.description[2..4], depth_format = depth.description[1], depth_usage = depth.description[7],
+            motion_size = ?&motion.description[2..4], motion_format = motion.description[1],
+            "Frame generation: preparation result");
+    }
     if code != OK {
         once!(warn, code, "frame generation: AMD's DLL refused a preparation; frames are not generated");
         return;
@@ -1015,10 +1060,16 @@ unsafe extern "win64" fn generate(params: *mut Header, _: *mut c_void) -> u32 {
     }
     // `ffxDispatchDescFrameGeneration.frameID`, after the generation rectangle.
     // SAFETY: the swapchain's own description, laid out so.
-    GENERATED.store(unsafe { params.cast::<u8>().add(304).cast::<u64>().read_unaligned() }, Ordering::Relaxed);
+    let frame = unsafe { params.cast::<u8>().add(304).cast::<u64>().read_unaligned() };
+    GENERATED.store(frame, Ordering::Relaxed);
     // SAFETY: the swapchain's dispatch description, on the effect's context, which is not destroyed while
     // `DISPATCH` is held.
     let result = calling("generate", || unsafe { (fns.dispatch)(&mut context, params) });
+    static CALLBACK_EVENTS: AtomicU64 = AtomicU64::new(0);
+    if cfg!(feature = "diagnostics") && reserve_input_event(&CALLBACK_EVENTS) {
+        // A successful SDK callback is not evidence of a frame reaching scanout.
+        tracing::info!(target: "pengvin_fg_inputs", frame, result, "Frame generation: generation callback result");
+    }
     COUNTS.record_generated(result);
     result
 }
@@ -1237,6 +1288,42 @@ pub mod mfg;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn input_trace_stops_at_its_budget() {
+        let events = super::AtomicU64::new(super::INPUT_EVENT_LIMIT - 1);
+        assert!(super::reserve_input_event(&events));
+        assert!(!super::reserve_input_event(&events));
+        assert!(!super::reserve_input_event(&events));
+        assert_eq!(events.load(super::Ordering::Relaxed), super::INPUT_EVENT_LIMIT);
+    }
+
+    #[test]
+    fn upscaler_reset_does_not_reset_frame_generation_history() {
+        let mut prepare = super::Prepare {
+            render: [1920, 1080],
+            jitter: [0.0; 2],
+            motion_scale: [1.0; 2],
+            frame_ms: 16.0,
+            reset: false,
+            upscale_reset: false,
+            near: 0.1,
+            far: 1000.0,
+            fov: 1.0,
+            metres: 1.0,
+            camera: [[0.0; 3]; 4],
+            camera_available: false,
+        };
+        for upscale_reset in [false, true] {
+            prepare.upscale_reset = upscale_reset;
+            for reset in [false, true] {
+                prepare.reset = reset;
+                for resuming in [false, true] {
+                    assert_eq!(prepare.resets_history(resuming), reset || resuming);
+                }
+            }
+        }
+    }
+
     #[test]
     fn generation_counts_only_successful_callbacks_and_leaves_preparation_intact() {
         let counts = super::FrameCounts::new();
