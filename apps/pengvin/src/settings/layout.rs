@@ -245,6 +245,7 @@ rows! {
             "paths.cache" Launcher NextLaunch,
             "paths.logs" Launcher NextLaunch,
             "paths.deps" Launcher NextLaunch,
+            "paths.custom_fsr4_dll" Launcher NextLaunch,
         ],
     }
 }
