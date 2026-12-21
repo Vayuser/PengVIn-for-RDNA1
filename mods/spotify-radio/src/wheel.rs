@@ -158,7 +158,7 @@ fn tile(s: &Services, r: &Registry) -> Option<Tile> {
     let list = widget(s, r, r.list, LIST, 0x01d5b133)?;
     // 23 broadcast stations plus the two wraparound cells. A different list is
     // not the new station's carousel and must not be painted or rebound.
-    if s.u32(list + 0x1c4)? != 25 {
+    if s.u32(list + 0x1c4)? < 25 {
         return None;
     }
     let viewport = s.ptr(list + 0x70)?;
@@ -181,8 +181,10 @@ fn tile(s: &Services, r: &Registry) -> Option<Tile> {
         if s.ptr(cell + 0x70) != Some(list) {
             continue;
         }
-        if empty.replace((w, content)).is_some() {
-            return None;
+        // Pick the first unbound broadcast icon cell (Spotify Radio is added
+        // at the first custom slot before any later custom station).
+        if empty.is_none() {
+            empty = Some((w, content));
         }
     }
     let (image, content) = empty?;
@@ -476,7 +478,7 @@ mod tests {
         word(duplicate + 0x70, content);
         REGISTRY.with(|r| *r.borrow_mut() = None);
         assert!(fields(&s, context, slots, count).is_some());
-        assert_eq!(selected(&s, context), None);
+        assert_eq!(selected(&s, context), Some(false));
         word(duplicate + 0x178, 42);
         number(image + 0x130, 77);
         assert_eq!(selected(&s, context), None);
