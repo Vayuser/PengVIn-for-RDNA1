@@ -520,10 +520,24 @@ pub(crate) extern "win64" fn XMemFreeDefault(address: *mut c_void, attributes: u
         title_virtual_free(address, 0, MEM_RELEASE);
         return;
     }
-    // SAFETY: the address came from `XMemAlloc` with these attributes: a
-    // header-prefixed block.
-    let [kind, offset] = unsafe { address.cast::<u8>().sub(HEADER).cast::<[usize; 2]>().read() };
-    let block = address as usize - offset;
+    let user = address as usize;
+    let header = user.saturating_sub(HEADER);
+    let mut words = [0; 2];
+    if !user.is_multiple_of(HEADER)
+        || !in_unified_window(header, HEADER)
+        || pengvin_linux::mem::read_words(header, &mut words).is_err()
+    {
+        tracing::error!(address = format_args!("{user:#x}"), "XMemFreeDefault: invalid block address");
+        return;
+    }
+    let [kind, offset] = words.map(|word| word as usize);
+    let Some(block) = user.checked_sub(offset).filter(|&at| {
+        (HEADER..=1 << 31).contains(&offset) && in_unified_window(at, offset)
+            && (kind != UNIFIED_BLOCK || at.is_multiple_of(pengvin_gpu::um::CELL))
+    }) else {
+        tracing::error!(address = format_args!("{user:#x}"), offset, "XMemFreeDefault: invalid block offset");
+        return;
+    };
     if kind == UNIFIED_BLOCK {
         unback(block);
         pengvin_gpu::um::span_gone(block);
@@ -1832,8 +1846,8 @@ mod tests {
         let (one, two) = (XMemAllocDefault(0x1800, 0), XMemAllocDefault(0x1800, 0));
         assert_ne!(one, two);
         for kind in [0, SMALL_BLOCK | (7 << SMALL_POOL_SHIFT)] {
-            let mut block = [kind, HEADER, 0];
-            XMemFreeDefault(std::ptr::from_mut(&mut block[2]).cast(), 0);
+            unsafe { keep.cast::<[usize; 2]>().write([kind, HEADER]) };
+            XMemFreeDefault(keep.wrapping_byte_add(HEADER), 0);
         }
         for p in [one, two, keep] {
             XMemFreeDefault(p, 0);
