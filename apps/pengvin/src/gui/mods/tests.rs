@@ -41,6 +41,7 @@ fn installed_from_browse(root: &std::path::Path, id: &str) {
         requires: Vec::new(),
         method: crate::mod_browser::InstallMethod::Source,
         prebuilt_sha256: String::new(),
+        assets_sha256: Vec::new(),
         origin: String::new(),
     };
     std::fs::write(root.join(id).join(".pengvin-browser.json"), serde_json::to_string(&record).unwrap()).unwrap();

@@ -10,8 +10,8 @@ use pengvin_loader::script_hook::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Error, Provenance, RunId};
-use crate::run::driver::{self, Driver, Gpu};
+use super::{Error, MesaPinReport, Provenance, RadvLibrary, RunId};
+use crate::run::driver::{self, ActiveRadv, Driver, Gpu};
 use crate::settings::{Decided, Family, FrameGeneration, Resolved, Settings};
 
 const PCI_IDS: [&str; 2] = ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids"];
@@ -566,6 +566,11 @@ pub(crate) fn collect(settings: &Resolved) -> Result<Provenance, Error> {
     let nvrm = (driver.family == Family::Nvidia)
         .then(driver::nvidia_version_text)
         .flatten();
+    let active = driver::active_radv(settings, &driver);
+    let (radv_library, mesa_pin) = radv_provenance(settings, active.as_ref());
+    if let Some(warning) = &mesa_pin.warning {
+        tracing::warn!(status = ?mesa_pin.status, warning = %warning, "benchmark Mesa patch pin");
+    }
     Ok(Provenance {
         pengvin_revision: fact(Some(crate::revision::COMMIT.to_owned())),
         pengvin_dirty: dirty(),
@@ -574,7 +579,7 @@ pub(crate) fn collect(settings: &Resolved) -> Result<Provenance, Error> {
             &std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default(),
         )),
         gpu: fact(gpu_name(title_gpu(&cards, &driver))),
-        driver: driver_fact(&driver, &cards, nvrm.as_deref(), &secrets),
+        driver: driver_fact_with(&driver, active.as_ref(), &cards, nvrm.as_deref(), &secrets),
         kernel_release: fact(kernel_release()),
         cache: None,
         shader_object_cache: None,
@@ -582,7 +587,27 @@ pub(crate) fn collect(settings: &Resolved) -> Result<Provenance, Error> {
         output_extent_px: output,
         upscaler: settings.display.fidelityfx().preset().is_none().then(|| upscaler_name(&settings.display, None)),
         frame_generation: Some(frame_generation(settings)),
+        radv_library,
+        mesa_pin: Some(mesa_pin),
     })
+}
+
+/// The shareable RADV library identity and Mesa patch pin report for the active driver.
+/// An external or system driver never receives the bundled Mesa pin.
+fn radv_provenance(
+    settings: &Settings,
+    active: Option<&ActiveRadv>,
+) -> (Option<RadvLibrary>, MesaPinReport) {
+    let bundled = active.is_some_and(|active| active.bundled);
+    let radv = active.map(|active| RadvLibrary {
+        source: active.source,
+        bundled: active.bundled,
+        library: active.library_name(),
+        build_id: active.build_id.clone(),
+        path_id: active.path_id(),
+    });
+    let pin = crate::setup::mesa::Mesa::of(settings).pin_report(bundled);
+    (radv, pin)
 }
 
 /// The shareable form of one host fact: printable, bounded, free of paths, its identity words removed.
@@ -837,16 +862,38 @@ pub(super) fn driver_fact(
     nvrm: Option<&str>,
     secrets: &[String],
 ) -> Option<String> {
-    fact(driver_identity(driver, cards, nvrm), secrets)
+    let active = driver::active_radv(&Settings::default(), driver);
+    driver_fact_with(driver, active.as_ref(), cards, nvrm, secrets)
 }
 
-fn driver_identity(driver: &Driver, cards: &[Gpu], nvrm: Option<&str>) -> Option<String> {
+fn driver_fact_with(
+    driver: &Driver,
+    active: Option<&ActiveRadv>,
+    cards: &[Gpu],
+    nvrm: Option<&str>,
+    secrets: &[String],
+) -> Option<String> {
+    fact(driver_identity(driver, active, cards, nvrm), secrets)
+}
+
+fn driver_identity(
+    driver: &Driver,
+    active: Option<&ActiveRadv>,
+    cards: &[Gpu],
+    nvrm: Option<&str>,
+) -> Option<String> {
     if driver.family == Family::Nvidia
         && let Some(nvrm) = nvrm
     {
         return nvidia_driver_identity(nvrm, cards);
     }
-    let identity = driver.icd_identity().ok()?;
+    let identity = match active {
+        Some(active) => active
+            .build_id
+            .as_deref()
+            .map(|build_id| format!("library {build_id}"))?,
+        None => driver.icd_identity().ok()?,
+    };
     if identity.contains(['/', '\\']) {
         return None;
     }
@@ -1503,5 +1550,247 @@ mod tests {
                 ("RADV_PERFTEST".into(), "localbos".into()),
             ])
         );
+    }
+
+    const BUNDLED_RADV: &[u8] = b"bundled-radv-fixture";
+    const EXTERNAL_RADV: &[u8] = b"external-radv-fixture";
+    const SYSTEM_RADV: &[u8] = b"system-radv-fixture";
+
+    fn place(path: &std::path::Path) -> pengvin_core::paths::Place {
+        pengvin_core::paths::Place::new(path)
+    }
+
+    fn settings_with_bundled(temp: &tempfile::TempDir, pin: Option<&str>) -> Settings {
+        let mut settings = Settings::default();
+        settings.paths.deps = place(&temp.path().join("deps"));
+        let install = settings.paths.radv();
+        let lib = install.join("lib/libvulkan_radeon.so");
+        std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+        std::fs::write(&lib, BUNDLED_RADV).unwrap();
+        let manifest = settings.paths.radv_icd();
+        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        std::fs::write(
+            &manifest,
+            serde_json::json!({"ICD": {"library_path": lib}}).to_string(),
+        )
+        .unwrap();
+        if let Some(pin) = pin {
+            std::fs::write(
+                install.join(".pengvin.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "tree": "fixture",
+                    "pin": pin,
+                    "options": null,
+                    "probe_schema": null,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        settings
+    }
+
+    fn external_manifest(dir: &std::path::Path, library: &std::path::Path) -> std::path::PathBuf {
+        let manifest = dir.join("external_icd.json");
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            &manifest,
+            serde_json::json!({"ICD": {"library_path": library}}).to_string(),
+        )
+        .unwrap();
+        manifest
+    }
+
+    fn driver_env(key: &str, value: &str) -> BTreeMap<crate::settings::EnvName, String> {
+        toml::from_str(&format!("{key} = {value:?}")).unwrap()
+    }
+
+    fn radv_hash(bytes: &[u8]) -> String {
+        blake3::hash(bytes).to_hex().to_string()
+    }
+
+    #[test]
+    fn bundled_radv_reports_the_loaded_library_and_pin_match_stale_unknown() {
+        let temp = tempfile::tempdir().unwrap();
+        let expected = crate::setup::mesa::expected_pin();
+        let settings = settings_with_bundled(&temp, Some(&expected));
+        let driver = Driver {
+            family: Family::Radv,
+            icd: Some(settings.paths.radv_icd()),
+            reason: String::new(),
+        };
+        let active = driver::active_radv(&settings, &driver).unwrap();
+        assert_eq!(active.source, crate::run::driver::RadvSource::Bundled);
+        assert!(active.bundled);
+        assert_eq!(active.library.as_deref(), Some(std::fs::canonicalize(settings.paths.radv().join("lib/libvulkan_radeon.so")).unwrap().as_path()));
+        assert_eq!(active.library_name().as_deref(), Some("libvulkan_radeon.so"));
+        assert_eq!(active.build_id.as_deref(), Some(radv_hash(BUNDLED_RADV).as_str()));
+        let expected_path_id = blake3::hash(active.library.as_ref().unwrap().to_string_lossy().as_bytes())
+            .to_hex()
+            .to_string();
+        assert_eq!(active.path_id().as_deref(), Some(expected_path_id.as_str()));
+
+        let (radv, pin) = radv_provenance(&settings, Some(&active));
+        let radv = radv.unwrap();
+        assert_eq!(radv.source, crate::run::driver::RadvSource::Bundled);
+        assert!(radv.bundled);
+        assert_eq!(radv.build_id.as_deref(), Some(radv_hash(BUNDLED_RADV).as_str()));
+        assert_eq!(pin.status, crate::setup::mesa::MesaPinStatus::Match);
+        assert_eq!(pin.expected.as_deref(), Some(expected.as_str()));
+        assert_eq!(pin.built.as_deref(), Some(expected.as_str()));
+        assert_eq!(pin.warning, None);
+        assert_eq!(
+            driver_fact_with(&driver, Some(&active), &[], None, &[]),
+            Some(format!("radv library {}", radv_hash(BUNDLED_RADV)))
+        );
+
+        let stale_pin = format!("{} {}", "0".repeat(40), "1".repeat(64));
+        std::fs::write(
+            settings.paths.radv().join(".pengvin.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "tree": "fixture",
+                "pin": stale_pin,
+                "options": null,
+                "probe_schema": null,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (_, pin) = radv_provenance(&settings, Some(&active));
+        assert_eq!(pin.status, crate::setup::mesa::MesaPinStatus::Stale);
+        assert_eq!(pin.expected.as_deref(), Some(expected.as_str()));
+        assert_eq!(pin.built.as_deref(), Some(stale_pin.as_str()));
+        assert!(pin.warning.as_deref().is_some_and(|warning| warning.contains("stale")));
+        let stale = serde_json::to_value(&pin).unwrap();
+        assert_eq!(stale["status"], "stale");
+        assert!(stale["warning"].as_str().is_some_and(|warning| !warning.contains('/')));
+
+        std::fs::remove_file(settings.paths.radv().join(".pengvin.json")).unwrap();
+        let (_, pin) = radv_provenance(&settings, Some(&active));
+        assert_eq!(pin.status, crate::setup::mesa::MesaPinStatus::Unknown);
+        assert_eq!(pin.expected.as_deref(), Some(expected.as_str()));
+        assert_eq!(pin.built, None);
+        assert!(pin.warning.as_deref().is_some_and(|warning| warning.contains("unknown")));
+        assert_eq!(serde_json::to_value(&pin).unwrap()["status"], "unknown");
+    }
+
+    #[test]
+    fn external_manifest_and_vk_driver_files_never_claim_the_bundled_pin() {
+        let temp = tempfile::tempdir().unwrap();
+        let expected = crate::setup::mesa::expected_pin();
+        let mut settings = settings_with_bundled(&temp, Some(&expected));
+
+        let external_dir = temp.path().join("external");
+        std::fs::create_dir_all(&external_dir).unwrap();
+        let external_lib = external_dir.join("libvulkan_radeon_diag.so");
+        std::fs::write(&external_lib, EXTERNAL_RADV).unwrap();
+        let manifest = external_manifest(&external_dir, &external_lib);
+        let external_hash = radv_hash(EXTERNAL_RADV);
+        let bundled_hash = radv_hash(BUNDLED_RADV);
+        assert_ne!(external_hash, bundled_hash);
+
+        let manifest_driver = Driver {
+            family: Family::Radv,
+            icd: Some(manifest.clone()),
+            reason: String::new(),
+        };
+        let active = driver::active_radv(&settings, &manifest_driver).unwrap();
+        assert_eq!(active.source, crate::run::driver::RadvSource::Manifest);
+        assert!(!active.bundled);
+        assert_eq!(active.library_name().as_deref(), Some("libvulkan_radeon_diag.so"));
+        assert_eq!(active.build_id.as_deref(), Some(external_hash.as_str()));
+        let (radv, pin) = radv_provenance(&settings, Some(&active));
+        let radv = radv.unwrap();
+        assert_eq!(radv.source, crate::run::driver::RadvSource::Manifest);
+        assert!(!radv.bundled);
+        assert_eq!(radv.build_id.as_deref(), Some(external_hash.as_str()));
+        assert_eq!(pin.status, crate::setup::mesa::MesaPinStatus::NotBundled);
+        assert_eq!(pin.expected, None);
+        assert_eq!(pin.built, None);
+        assert!(pin.warning.as_deref().is_some_and(|warning| warning.contains("not-bundled")));
+        assert_eq!(
+            driver_fact_with(&manifest_driver, Some(&active), &[], None, &[]),
+            Some(format!("radv library {external_hash}"))
+        );
+
+        settings.driver.env = driver_env("VK_DRIVER_FILES", &manifest.to_string_lossy());
+        let bundled_icd_driver = Driver {
+            family: Family::Radv,
+            icd: Some(settings.paths.radv_icd()),
+            reason: String::new(),
+        };
+        let active = driver::active_radv(&settings, &bundled_icd_driver).unwrap();
+        assert_eq!(active.source, crate::run::driver::RadvSource::VkDriverFiles);
+        assert!(!active.bundled, "an external VK_DRIVER_FILES ICD is not the bundled RADV");
+        assert_eq!(active.build_id.as_deref(), Some(external_hash.as_str()));
+        let (radv, pin) = radv_provenance(&settings, Some(&active));
+        let radv = radv.unwrap();
+        assert_eq!(radv.source, crate::run::driver::RadvSource::VkDriverFiles);
+        assert!(!radv.bundled);
+        assert_eq!(radv.build_id.as_deref(), Some(external_hash.as_str()));
+        assert_eq!(pin.status, crate::setup::mesa::MesaPinStatus::NotBundled);
+        assert_eq!(pin.expected, None, "the bundled expected pin is not attached");
+        assert_eq!(pin.built, None, "the bundled built pin is not attached");
+        assert_ne!(pin.status, crate::setup::mesa::MesaPinStatus::Match);
+        assert_eq!(serde_json::to_value(&pin).unwrap()["status"], "not-bundled");
+        assert_eq!(
+            driver_fact_with(&bundled_icd_driver, Some(&active), &[], None, &[]),
+            Some(format!("radv library {external_hash}")),
+            "the driver identity follows the external library, not the bundled one"
+        );
+        assert_ne!(
+            driver_fact_with(&bundled_icd_driver, Some(&active), &[], None, &[]),
+            Some(format!("radv library {bundled_hash}"))
+        );
+    }
+
+    #[test]
+    fn system_radv_reports_its_own_library_and_is_not_bundled() {
+        let temp = tempfile::tempdir().unwrap();
+        let expected = crate::setup::mesa::expected_pin();
+        let settings = settings_with_bundled(&temp, Some(&expected));
+
+        let system = temp.path().join("system");
+        let system_dir = system.join("icd.d");
+        let system_lib = system.join("lib/libvulkan_radeon.so");
+        std::fs::create_dir_all(system_lib.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&system_dir).unwrap();
+        std::fs::write(&system_lib, SYSTEM_RADV).unwrap();
+        std::fs::write(
+            system_dir.join("radeon_icd.json"),
+            serde_json::json!({"ICD": {"library_path": "../lib/libvulkan_radeon.so"}}).to_string(),
+        )
+        .unwrap();
+        let driver = Driver {
+            family: Family::Radv,
+            icd: None,
+            reason: String::new(),
+        };
+        let active = driver::active_radv_in(&settings, &driver, &[system_dir.clone()]).unwrap();
+        assert_eq!(active.source, crate::run::driver::RadvSource::System);
+        assert!(!active.bundled);
+        assert_eq!(active.library_name().as_deref(), Some("libvulkan_radeon.so"));
+        assert_eq!(active.build_id.as_deref(), Some(radv_hash(SYSTEM_RADV).as_str()));
+        assert_ne!(active.build_id.as_deref(), Some(radv_hash(BUNDLED_RADV).as_str()));
+        let (radv, pin) = radv_provenance(&settings, Some(&active));
+        let radv = radv.unwrap();
+        assert_eq!(radv.source, crate::run::driver::RadvSource::System);
+        assert!(!radv.bundled);
+        assert_eq!(radv.build_id.as_deref(), Some(radv_hash(SYSTEM_RADV).as_str()));
+        assert_eq!(pin.status, crate::setup::mesa::MesaPinStatus::NotBundled);
+        assert_eq!(pin.expected, None);
+        assert_eq!(pin.built, None);
+        assert!(pin.warning.as_deref().is_some_and(|warning| warning.contains("not-bundled")));
+
+        let empty = tempfile::tempdir().unwrap();
+        let active = driver::active_radv_in(&settings, &driver, &[empty.path().to_path_buf()]).unwrap();
+        assert_eq!(active.source, crate::run::driver::RadvSource::System);
+        assert!(!active.bundled);
+        assert_eq!(active.build_id, None);
+        let (radv, pin) = radv_provenance(&settings, Some(&active));
+        assert!(!radv.unwrap().bundled);
+        assert_eq!(pin.status, crate::setup::mesa::MesaPinStatus::NotBundled);
+        assert_eq!(pin.expected, None);
+        assert_eq!(pin.built, None);
     }
 }

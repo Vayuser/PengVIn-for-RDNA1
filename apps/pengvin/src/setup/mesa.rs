@@ -62,8 +62,32 @@ fn replace(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
     Ok(())
 }
 
-fn pin() -> String {
+pub fn expected_pin() -> String {
     format!("{COMMIT} {}", tool::sha256(PATCH))
+}
+
+const STALE_WARNING: &str = "Mesa patch pin stale: the bundled RADV was built from a different patch; run `pengvin setup mesa` to rebuild (no automatic rebuild)";
+const UNKNOWN_WARNING: &str = "Mesa patch pin unknown: the bundled RADV has no readable build pin; run `pengvin setup mesa` to rebuild (no automatic rebuild)";
+const NOT_BUNDLED_WARNING: &str = "Mesa patch pin not-bundled: the active Vulkan driver is not the bundled RADV; the bundled patch pin does not apply";
+
+/// The Mesa patch pin state of the bundled RADV. It is read-only: a stale, unknown
+/// or not-bundled state never rebuilds Mesa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MesaPinStatus {
+    Match,
+    Stale,
+    Unknown,
+    NotBundled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MesaPinReport {
+    pub status: MesaPinStatus,
+    pub expected: Option<String>,
+    pub built: Option<String>,
+    pub warning: Option<String>,
 }
 
 fn options() -> String {
@@ -84,7 +108,7 @@ impl Built {
     }
 
     fn outdated(&self) -> Option<&'static str> {
-        if self.pin.as_ref().is_some_and(|built| *built != pin()) {
+        if self.pin.as_ref().is_some_and(|built| *built != expected_pin()) {
             return Some("from another Mesa patch than this pengvin carries");
         }
         if self.options.as_deref() != Some(options().as_str()) {
@@ -256,7 +280,7 @@ impl Mesa {
     fn record(&self, tree: &str, patched: bool) -> Result<(), Failure> {
         let built = Built {
             tree: tree.to_owned(),
-            pin: patched.then(pin),
+            pin: patched.then(expected_pin),
             options: Some(options()),
             probe_schema: self.probe_schema(),
         };
@@ -449,7 +473,7 @@ impl Mesa {
         let (at, to) = (self.source.display(), self.install.display());
         match (&source, &built) {
             (Source::Patched(tree), Some(built)) if built.of(tree) => {
-                if built.pin != Some(pin()) || built.probe_schema.is_none() {
+                if built.pin != Some(expected_pin()) || built.probe_schema.is_none() {
                     self.record(tree, true)?;
                 }
                 reporter.note(&format!("mesa: current in {to}"));
@@ -500,6 +524,51 @@ impl Mesa {
     pub fn place(&self) -> &Path {
         &self.install
     }
+
+    /// The pin recorded by the installed build, if its build marker is readable.
+    /// Only reads the marker; it never writes or rebuilds anything.
+    pub fn built_pin(&self) -> Option<String> {
+        self.built()?.pin.filter(|pin| !pin.trim().is_empty())
+    }
+
+    /// Expected versus built Mesa patch pins for this install, classified for the
+    /// active RADV. `bundled` says whether the active RADV is this install's bundled
+    /// driver: an external or system ICD is `not-bundled`, with neither pin attached.
+    /// This helper is read-only and never schedules or runs a Mesa rebuild.
+    pub fn pin_report(&self, bundled: bool) -> MesaPinReport {
+        if !bundled {
+            return MesaPinReport {
+                status: MesaPinStatus::NotBundled,
+                expected: None,
+                built: None,
+                warning: Some(NOT_BUNDLED_WARNING.to_owned()),
+            };
+        }
+        let expected = expected_pin();
+        let Some(built) = self.built_pin() else {
+            return MesaPinReport {
+                status: MesaPinStatus::Unknown,
+                expected: Some(expected),
+                built: None,
+                warning: Some(UNKNOWN_WARNING.to_owned()),
+            };
+        };
+        if built == expected {
+            MesaPinReport {
+                status: MesaPinStatus::Match,
+                expected: Some(expected),
+                built: Some(built),
+                warning: None,
+            }
+        } else {
+            MesaPinReport {
+                status: MesaPinStatus::Stale,
+                expected: Some(expected),
+                built: Some(built),
+                warning: Some(STALE_WARNING.to_owned()),
+            }
+        }
+    }
 }
 
 pub fn probe_mismatch(settings: &Settings) -> Option<String> {
@@ -519,4 +588,135 @@ pub fn stale(settings: &Settings) -> Option<String> {
         "mesa: the RADV in {} was built {why}: pengvin setup rebuilds it",
         mesa.install.display()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pengvin_core::paths::Place;
+
+    fn settings_in(temp: &tempfile::TempDir) -> Settings {
+        let mut settings = Settings::default();
+        settings.paths.deps = Place::new(temp.path().join("deps"));
+        settings
+    }
+
+    fn write_installed(settings: &Settings, pin: Option<&str>) {
+        let manifest = settings.paths.radv_icd();
+        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        std::fs::write(&manifest, b"{}").unwrap();
+        let built = serde_json::json!({
+            "tree": "fixture",
+            "pin": pin,
+            "options": null,
+            "probe_schema": null,
+        });
+        std::fs::write(settings.paths.radv().join(BUILT), serde_json::to_vec(&built).unwrap()).unwrap();
+    }
+
+    fn assert_warning(report: &MesaPinReport) {
+        let warning = report.warning.as_deref().expect("warning");
+        assert!(!warning.is_empty() && warning.len() <= 160);
+        assert!(warning.is_ascii());
+        assert!(!warning.contains(['/', '\\', '~', '@']));
+    }
+
+    #[test]
+    fn mesa_pin_status_classifies_match_stale_unknown_and_not_bundled() {
+        let expected = expected_pin();
+        assert!(expected.starts_with(COMMIT));
+        assert_eq!(expected.split_whitespace().count(), 2);
+
+        let matching = tempfile::tempdir().unwrap();
+        let settings = settings_in(&matching);
+        write_installed(&settings, Some(&expected));
+        let report = Mesa::of(&settings).pin_report(true);
+        assert_eq!(report.status, MesaPinStatus::Match);
+        assert_eq!(report.expected.as_deref(), Some(expected.as_str()));
+        assert_eq!(report.built.as_deref(), Some(expected.as_str()));
+        assert_eq!(report.warning, None);
+        assert_eq!(serde_json::to_value(&report).unwrap()["status"], "match");
+
+        let stale = tempfile::tempdir().unwrap();
+        let settings = settings_in(&stale);
+        let old = format!("{} {}", "0".repeat(40), "1".repeat(64));
+        write_installed(&settings, Some(&old));
+        let report = Mesa::of(&settings).pin_report(true);
+        assert_eq!(report.status, MesaPinStatus::Stale);
+        assert_eq!(report.expected.as_deref(), Some(expected.as_str()));
+        assert_eq!(report.built.as_deref(), Some(old.as_str()));
+        assert_warning(&report);
+        assert!(report.warning.as_deref().is_some_and(|warning| warning.contains("setup mesa")));
+        assert_eq!(serde_json::to_value(&report).unwrap()["status"], "stale");
+
+        for (case, write) in [
+            ("missing marker", false),
+            ("empty pin", true),
+        ] {
+            let unknown = tempfile::tempdir().unwrap();
+            let settings = settings_in(&unknown);
+            if write {
+                write_installed(&settings, None);
+            }
+            let report = Mesa::of(&settings).pin_report(true);
+            assert_eq!(report.status, MesaPinStatus::Unknown, "case {case}");
+            assert_eq!(report.expected.as_deref(), Some(expected.as_str()), "case {case}");
+            assert_eq!(report.built, None, "case {case}");
+            assert_warning(&report);
+            assert!(report.warning.as_deref().is_some_and(|warning| warning.contains("setup mesa")));
+            assert_eq!(serde_json::to_value(&report).unwrap()["status"], "unknown");
+        }
+
+        let external = tempfile::tempdir().unwrap();
+        let settings = settings_in(&external);
+        write_installed(&settings, Some(&expected));
+        let report = Mesa::of(&settings).pin_report(false);
+        assert_eq!(report.status, MesaPinStatus::NotBundled);
+        assert_eq!(report.expected, None, "the bundled pin is not attached to an external driver");
+        assert_eq!(report.built, None, "the bundled build pin is not attached to an external driver");
+        assert_warning(&report);
+        assert_eq!(serde_json::to_value(&report).unwrap()["status"], "not-bundled");
+    }
+
+    #[test]
+    fn mesa_pin_report_is_read_only_and_never_rebuilds() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings = settings_in(&temp);
+        let old = format!("{} {}", "a".repeat(40), "b".repeat(64));
+        write_installed(&settings, Some(&old));
+        let install = settings.paths.radv();
+        let marker = install.join(BUILT);
+        let before_marker = std::fs::read(&marker).unwrap();
+        let before_entries: Vec<_> = std::fs::read_dir(&install)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        let before_deps: Vec<_> = std::fs::read_dir(&settings.paths.deps)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+
+        let stale = Mesa::of(&settings).pin_report(true);
+        assert_eq!(stale.status, MesaPinStatus::Stale);
+        assert!(stale.warning.is_some());
+        let external = Mesa::of(&settings).pin_report(false);
+        assert_eq!(external.status, MesaPinStatus::NotBundled);
+
+        assert_eq!(std::fs::read(&marker).unwrap(), before_marker);
+        let after_entries: Vec<_> = std::fs::read_dir(&install)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        let after_deps: Vec<_> = std::fs::read_dir(&settings.paths.deps)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(after_entries, before_entries);
+        assert_eq!(after_deps, before_deps);
+        assert!(!settings.paths.deps.join("mesa/build").exists());
+    }
 }

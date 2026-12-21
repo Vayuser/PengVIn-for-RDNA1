@@ -306,7 +306,7 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
         field(name.as_bytes());
         field(format!("{} {}", metadata.len(), modified.as_nanos()).as_bytes());
     }
-    field(driver.identity(gpus).at("the Vulkan driver's library")?.as_bytes());
+    field(driver.identity(gpus, settings).at("the Vulkan driver's library")?.as_bytes());
     for gpu in gpus {
         field(format!("{:#x} {} {}", gpu.vendor, gpu.device, gpu.revision).as_bytes());
     }

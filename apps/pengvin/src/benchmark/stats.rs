@@ -605,6 +605,8 @@ pub(crate) mod test_fixture {
                 output_extent_px: Some([1920, 1080]),
                 upscaler: Some("off".into()),
                 frame_generation: Some(false),
+                radv_library: None,
+                mesa_pin: None,
             },
             events: events
                 .into_iter()

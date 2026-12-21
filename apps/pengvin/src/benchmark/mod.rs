@@ -10,6 +10,8 @@ pub(crate) mod provenance;
 
 use pengvin_core::bench_stats::ShaderObjectCache;
 pub use pengvin_core::measurement::benchmark::Segment;
+pub(crate) use crate::run::driver::RadvSource;
+pub(crate) use crate::setup::mesa::MesaPinReport;
 pub(crate) mod stats;
 
 use serde::{Deserialize, Serialize};
@@ -245,6 +247,17 @@ pub enum CacheState {
     Warm,
 }
 
+/// The active RADV shared library identity, resolved from the manifest the title loads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RadvLibrary {
+    pub source: RadvSource,
+    pub bundled: bool,
+    pub library: Option<String>,
+    pub build_id: Option<String>,
+    pub path_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Provenance {
     pub pengvin_revision: Option<String>,
@@ -260,6 +273,10 @@ pub struct Provenance {
     pub output_extent_px: Option<[u32; 2]>,
     pub upscaler: Option<String>,
     pub frame_generation: Option<bool>,
+    #[serde(default)]
+    pub radv_library: Option<RadvLibrary>,
+    #[serde(default)]
+    pub mesa_pin: Option<MesaPinReport>,
 }
 
 impl Provenance {

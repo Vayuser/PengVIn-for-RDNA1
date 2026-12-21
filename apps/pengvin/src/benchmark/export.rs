@@ -36,7 +36,7 @@ const EVIDENCE_KEYS: [&str; 6] = [
     "launch_snapshot",
     "events",
 ];
-const PROVENANCE_KEYS: [&str; 13] = [
+const PROVENANCE_KEYS: [&str; 15] = [
     "pengvin_revision",
     "pengvin_dirty",
     "title_build_id",
@@ -50,7 +50,11 @@ const PROVENANCE_KEYS: [&str; 13] = [
     "output_extent_px",
     "upscaler",
     "frame_generation",
+    "radv_library",
+    "mesa_pin",
 ];
+const RADV_LIBRARY_KEYS: [&str; 5] = ["source", "bundled", "library", "build_id", "path_id"];
+const MESA_PIN_KEYS: [&str; 4] = ["status", "expected", "built", "warning"];
 const BEFORE_SCHEMA_5_REPORT_KEYS: [&str; 1] = ["verdict"];
 const BEFORE_SCHEMA_5_EVIDENCE_KEYS: [&str; 2] = ["checks", "requirements"];
 const BEFORE_SCHEMA_5_STATISTICS_KEYS: [&str; 1] = ["diagnostic"];
@@ -437,6 +441,25 @@ fn check_allowlist(value: &Value, before_schema_5: bool) -> Result<(), Error> {
     allowed(evidence, &or_older(&EVIDENCE_KEYS, &BEFORE_SCHEMA_5_EVIDENCE_KEYS), "evidence")?;
     let provenance = object(member(evidence, "provenance")?, "provenance")?;
     allowed(provenance, &PROVENANCE_KEYS, "provenance")?;
+    allow_optional(provenance, "radv_library", &RADV_LIBRARY_KEYS)?;
+    allow_optional(provenance, "mesa_pin", &MESA_PIN_KEYS)?;
+    if let Some(radv) = provenance.get("radv_library").filter(|value| !value.is_null()) {
+        let radv = object(radv, "radv_library")?;
+        match radv.get("source").and_then(Value::as_str) {
+            Some("bundled" | "manifest" | "vk_driver_files" | "system") => {}
+            _ => return Err(invalid("invalid RADV library source".into())),
+        }
+        if !radv.get("bundled").is_some_and(Value::is_boolean) {
+            return Err(invalid("invalid RADV bundled flag".into()));
+        }
+    }
+    if let Some(pin) = provenance.get("mesa_pin").filter(|value| !value.is_null()) {
+        let pin = object(pin, "mesa_pin")?;
+        match pin.get("status").and_then(Value::as_str) {
+            Some("match" | "stale" | "unknown" | "not-bundled") => {}
+            _ => return Err(invalid("invalid Mesa patch pin status".into())),
+        }
+    }
     allow_optional(provenance, "shader_object_cache", &["key", "listed"])?;
     if let Some(cache) = provenance.get("shader_object_cache").and_then(Value::as_object) {
         let key = cache.get("key").and_then(Value::as_str);
@@ -638,6 +661,8 @@ mod tests {
                     output_extent_px: Some([3840, 2160]),
                     upscaler: Some("quality".to_owned()),
                     frame_generation: Some(false),
+                    radv_library: None,
+                    mesa_pin: None,
                 },
                 events: vec![
                     Event {
@@ -705,6 +730,48 @@ mod tests {
             .unwrap()
             .remove("hostname");
         assert!(check_allowlist(&value, false).is_ok());
+    }
+
+    #[test]
+    fn radv_identity_and_mesa_pin_are_allowlisted_without_paths() {
+        use crate::benchmark::RadvLibrary;
+        use crate::run::driver::RadvSource;
+        use crate::setup::mesa::{MesaPinReport, MesaPinStatus};
+
+        let mut report = report();
+        report.evidence.provenance.radv_library = Some(RadvLibrary {
+            source: RadvSource::Bundled,
+            bundled: true,
+            library: Some("libvulkan_radeon.so".to_owned()),
+            build_id: Some("a".repeat(64)),
+            path_id: Some("b".repeat(64)),
+        });
+        report.evidence.provenance.mesa_pin = Some(MesaPinReport {
+            status: MesaPinStatus::Match,
+            expected: Some(format!("{} {}", "c".repeat(40), "d".repeat(64))),
+            built: Some(format!("{} {}", "c".repeat(40), "d".repeat(64))),
+            warning: None,
+        });
+        let value = shareable(&report).unwrap();
+        assert_eq!(value["evidence"]["provenance"]["radv_library"]["source"], "bundled");
+        assert_eq!(value["evidence"]["provenance"]["radv_library"]["bundled"], true);
+        assert_eq!(value["evidence"]["provenance"]["mesa_pin"]["status"], "match");
+        assert!(check_allowlist(&value, false).is_ok());
+
+        let mut extra = value.clone();
+        extra["evidence"]["provenance"]["radv_library"]["hostname"] = Value::String("host".into());
+        assert!(check_allowlist(&extra, false).is_err());
+
+        let mut binary = value.clone();
+        binary["evidence"]["provenance"]["mesa_pin"]["status"] = Value::String("not-bundled".into());
+        assert!(check_allowlist(&binary, false).is_ok());
+        binary["evidence"]["provenance"]["mesa_pin"]["status"] = Value::String("other".into());
+        assert!(check_allowlist(&binary, false).is_err());
+
+        let mut path = value;
+        path["evidence"]["provenance"]["radv_library"]["library"] =
+            Value::String("/home/user/libvulkan_radeon.so".into());
+        assert!(check_text(&path).is_err());
     }
 
     #[test]
