@@ -1410,6 +1410,18 @@ impl SwapchainPresenter {
         Some(Arc::clone(pool))
     }
 
+    /// Each acquire uses the current handle's owner. Recreation can replace the AMD
+    /// proxy with native WSI (or the reverse) between the first call and its retry.
+    fn acquire_image(&self, semaphore: VkSemaphore, image_index: &mut u32) -> VkResult {
+        let acquire = match &self.framegen {
+            Some(framegen) => framegen.acquire(),
+            None => self.ctx.dev.acquire_next_image_khr.unwrap(),
+        };
+        let _presenting = super::shown::presenting();
+        // SAFETY: the handle and entry point are from the same current swapchain.
+        unsafe { acquire(self.ctx.device, self.swapchain, u64::MAX, semaphore, VK_NULL_HANDLE, image_index) }
+    }
+
     pub fn present_sampled(
         &mut self,
         planes: &[Plane],
@@ -1503,25 +1515,9 @@ impl SwapchainPresenter {
             }
         }
 
-        let acquire_fn = match &self.framegen {
-            Some(framegen) => framegen.acquire(),
-            None => self.ctx.dev.acquire_next_image_khr.unwrap(),
-        };
         let mut image_index = 0u32;
         let acquire = crate::light::start();
-        let acq_res = {
-            let _presenting = super::shown::presenting();
-            unsafe {
-                acquire_fn(
-                    self.ctx.device,
-                    self.swapchain,
-                    u64::MAX,
-                    acquire_sem,
-                    VK_NULL_HANDLE,
-                    &mut image_index,
-                )
-            }
-        };
+        let acq_res = self.acquire_image(acquire_sem, &mut image_index);
         if acq_res == VK_ERROR_OUT_OF_DATE_KHR {
             // Made for the old swapchain's size.
             generation = None;
@@ -1529,19 +1525,7 @@ impl SwapchainPresenter {
                 return Ok(false);
             }
             hdr_composition = prepare(self)?;
-            let retry = {
-                let _presenting = super::shown::presenting();
-                unsafe {
-                    acquire_fn(
-                        self.ctx.device,
-                        self.swapchain,
-                        u64::MAX,
-                        acquire_sem,
-                        VK_NULL_HANDLE,
-                        &mut image_index,
-                    )
-                }
-            };
+            let retry = self.acquire_image(acquire_sem, &mut image_index);
             if retry != VK_SUCCESS && retry != VK_SUBOPTIMAL_KHR {
                 return Err(VkError::Vulkan("vkAcquireNextImageKHR(retry)", retry));
             }
@@ -1562,10 +1546,7 @@ impl SwapchainPresenter {
             }
             for k in 0..frames {
                 let mut index = 0u32;
-                let res = {
-                    let _presenting = super::shown::presenting();
-                    unsafe { acquire_fn(self.ctx.device, self.swapchain, u64::MAX, dlssg.acquire_semaphore(slot, k), VK_NULL_HANDLE, &mut index) }
-                };
+                let res = self.acquire_image(dlssg.acquire_semaphore(slot, k), &mut index);
                 match res {
                     VK_SUCCESS => generated_images.push(index),
                     VK_SUBOPTIMAL_KHR => {
