@@ -4,7 +4,7 @@
 use crate::{
     LIFETIME, Services,
     backend::{Info, PAUSED, WHEEL, now, radio_on, spotify_radio_artwork},
-    title::HOOK_GATE,
+    title::{HOOK_GATE, station_identity},
 };
 use pengvin_mod::hud::Overlay;
 use std::{
@@ -61,6 +61,10 @@ struct Registry {
     images: Vec<usize>,
 }
 thread_local! { static REGISTRY:RefCell<Option<Registry>>=const {RefCell::new(None)}; }
+#[cfg(test)]
+pub(crate) fn reset_cache() {
+    REGISTRY.with(|r| *r.borrow_mut() = None);
+}
 fn widget(s: &Services, r: &Registry, index: usize, class: usize, name: u32) -> Option<usize> {
     if index >= r.count {
         return None;
@@ -154,72 +158,110 @@ fn visible(s: &Services, mut w: usize, root: usize) -> bool {
     }
     false
 }
-fn tile(s: &Services, r: &Registry) -> Option<Tile> {
-    let list = widget(s, r, r.list, LIST, 0x01d5b133)?;
-    // 23 broadcast stations plus the two wraparound cells. A different list is
-    // not the new station's carousel and must not be painted or rebound.
-    if s.u32(list + 0x1c4)? < 25 {
-        return None;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TileError {
+    Unavailable,
+    Unverified,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ownership {
+    Selected,
+    NotSelected,
+    Unavailable,
+    Unverified,
+}
+fn tile(s: &Services, r: &Registry) -> Result<Tile, TileError> {
+    let list = widget(s, r, r.list, LIST, 0x01d5b133).ok_or(TileError::Unavailable)?;
+    let identity = station_identity(s).ok_or(TileError::Unverified)?;
+    let count = s.u32(list + 0x1c4).ok_or(TileError::Unavailable)? as usize;
+    if count != identity.unlocked + 2 {
+        return Err(TileError::Unverified);
     }
-    let viewport = s.ptr(list + 0x70)?;
-    if s.ptr(viewport)? != s.host.base + 0x6311690 {
-        return None;
+    let viewport = s.ptr(list + 0x70).ok_or(TileError::Unavailable)?;
+    if s.ptr(viewport) != Some(s.host.base + 0x6311690) {
+        return Err(TileError::Unavailable);
     }
-    let clip = Rect::read(s, viewport)?;
-    let scroll = Rect::read(s, list)?;
-    let root = Rect::read(s, r.context + 0x18)?;
-    let mut empty = None;
+    let clip = Rect::read(s, viewport).ok_or(TileError::Unavailable)?;
+    let scroll = Rect::read(s, list).ok_or(TileError::Unavailable)?;
+    let root = Rect::read(s, r.context + 0x18).ok_or(TileError::Unavailable)?;
+    let mut cells = Vec::new();
     for index in &r.images {
-        let w = widget(s, r, *index, IMAGE, 0xfdfa48e7)?;
-        // This private station is the only broadcast icon with no texture
-        // binding. An absent/ambiguous binding fails closed.
-        if s.u64(w + 0x178)? != 0 {
-            continue;
-        }
-        let content = s.ptr(w + 0x70)?;
-        let cell = s.ptr(content + 0x70)?;
+        let w = widget(s, r, *index, IMAGE, 0xfdfa48e7).ok_or(TileError::Unverified)?;
+        let content = s.ptr(w + 0x70).ok_or(TileError::Unverified)?;
+        let cell = s.ptr(content + 0x70).ok_or(TileError::Unverified)?;
         if s.ptr(cell + 0x70) != Some(list) {
             continue;
         }
-        // Pick the first unbound broadcast icon cell (Spotify Radio is added
-        // at the first custom slot before any later custom station).
-        if empty.is_none() {
-            empty = Some((w, content));
+        let rect = Rect::read(s, content).ok_or(TileError::Unverified)?;
+        if rect.w <= 0. || rect.h <= 0. {
+            return Err(TileError::Unverified);
         }
+        cells.push((rect.x, w, rect));
     }
-    let (image, content) = empty?;
-    let mut rect = Rect::read(s, content)?;
+    if cells.len() != identity.unlocked {
+        return Err(TileError::Unverified);
+    }
+    cells.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if cells.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(TileError::Unverified);
+    }
+    let &(_, image, content_rect) = cells.get(identity.rank).ok_or(TileError::Unverified)?;
+    if s.u64(image + 0x178).ok_or(TileError::Unverified)? != 0 {
+        return Err(TileError::Unverified);
+    }
+    let mut rect = content_rect;
     // Children retain their layout origin while the carousel scrolls its list.
     rect.x += scroll.x - clip.x;
     rect.y += scroll.y - clip.y;
     let selected = (rect.x + rect.w * 0.5 - (clip.x + clip.w * 0.5)).abs() < 2.;
-    Some(Tile {
-        rect: rect.normalized(root)?,
-        clip: clip.normalized(root)?,
+    Ok(Tile {
+        rect: rect.normalized(root).ok_or(TileError::Unverified)?,
+        clip: clip.normalized(root).ok_or(TileError::Unverified)?,
         selected,
         visible: visible(s, image, r.context + 0x18),
         at: now(),
     })
 }
+pub fn ownership(s: &Services, context: usize) -> Ownership {
+    let result = REGISTRY.with(|cache| {
+        let cache = cache.borrow();
+        let Some(r) = cache.as_ref() else {
+            return Err(TileError::Unavailable);
+        };
+        if r.context != context {
+            return Err(TileError::Unavailable);
+        }
+        tile(s, r)
+    });
+    match result {
+        Ok(tile) if tile.selected => Ownership::Selected,
+        Ok(_) => Ownership::NotSelected,
+        Err(TileError::Unavailable) => Ownership::Unavailable,
+        Err(TileError::Unverified) => Ownership::Unverified,
+    }
+}
 pub fn selected(s: &Services, context: usize) -> Option<bool> {
-    REGISTRY.with(|r| {
-        let r = r.borrow();
-        let r = r.as_ref()?;
-        (r.context == context).then_some(())?;
-        Some(tile(s, r)?.selected)
-    })
+    match ownership(s, context) {
+        Ownership::Selected => Some(true),
+        Ownership::NotSelected => Some(false),
+        Ownership::Unavailable | Ownership::Unverified => None,
+    }
 }
 pub fn update(s: &Services, context: usize) -> Option<bool> {
-    let tile = REGISTRY.with(|r| {
+    let result = REGISTRY.with(|r| {
         let r = r.borrow();
-        let r = r.as_ref()?;
-        (r.context == context).then_some(())?;
+        let Some(r) = r.as_ref() else {
+            return Err(TileError::Unavailable);
+        };
+        if r.context != context {
+            return Err(TileError::Unavailable);
+        }
         tile(s, r)
     });
     if let Ok(mut art) = ART.try_lock() {
-        art.tile = tile.unwrap_or_default();
+        art.tile = result.clone().unwrap_or_default();
     }
-    tile.map(|t| t.selected)
+    result.ok().map(|tile| tile.selected)
 }
 struct Art {
     revision: u64,
@@ -361,7 +403,7 @@ pub extern "C" fn draw(o: &Overlay) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{put, registry_services};
+    use crate::tests::{clear_memory, mount_wheel, put, registry_services};
     #[test]
     fn radio_off_uses_logo_even_with_cached_album_art() {
         use crate::backend::{POWERED, SELECTED, VALID};
@@ -403,57 +445,29 @@ mod tests {
     }
     #[test]
     fn large_radio_registry_tracks_scrolling_and_refuses_ambiguous_or_recycled_tiles() {
+        clear_memory();
         let s = registry_services();
         let context = 0x900000000;
-        let slots = context + 0x10000;
-        let count = 2223;
-        put(slots, &vec![0; count * 8]);
-        let make = |index: usize, class: usize, name: u32| {
-            let w = context + 0x20000 + index * 0x400;
-            put(w, &[0; 0x220]);
-            word(slots + index * 8, w);
-            word(w, s.host.base + class);
-            number(w + 0x80, SCREEN);
-            number(w + 0x130, index as u32);
-            number(w + 0x134, name);
-            w
-        };
-        make(0, 0x619f590, 0xd07eca29);
-        for (i, n) in NAMES.iter().enumerate() {
-            make(2100 + i, TEXT, *n);
-        }
-        let list = make(2200, LIST, 0x01d5b133);
-        let viewport = make(2201, 0x6311690, 0x36f95c45);
-        let cell = make(2202, 0x6310470, 1);
-        let content = make(2203, 0x6310470, 0x9b7884f6);
-        let image = make(2204, IMAGE, 0xfdfa48e7);
-        word(image + 0x70, content);
-        word(content + 0x70, cell);
-        word(cell + 0x70, list);
-        word(list + 0x70, viewport);
-        word(viewport + 0x70, context + 0x18);
-        let ancestors = [image, content, cell, list, viewport, context + 0x18];
-        for w in ancestors {
-            put(w + 0x155, &[1]);
-        }
-        number(list + 0x1c4, 25);
-        rect(context + 0x18, 0., 0., 3840., 2160.);
-        rect(viewport, 1308., 64., 1224., 232.);
-        rect(list, 1060., 64., 6184., 232.);
-        rect(content, 2060., 72., 216., 216.);
+        let mw = mount_wheel(&s, context, 23, 22, None, false);
         assert_eq!(
-            fields(&s, context, slots, count),
-            Some([Some(2100), Some(2101), Some(2102)])
+            fields(&s, context, mw.slots, mw.count),
+            Some([Some(1), Some(2), Some(3)])
         );
         assert_eq!(selected(&s, context), Some(true));
+        let ancestors = [
+            mw.images[22],
+            mw.contents[22],
+            mw.cells[22],
+            mw.list,
+            mw.viewport,
+            mw.root,
+        ];
         REGISTRY.with(|r| {
             let r = r.borrow();
             let t = tile(&s, r.as_ref().unwrap()).unwrap();
             assert!((t.rect.x * 1280. - 604.).abs() < 0.01);
             assert!((t.rect.y * 720. - 24.).abs() < 0.01);
             assert!(t.visible);
-            // Tab can hide a carousel ancestor while retaining its geometry,
-            // station selection and active radio app. Never paint through it.
             for w in ancestors {
                 put(w + 0x155, &[0]);
                 let hidden = tile(&s, r.as_ref().unwrap()).unwrap();
@@ -462,29 +476,109 @@ mod tests {
                 put(w + 0x155, &[1]);
             }
             assert!(tile(&s, r.as_ref().unwrap()).unwrap().visible);
-            // Unreadable parents and malformed cycles fail closed.
-            word(viewport + 0x70, context + 0x800000);
+            word(mw.viewport + 0x70, context + 0x800000);
             assert!(!tile(&s, r.as_ref().unwrap()).unwrap().visible);
-            word(viewport + 0x70, list);
+            word(mw.viewport + 0x70, mw.list);
             assert!(!tile(&s, r.as_ref().unwrap()).unwrap().visible);
-            word(viewport + 0x70, context + 0x18);
+            word(mw.viewport + 0x70, mw.root);
         });
-        rect(list, 812., 64., 6184., 232.);
+        rect(mw.list, -2920., 64., 6184., 232.);
         assert_eq!(selected(&s, context), Some(false));
-        word(image + 0x178, 42);
-        assert_eq!(selected(&s, context), None); // stock artwork
-        word(image + 0x178, 0);
-        let duplicate = make(2205, IMAGE, 0xfdfa48e7);
-        word(duplicate + 0x70, content);
-        REGISTRY.with(|r| *r.borrow_mut() = None);
-        assert!(fields(&s, context, slots, count).is_some());
-        assert_eq!(selected(&s, context), Some(false));
-        word(duplicate + 0x178, 42);
-        number(image + 0x130, 77);
+        word(mw.images[22] + 0x178, 42);
         assert_eq!(selected(&s, context), None);
-        number(image + 0x130, 2204);
-        make(2206, TEXT, NAMES[0]);
+        word(mw.images[22] + 0x178, 0);
+        let ours_scroll = 3120. - (1000. + 22. * 240.);
+        rect(mw.list, ours_scroll, 64., 6184., 232.);
+        let duplicate = context + 0x20000 + 79 * 0x400;
+        put(duplicate, &[0; 0x220]);
+        word(mw.slots + 79 * 8, duplicate);
+        word(duplicate, s.host.base + IMAGE);
+        number(duplicate + 0x80, SCREEN);
+        number(duplicate + 0x130, 79);
+        number(duplicate + 0x134, 0xfdfa48e7);
+        word(duplicate + 0x70, mw.contents[22]);
         REGISTRY.with(|r| *r.borrow_mut() = None);
-        assert_eq!(fields(&s, context, slots, count), None);
+        assert!(fields(&s, context, mw.slots, mw.count).is_some());
+        assert_eq!(selected(&s, context), None);
+        word(mw.slots + 79 * 8, 0);
+        REGISTRY.with(|r| *r.borrow_mut() = None);
+        assert!(fields(&s, context, mw.slots, mw.count).is_some());
+        assert_eq!(selected(&s, context), Some(true));
+        let saved_x = 1000. + 22. * 240.;
+        rect(mw.contents[0], saved_x, 72., 216., 216.);
+        assert_eq!(selected(&s, context), None);
+        rect(mw.contents[0], 1000., 72., 216., 216.);
+        assert_eq!(selected(&s, context), Some(true));
+        number(mw.list + 0x1c4, 24);
+        assert_eq!(selected(&s, context), None);
+        number(mw.list + 0x1c4, 25);
+        number(mw.images[22] + 0x130, 77);
+        assert_eq!(selected(&s, context), None);
+        number(mw.images[22] + 0x130, 6 + 22 * 3 + 2);
+        assert_eq!(selected(&s, context), Some(true));
+        let extra_text = context + 0x20000 + 80 * 0x400;
+        put(extra_text, &[0; 0x220]);
+        word(mw.slots + 80 * 8, extra_text);
+        word(extra_text, s.host.base + TEXT);
+        number(extra_text + 0x80, SCREEN);
+        number(extra_text + 0x130, 80);
+        number(extra_text + 0x134, NAMES[0]);
+        REGISTRY.with(|r| *r.borrow_mut() = None);
+        assert_eq!(fields(&s, context, mw.slots, mw.count), None);
+    }
+    #[test]
+    fn two_order_registration_matches_ours_when_blank_cells_and_discovery_swap() {
+        for (unlocked, ours, other, reverse) in [
+            (24, 22, Some(23), false),
+            (24, 22, Some(23), true),
+            (24, 23, Some(22), false),
+            (24, 23, Some(22), true),
+        ] {
+            clear_memory();
+            let s = registry_services();
+            let context = 0x900000000;
+            let mw = mount_wheel(&s, context, unlocked, ours, other, reverse);
+            assert_eq!(
+                station_identity(&s).map(|i| (i.unlocked, i.rank)),
+                Some((unlocked, ours))
+            );
+            assert!(fields(&s, context, mw.slots, mw.count).is_some());
+            assert_eq!(selected(&s, context), Some(true));
+            put(mw.cells[ours] + 0x155, &[0]);
+            REGISTRY.with(|r| {
+                let r = r.borrow();
+                assert!(!tile(&s, r.as_ref().unwrap()).unwrap().visible);
+            });
+            put(mw.cells[ours] + 0x155, &[1]);
+            let other = other.unwrap();
+            let scroll = 3120. - (1000. + other as f32 * 240.);
+            rect(mw.list, scroll, 64., 6184., 232.);
+            assert_eq!(selected(&s, context), Some(false));
+            word(mw.images[ours] + 0x178, 42);
+            assert_eq!(selected(&s, context), None);
+        }
+    }
+    #[test]
+    fn wrap_cells_and_unmatched_identity_fail_closed() {
+        clear_memory();
+        let s = registry_services();
+        let context = 0x900000000;
+        let mw = mount_wheel(&s, context, 23, 22, None, true);
+        assert!(fields(&s, context, mw.slots, mw.count).is_some());
+        assert_eq!(selected(&s, context), Some(true));
+        number(mw.list + 0x1c4, 26);
+        assert_eq!(selected(&s, context), None);
+        number(mw.list + 0x1c4, 25);
+        assert_eq!(selected(&s, context), Some(true));
+        let station = s.host.base + 0x40000 + 22 * 0x1000;
+        let data = s.ptr(station + 0x360).unwrap();
+        number(data + 8, 0x5555_6666);
+        assert_eq!(station_identity(&s), None);
+        assert_eq!(selected(&s, context), None);
+        number(data + 8, crate::title::STATION_KEY);
+        assert_eq!(selected(&s, context), Some(true));
+        number(data + 12, 2000);
+        assert_eq!(station_identity(&s), None);
+        assert_eq!(selected(&s, context), None);
     }
 }

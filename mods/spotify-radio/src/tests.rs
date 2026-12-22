@@ -346,7 +346,9 @@ fn entry_rejects_short_tables_and_unknown_layouts_and_retains_only_owned_callbac
 }
 
 thread_local! { static FAIL_WRITE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-const MANAGER: usize = BASE + 0x20000;
+thread_local! { static EXPECTED_ORDER: std::cell::Cell<u32> = const { std::cell::Cell::new(24000) }; }
+thread_local! { static NATIVE_UNLOCKED: std::cell::Cell<usize> = const { std::cell::Cell::new(22) }; }
+pub(super) const MANAGER: usize = BASE + 0x20000;
 const NEW_STATION: usize = BASE + 0x30000;
 unsafe extern "C" fn registry_write(at: usize, data: *const u8, len: usize) -> bool {
     if FAIL_WRITE.with(|failure| {
@@ -372,7 +374,11 @@ unsafe extern "C" fn registry_resolve(name: *const u8, len: usize) -> u64 {
 unsafe extern "C" fn registry_invoke(hash: u64, _: *const u64, _: usize, out: *mut u64) -> bool {
     // Registration must work even with a stock station playing.
     unsafe {
-        *out = if hash == 1 { 22 } else { 20 };
+        *out = if hash == 1 {
+            NATIVE_UNLOCKED.with(|v| v.get() as u64)
+        } else {
+            20
+        };
     }
     true
 }
@@ -408,9 +414,12 @@ unsafe extern "C" fn registry_call(
             );
             assert_eq!(
                 u32::from_le_bytes(descriptor[12..16].try_into().unwrap()),
-                24000
+                EXPECTED_ORDER.with(|v| v.get())
             );
             assert_eq!(&descriptor[0x3c..0x40], &[0; 4]);
+            let stored = NEW_STATION + 0x800;
+            put(stored, descriptor);
+            put(NEW_STATION + 0x360, &(stored as u64).to_le_bytes());
         }
         0x242ecb0 => assert_eq!(args, &[NEW_STATION as u64]),
         _ => panic!("unexpected title call {at:x}"),
@@ -438,12 +447,27 @@ pub(super) fn registry_services() -> Services {
     }
 }
 fn registry_fixture() -> Vec<u8> {
+    registry_fixture_with(141, 22, &[])
+}
+fn registry_fixture_with(
+    total: usize,
+    unlocked: usize,
+    overrides: &[(usize, u32, u32)],
+) -> Vec<u8> {
     layout();
     put(BASE + 0xab5cdf8, &(MANAGER as u64).to_le_bytes());
-    put(MANAGER + 0x840, &141u32.to_le_bytes());
-    put(MANAGER + 0x964, &22u32.to_le_bytes());
     let mut table = Vec::new();
-    for i in 0..141 {
+    let mut max_order = 0u32;
+    for i in 0..unlocked {
+        let order = match overrides.iter().find(|(slot, _, _)| *slot == i) {
+            Some((_, _, order)) => *order,
+            None => (i as u32 + 2) * 1000,
+        };
+        max_order = max_order.max(order);
+    }
+    EXPECTED_ORDER.with(|v| v.set(max_order + 1000));
+    NATIVE_UNLOCKED.with(|v| v.set(unlocked));
+    for i in 0..total {
         let station = BASE + 0x40000 + i * 0x1000;
         let data = station + 0x800;
         table.extend_from_slice(&(station as u64).to_le_bytes());
@@ -451,18 +475,162 @@ fn registry_fixture() -> Vec<u8> {
         let mut descriptor = [0u8; 80];
         descriptor[0] = 0x10;
         descriptor[1] = if i < 22 { 0 } else { 0x10 };
-        let key = match i {
-            20 => title::WKTT_KEY,
-            140 => 0xc774fde1,
-            _ => i as u32 + 1,
+        let key = match overrides.iter().find(|(slot, _, _)| *slot == i) {
+            Some((_, key, _)) => *key,
+            None => match i {
+                20 => title::WKTT_KEY,
+                _ if i + 1 == total => 0xc774fde1,
+                _ => i as u32 + 1,
+            },
+        };
+        let order = match overrides.iter().find(|(slot, _, _)| *slot == i) {
+            Some((_, _, order)) => *order,
+            None => (i as u32 + 2) * 1000,
         };
         descriptor[8..12].copy_from_slice(&key.to_le_bytes());
-        descriptor[12..16].copy_from_slice(&((i as u32 + 2) * 1000).to_le_bytes());
+        descriptor[12..16].copy_from_slice(&order.to_le_bytes());
         put(data, &descriptor);
     }
     table.extend_from_slice(&0u64.to_le_bytes());
     put(MANAGER + 0x40, &table);
+    put(MANAGER + 0x840, &(total as u32).to_le_bytes());
+    put(MANAGER + 0x964, &(unlocked as u32).to_le_bytes());
     table
+}
+pub(super) fn clear_memory() {
+    MEMORY.with(|m| m.borrow_mut().clear());
+}
+pub(super) const OTHER_KEY: u32 = 0x1111_2222;
+pub(super) fn put_identity(unlocked: usize, ours: usize, other: Option<usize>) {
+    let total = (unlocked + 119).min(256).max(unlocked);
+    put(BASE + 0xab5cdf8, &(MANAGER as u64).to_le_bytes());
+    put(MANAGER + 0x840, &(total as u32).to_le_bytes());
+    put(MANAGER + 0x964, &(unlocked as u32).to_le_bytes());
+    for i in 0..unlocked {
+        let station = BASE + 0x40000 + i * 0x1000;
+        let data = station + 0x800;
+        put(MANAGER + 0x40 + i * 8, &(station as u64).to_le_bytes());
+        put(station + 0x360, &(data as u64).to_le_bytes());
+        let mut descriptor = [0u8; 80];
+        descriptor[0] = 0x10;
+        let key = if i == ours {
+            title::STATION_KEY
+        } else if Some(i) == other {
+            OTHER_KEY
+        } else {
+            0x1000_0000 + i as u32
+        };
+        let order = (i as u32 + 1) * 1000;
+        descriptor[8..12].copy_from_slice(&key.to_le_bytes());
+        descriptor[12..16].copy_from_slice(&order.to_le_bytes());
+        put(data, &descriptor);
+    }
+}
+pub(super) struct MountedWheel {
+    pub slots: usize,
+    pub count: usize,
+    pub root: usize,
+    pub list: usize,
+    pub viewport: usize,
+    pub fields: [usize; 3],
+    pub images: Vec<usize>,
+    pub contents: Vec<usize>,
+    pub cells: Vec<usize>,
+}
+pub(super) fn mount_wheel(
+    s: &Services,
+    context: usize,
+    unlocked: usize,
+    ours_rank: usize,
+    other_unbound: Option<usize>,
+    reverse_discovery: bool,
+) -> MountedWheel {
+    put_identity(unlocked, ours_rank, other_unbound);
+    let slots = context + 0x10000;
+    let count = 12 + unlocked * 3 + 4;
+    put(slots, &vec![0; count * 8]);
+    let word = |at: usize, v: usize| put(at, &(v as u64).to_le_bytes());
+    let number = |at: usize, v: u32| put(at, &v.to_le_bytes());
+    let rect = |at: usize, x: f32, y: f32, w: f32, h: f32| {
+        put(
+            at + 0x118,
+            &[w, h, x, y]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+    };
+    let make = |index: usize, class: usize, name: u32| {
+        let w = context + 0x20000 + index * 0x400;
+        put(w, &[0; 0x220]);
+        word(slots + index * 8, w);
+        word(w, s.host.base + class);
+        number(w + 0x80, 0x2c790e9c);
+        number(w + 0x130, index as u32);
+        number(w + 0x134, name);
+        put(w + 0x155, &[1]);
+        w
+    };
+    let root = context + 0x18;
+    put(root + 0x155, &[1]);
+    rect(root, 0., 0., 3840., 2160.);
+    make(0, 0x619f590, 0xd07eca29);
+    let fields: [usize; 3] =
+        std::array::from_fn(|i| make(1 + i, 0x61a2c90, [0xf73ec61a, 0x9809dd82, 0x9cd9cb41][i]));
+    let list = make(4, 0x631b060, 0x01d5b133);
+    let viewport = make(5, 0x6311690, 0x36f95c45);
+    word(list + 0x70, viewport);
+    word(viewport + 0x70, root);
+    number(list + 0x1c4, (unlocked + 2) as u32);
+    rect(viewport, 1308., 64., 1224., 232.);
+    let mut images = vec![0; unlocked];
+    let mut contents = vec![0; unlocked];
+    let mut cells = vec![0; unlocked];
+    let mut next = 6;
+    let ranks: Vec<usize> = if reverse_discovery {
+        (0..unlocked).rev().collect()
+    } else {
+        (0..unlocked).collect()
+    };
+    for rank in ranks {
+        let cell = make(next, 0x6310470, 1);
+        let content = make(next + 1, 0x6310470, 0x9b7884f6);
+        let image = make(next + 2, 0x619dba0, 0xfdfa48e7);
+        next += 3;
+        word(image + 0x70, content);
+        word(content + 0x70, cell);
+        word(cell + 0x70, list);
+        rect(content, 1000. + rank as f32 * 240., 72., 216., 216.);
+        let texture = if rank == ours_rank || Some(rank) == other_unbound {
+            0
+        } else {
+            42
+        };
+        word(image + 0x178, texture);
+        images[rank] = image;
+        contents[rank] = content;
+        cells[rank] = cell;
+    }
+    for _ in 0..2 {
+        let cell = make(next, 0x6310470, 0x7777);
+        let content = make(next + 1, 0x6310470, 0x8888);
+        next += 2;
+        word(content + 0x70, cell);
+        word(cell + 0x70, list);
+    }
+    let scroll_x = 3120. - (1000. + ours_rank as f32 * 240.);
+    rect(list, scroll_x, 64., 6184., 232.);
+    MountedWheel {
+        slots,
+        count,
+        root,
+        list,
+        viewport,
+        fields,
+        images,
+        contents,
+        cells,
+    }
 }
 #[test]
 fn station_adds_broadcast_preserves_wktt_and_restores_registry() {
@@ -488,17 +656,24 @@ fn station_adds_broadcast_preserves_wktt_and_restores_registry() {
 #[test]
 fn failed_station_publication_rolls_back_each_write() {
     let _guard = TEST_LOCK.lock().unwrap();
-    for at in [MANAGER + 0x40, MANAGER + 0x840, MANAGER + 0x964] {
-        let original = registry_fixture();
-        let s = registry_services();
-        let mut title = title::Title::validate(&s).unwrap();
-        FAIL_WRITE.with(|failure| failure.set(at));
-        assert!(title.register(&s).is_err());
-        let mut actual = vec![0; original.len()];
-        s.bytes(MANAGER + 0x40, &mut actual).unwrap();
-        assert_eq!(actual, original);
-        assert_eq!(s.u32(MANAGER + 0x840), Some(141));
-        assert_eq!(s.u32(MANAGER + 0x964), Some(22));
+    for (total, unlocked, overrides) in [
+        (141, 22, &[][..]),
+        (254, 254, &[][..]),
+        (142, 23, &[(22, OTHER_KEY, 24000)][..]),
+    ] {
+        for at in [MANAGER + 0x40, MANAGER + 0x840, MANAGER + 0x964] {
+            clear_memory();
+            let original = registry_fixture_with(total, unlocked, overrides);
+            let s = registry_services();
+            let mut title = title::Title::validate(&s).unwrap();
+            FAIL_WRITE.with(|failure| failure.set(at));
+            assert!(title.register(&s).is_err());
+            let mut actual = vec![0; original.len()];
+            s.bytes(MANAGER + 0x40, &mut actual).unwrap();
+            assert_eq!(actual, original, "rollback for base {total}/{unlocked}");
+            assert_eq!(s.u32(MANAGER + 0x840), Some(total as u32));
+            assert_eq!(s.u32(MANAGER + 0x964), Some(unlocked as u32));
+        }
     }
 }
 #[test]
@@ -536,4 +711,148 @@ fn native_radio_volume_tracks_radio_and_master_sliders_and_rejects_invalid_reads
         m.borrow_mut().remove(&(BASE + 0x9f15eac));
     });
     assert_eq!(s.radio_volume(), None);
+}
+
+#[test]
+fn station_publish_handles_stock_and_max_slot_boundaries_and_restores() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    for (total, unlocked, expected_total, expected_unlocked) in [
+        (141, 22, 142, 23),
+        (254, 22, 255, 23),
+        (254, 254, 255, 255),
+        (255, 254, 256, 255),
+    ] {
+        clear_memory();
+        let original = registry_fixture_with(total, unlocked, &[]);
+        let s = registry_services();
+        let mut title = title::Title::validate(&s).unwrap();
+        assert_eq!(title.register(&s), Ok(true), "base {total}/{unlocked}");
+        assert_eq!(s.u32(MANAGER + 0x840), Some(expected_total as u32));
+        assert_eq!(s.u32(MANAGER + 0x964), Some(expected_unlocked as u32));
+        assert_eq!(
+            s.ptr(MANAGER + 0x40 + (expected_unlocked - 1) * 8),
+            Some(NEW_STATION)
+        );
+        let mut actual = vec![0; expected_total * 8];
+        s.bytes(MANAGER + 0x40, &mut actual).unwrap();
+        assert_eq!(&actual[..unlocked * 8], &original[..unlocked * 8]);
+        assert_eq!(
+            &actual[(unlocked + 1) * 8..],
+            &original[unlocked * 8..total * 8]
+        );
+        assert_eq!(
+            &actual[unlocked * 8..(unlocked + 1) * 8],
+            &(NEW_STATION as u64).to_le_bytes()
+        );
+        assert_eq!(title.register(&s), Ok(true));
+        title.restore(&s);
+        assert_eq!(s.u32(MANAGER + 0x840), Some(total as u32));
+        assert_eq!(s.u32(MANAGER + 0x964), Some(unlocked as u32));
+        let mut restored = vec![0; original.len()];
+        s.bytes(MANAGER + 0x40, &mut restored).unwrap();
+        assert_eq!(restored, original);
+    }
+}
+
+#[test]
+fn station_rejects_counts_beyond_max_slots_and_unlocked_above_total() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    for (total, unlocked) in [(141, 142), (255, 255), (254, 255)] {
+        clear_memory();
+        let original = registry_fixture_with(total, unlocked, &[]);
+        let s = registry_services();
+        let mut title = title::Title::validate(&s).unwrap();
+        assert!(
+            title.register(&s).is_err(),
+            "base {total}/{unlocked} must not publish"
+        );
+        assert_eq!(s.u32(MANAGER + 0x840), Some(total as u32));
+        assert_eq!(s.u32(MANAGER + 0x964), Some(unlocked as u32));
+        let mut actual = vec![0; original.len()];
+        s.bytes(MANAGER + 0x40, &mut actual).unwrap();
+        assert_eq!(actual, original);
+    }
+    clear_memory();
+    let original = registry_fixture_with(255, 22, &[]);
+    put(MANAGER + 0x840, &256u32.to_le_bytes());
+    let s = registry_services();
+    let mut title = title::Title::validate(&s).unwrap();
+    assert!(title.register(&s).is_err());
+    assert_eq!(s.u32(MANAGER + 0x840), Some(256));
+    assert_eq!(s.u32(MANAGER + 0x964), Some(22));
+    let mut actual = vec![0; original.len()];
+    s.bytes(MANAGER + 0x40, &mut actual).unwrap();
+    assert_eq!(actual, original);
+}
+
+#[test]
+fn station_registers_after_another_custom_station_and_post_append_keeps_other_registry() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    clear_memory();
+    let original = registry_fixture_with(142, 23, &[(22, OTHER_KEY, 24000)]);
+    let s = registry_services();
+    let mut title = title::Title::validate(&s).unwrap();
+    assert_eq!(title.register(&s), Ok(true));
+    assert_eq!(s.u32(MANAGER + 0x840), Some(143));
+    assert_eq!(s.u32(MANAGER + 0x964), Some(24));
+    let other_station = BASE + 0x40000 + 22 * 0x1000;
+    assert_eq!(s.ptr(MANAGER + 0x40 + 22 * 8), Some(other_station));
+    assert_eq!(s.ptr(MANAGER + 0x40 + 23 * 8), Some(NEW_STATION));
+    assert_eq!(
+        title::station_identity(&s).map(|i| (i.unlocked, i.rank)),
+        Some((24, 23))
+    );
+    let later_station = BASE + 0x400000;
+    let later_data = later_station + 0x800;
+    put(later_station + 0x360, &(later_data as u64).to_le_bytes());
+    let mut descriptor = [0u8; 80];
+    descriptor[0] = 0x10;
+    descriptor[8..12].copy_from_slice(&0x3333_4444u32.to_le_bytes());
+    descriptor[12..16].copy_from_slice(&26000u32.to_le_bytes());
+    put(later_data, &descriptor);
+    let mut table = vec![0u8; 144 * 8];
+    s.bytes(MANAGER + 0x40, &mut table[..143 * 8]).unwrap();
+    table.copy_within(24 * 8..143 * 8, 25 * 8);
+    table[24 * 8..25 * 8].copy_from_slice(&(later_station as u64).to_le_bytes());
+    put(MANAGER + 0x40, &table);
+    put(MANAGER + 0x840, &144u32.to_le_bytes());
+    put(MANAGER + 0x964, &25u32.to_le_bytes());
+    assert_eq!(title.register(&s), Ok(true));
+    assert_eq!(
+        title::station_identity(&s).map(|i| (i.unlocked, i.rank)),
+        Some((25, 23))
+    );
+    title.restore(&s);
+    assert_eq!(s.ptr(MANAGER + 0x40 + 23 * 8), Some(NEW_STATION));
+    assert_eq!(s.ptr(MANAGER + 0x40 + 24 * 8), Some(later_station));
+    assert_eq!(s.u32(MANAGER + 0x840), Some(144));
+    assert_eq!(s.u32(MANAGER + 0x964), Some(25));
+    assert_eq!(
+        &table[..23 * 8],
+        &original[..23 * 8],
+        "pre-existing stations stay untouched"
+    );
+}
+
+#[test]
+fn selection_and_other_station_bounds_use_published_total_and_explicit_off() {
+    for (index, unlocked, total, valid) in [
+        (0u32, 23, 142, true),
+        (22, 23, 142, true),
+        (141, 23, 142, true),
+        (142, 24, 143, true),
+        (142, 23, 142, false),
+        (255, 23, 256, false),
+        (254, 255, 255, true),
+        (255, 256, 256, false),
+        (0, 256, 256, false),
+        (0, 24, 23, false),
+        (0, 23, 257, false),
+    ] {
+        assert_eq!(
+            title::valid_station_index(index, unlocked, total),
+            valid,
+            "index {index} unlocked {unlocked} total {total}"
+        );
+    }
 }

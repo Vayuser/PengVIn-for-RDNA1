@@ -190,11 +190,13 @@ fn bounded(value: &[u8]) -> Vec<u8> {
     v
 }
 fn owned(s: &Services, context: usize, label: usize) -> bool {
-    crate::wheel::selected(s, context).unwrap_or_else(|| {
-        live(s, context, label, MEDIA)
+    match crate::wheel::ownership(s, context) {
+        crate::wheel::Ownership::Selected => true,
+        crate::wheel::Ownership::NotSelected | crate::wheel::Ownership::Unverified => false,
+        crate::wheel::Ownership::Unavailable => live(s, context, label, MEDIA)
             .and_then(|w| text(s, w))
-            .is_some_and(|v| ours(&v))
-    })
+            .is_some_and(|v| ours(&v)),
+    }
 }
 fn bind(
     s: &Services,
@@ -434,13 +436,22 @@ unsafe extern "win64" fn layout(regs: *mut Regs) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{put, registry_services};
+    use crate::tests::{clear_memory, mount_wheel, put, registry_services};
     use std::{cell::RefCell, ffi::CStr};
 
     thread_local! { static WRITES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) }; }
     fn raw(widget: usize, value: &[u8]) {
         put(widget + 0x190, &((widget + 0x300) as u64).to_le_bytes());
         put(widget + 0x300, value);
+    }
+    fn rect(at: usize, x: f32, y: f32, w: f32, h: f32) {
+        put(
+            at + 0x118,
+            &[w, h, x, y]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
     }
     unsafe extern "C" fn call(
         at: usize,
@@ -465,71 +476,26 @@ mod tests {
     }
     #[test]
     fn first_detune_clears_spotify_text_without_overwriting_native_or_recycled_fields() {
+        clear_memory();
+        WRITTEN.with(|w| *w.borrow_mut() = [None, None, None]);
+        WRITES.with(|w| w.borrow_mut().clear());
         let mut s = registry_services();
         s.memory.call_win64 = call;
         let context = 0xa00000000;
-        let slots = context + 0x10000;
-        put(context + 0x12e4, &8u32.to_le_bytes());
+        let mw = mount_wheel(&s, context, 23, 22, None, false);
+        let slots = mw.slots;
+        put(context + 0x12e4, &(mw.count as u32).to_le_bytes());
         put(context + 0x12e8, &(slots as u64).to_le_bytes());
-        let fields: [usize; 3] = std::array::from_fn(|i| context + 0x20000 + i * 0x1000);
-        for (i, (&widget, name)) in fields.iter().zip([MEDIA, SONG, ARTIST]).enumerate() {
-            put(widget, &[0; 0x400]);
-            put(widget, &((s.host.base + 0x61a2c90) as u64).to_le_bytes());
-            put(widget + 0x80, &0x2c790e9cu32.to_le_bytes());
-            put(widget + 0x130, &(i as u32).to_le_bytes());
-            put(widget + 0x134, &name.to_le_bytes());
-            put(slots + i * 8, &(widget as u64).to_le_bytes());
-        }
-        let nodes: [usize; 5] = std::array::from_fn(|i| context + 0x30000 + i * 0x1000);
-        for (i, (&widget, (class, name))) in nodes
-            .iter()
-            .zip([
-                (0x631b060usize, 0x01d5b133u32),
-                (0x6311690, 0x36f95c45),
-                (0x6310470, 1),
-                (0x6310470, 0x9b7884f6),
-                (0x619dba0, 0xfdfa48e7),
-            ])
-            .enumerate()
-        {
-            put(widget, &[0; 0x220]);
-            put(widget, &((s.host.base + class) as u64).to_le_bytes());
-            put(widget + 0x80, &0x2c790e9cu32.to_le_bytes());
-            put(widget + 0x130, &((i + 3) as u32).to_le_bytes());
-            put(widget + 0x134, &name.to_le_bytes());
-            put(slots + (i + 3) * 8, &(widget as u64).to_le_bytes());
-        }
-        let [list, viewport, cell, content, image] = nodes;
-        for (child, parent) in [
-            (image, content),
-            (content, cell),
-            (cell, list),
-            (list, viewport),
-        ] {
-            put(child + 0x70, &(parent as u64).to_le_bytes());
-        }
-        put(list + 0x1c4, &25u32.to_le_bytes());
-        for (widget, rect) in [
-            (context + 0x18, [3840f32, 2160., 0., 0.]),
-            (viewport, [1224., 232., 1308., 64.]),
-            (list, [6184., 232., 1060., 64.]),
-            (content, [216., 216., 2060., 72.]),
-        ] {
-            put(
-                widget + 0x118,
-                &rect
-                    .into_iter()
-                    .flat_map(f32::to_le_bytes)
-                    .collect::<Vec<_>>(),
-            );
-        }
+        let list = mw.list;
         let select = |spotify| {
-            put(
-                list + 0x120,
-                &(if spotify { 1060f32 } else { 812f32 }).to_le_bytes(),
-            )
+            let scroll = if spotify {
+                3120. - (1000. + 22. * 240.)
+            } else {
+                3120. - (1000. + 21. * 240.)
+            };
+            rect(list, scroll, 64., 6184., 232.)
         };
-        let [label, song, artist] = fields;
+        let [label, song, artist] = mw.fields;
         let mut info = Info::default();
         info.title[..6].copy_from_slice(b"Track\0");
         info.artist[..7].copy_from_slice(b"Artist\0");
@@ -603,11 +569,11 @@ mod tests {
         raw(label, b"Spotify\0");
         refresh(&s, context).unwrap();
         let recycled = song + 0x5000;
-        let mut bytes = [0; 0x400];
+        let mut bytes = [0; 0x220];
         s.bytes(song, &mut bytes).unwrap();
         put(recycled, &bytes);
         raw(recycled, b"Other - Artist\0");
-        put(slots + 8, &(recycled as u64).to_le_bytes());
+        put(slots + (mw.count - 1) * 8, &(recycled as u64).to_le_bytes());
         select(false);
         raw(label, b"WKTT\0");
         refresh(&s, context).unwrap();
@@ -616,6 +582,80 @@ mod tests {
             b"Other - Artist\0",
             "recycled field is not ours even with identical text"
         );
+    }
+
+    #[test]
+    fn unverified_or_other_blank_wheel_cell_cannot_overwrite_shared_labels() {
+        clear_memory();
+        WRITTEN.with(|w| *w.borrow_mut() = [None, None, None]);
+        WRITES.with(|w| w.borrow_mut().clear());
+        let mut s = registry_services();
+        s.memory.call_win64 = call;
+        let context = 0xa00000000;
+        let mw = mount_wheel(&s, context, 24, 22, Some(23), true);
+        put(context + 0x12e4, &(mw.count as u32).to_le_bytes());
+        put(context + 0x12e8, &(mw.slots as u64).to_le_bytes());
+        let [label, song, artist] = mw.fields;
+        raw(label, b"Other\0");
+        raw(song, b"Other track\0");
+        raw(artist, b"Other artist\0");
+        let mut info = Info::default();
+        info.title[..6].copy_from_slice(b"Track\0");
+        info.artist[..7].copy_from_slice(b"Artist\0");
+        let on = crate::backend::VALID | crate::backend::SELECTED | crate::backend::POWERED;
+        publish(Some(info), on);
+        let other_scroll = 3120. - (1000. + 23. * 240.);
+        rect(mw.list, other_scroll, 64., 6184., 232.);
+        WRITES.with(|w| w.borrow_mut().clear());
+        refresh(&s, context).unwrap();
+        assert_eq!(
+            crate::wheel::ownership(&s, context),
+            crate::wheel::Ownership::NotSelected
+        );
+        assert!(WRITES.with(|w| w.borrow().is_empty()));
+        assert_eq!(text(&s, label).unwrap(), b"Other\0");
+        assert_eq!(text(&s, song).unwrap(), b"Other track\0");
+        assert_eq!(text(&s, artist).unwrap(), b"Other artist\0");
+        let ours_scroll = 3120. - (1000. + 22. * 240.);
+        rect(mw.list, ours_scroll, 64., 6184., 232.);
+        refresh(&s, context).unwrap();
+        assert_eq!(
+            crate::wheel::ownership(&s, context),
+            crate::wheel::Ownership::Selected
+        );
+        assert_eq!(text(&s, label).unwrap(), b"Spotify\0");
+        assert_eq!(text(&s, song).unwrap(), b"Track - Artist\0");
+        assert_eq!(text(&s, artist).unwrap(), b" \0");
+        let duplicate = context + 0x20000 + 82 * 0x400;
+        put(duplicate, &[0; 0x220]);
+        put(mw.slots + 82 * 8, &(duplicate as u64).to_le_bytes());
+        put(duplicate, &((s.host.base + 0x619dba0) as u64).to_le_bytes());
+        put(duplicate + 0x80, &0x2c790e9cu32.to_le_bytes());
+        put(duplicate + 0x130, &82u32.to_le_bytes());
+        put(duplicate + 0x134, &0xfdfa48e7u32.to_le_bytes());
+        put(duplicate + 0x70, &(mw.contents[22] as u64).to_le_bytes());
+        crate::wheel::reset_cache();
+        raw(label, b"Native station\0");
+        raw(song, b"Native song\0");
+        raw(artist, b"Native artist\0");
+        WRITES.with(|w| w.borrow_mut().clear());
+        refresh(&s, context).unwrap();
+        assert_eq!(
+            crate::wheel::ownership(&s, context),
+            crate::wheel::Ownership::Unverified
+        );
+        assert!(WRITES.with(|w| w.borrow().is_empty()));
+        assert_eq!(text(&s, label).unwrap(), b"Native station\0");
+        assert_eq!(text(&s, song).unwrap(), b"Native song\0");
+        assert_eq!(text(&s, artist).unwrap(), b"Native artist\0");
+        raw(label, b"Spotify\0");
+        raw(song, b"Native song\0");
+        raw(artist, b"Native artist\0");
+        WRITES.with(|w| w.borrow_mut().clear());
+        refresh(&s, context).unwrap();
+        assert!(WRITES.with(|w| w.borrow().is_empty()));
+        assert_eq!(text(&s, song).unwrap(), b"Native song\0");
+        assert_eq!(text(&s, artist).unwrap(), b"Native artist\0");
     }
 
     #[test]
