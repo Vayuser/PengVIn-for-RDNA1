@@ -5,8 +5,15 @@ use crate::{
     backend::{self, *},
 };
 use pengvin_mod::Install;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 pub static HOOK_GATE: AtomicU64 = AtomicU64::new(0);
+static CURRENT_STATION: AtomicU32 = AtomicU32::new(u32::MAX);
+pub(crate) fn current_station_index() -> u32 {
+    CURRENT_STATION.load(Ordering::Acquire)
+}
+pub(crate) fn set_current_station_index(index: u32) {
+    CURRENT_STATION.store(index, Ordering::Release);
+}
 pub const WKTT_KEY: u32 = 0x8aa15692;
 pub const STATION_KEY: u32 = 0x53504f54; // private Spotify label and station identity
 const STOCK_COUNT: usize = 141;
@@ -50,6 +57,7 @@ impl Drop for Title {
 pub(crate) struct StationIdentity {
     pub(crate) unlocked: usize,
     pub(crate) rank: usize,
+    pub(crate) selected: Option<usize>,
 }
 pub(crate) fn station_identity(s: &Services) -> Option<StationIdentity> {
     let manager = s.ptr(s.host.base + MANAGER)?;
@@ -62,6 +70,14 @@ pub(crate) fn station_identity(s: &Services) -> Option<StationIdentity> {
     {
         return None;
     }
+    let selected_index = current_station_index();
+    let selected_order = if selected_index != OFF_INDEX && (selected_index as usize) < unlocked {
+        let station = s.ptr(manager + 0x40 + selected_index as usize * 8)?;
+        let data = s.ptr(station + 0x360)?;
+        (s.u8(data)? == 0x10).then_some(s.u32(data + 12)?)
+    } else {
+        None
+    };
     let mut ours = None;
     let mut orders = Vec::with_capacity(unlocked);
     for i in 0..unlocked {
@@ -85,7 +101,14 @@ pub(crate) fn station_identity(s: &Services) -> Option<StationIdentity> {
         return None;
     }
     let rank = orders.iter().filter(|&&order| order < our_order).count();
-    (rank < unlocked).then_some(StationIdentity { unlocked, rank })
+    let selected = selected_order
+        .filter(|order| orders.contains(order))
+        .map(|order| orders.iter().filter(|&&o| o < order).count());
+    (rank < unlocked).then_some(StationIdentity {
+        unlocked,
+        rank,
+        selected,
+    })
 }
 pub(crate) fn valid_station_index(index: u32, unlocked: usize, total: usize) -> bool {
     unlocked <= OFF_INDEX as usize
@@ -592,6 +615,7 @@ impl Title {
         if unlocked > OFF_INDEX as usize || unlocked > total || total > MAX_SLOTS {
             return None;
         }
+        set_current_station_index(index);
         let valid = valid_station_index(index, unlocked, total);
         let selected = valid && self.n(s, 2, &[index as u64])?[0] as u32 == STATION_KEY;
         let retuning = self.n(s, 3, &[])?[0] & 255 != 0;

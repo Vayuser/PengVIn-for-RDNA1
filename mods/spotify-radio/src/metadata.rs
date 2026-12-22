@@ -436,7 +436,7 @@ unsafe extern "win64" fn layout(regs: *mut Regs) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{clear_memory, mount_wheel, put, registry_services};
+    use crate::tests::{clear_memory, mount_wheel, put, registry_services, TEST_LOCK};
     use std::{cell::RefCell, ffi::CStr};
 
     thread_local! { static WRITES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) }; }
@@ -476,23 +476,20 @@ mod tests {
     }
     #[test]
     fn first_detune_clears_spotify_text_without_overwriting_native_or_recycled_fields() {
+        let _guard = TEST_LOCK.lock().unwrap();
         clear_memory();
         WRITTEN.with(|w| *w.borrow_mut() = [None, None, None]);
         WRITES.with(|w| w.borrow_mut().clear());
         let mut s = registry_services();
         s.memory.call_win64 = call;
         let context = 0xa00000000;
-        let mw = mount_wheel(&s, context, 23, 22, None, false);
+        let mw = mount_wheel(&s, context, 23, 22, 22, None, false);
         let slots = mw.slots;
         put(context + 0x12e4, &(mw.count as u32).to_le_bytes());
         put(context + 0x12e8, &(slots as u64).to_le_bytes());
         let list = mw.list;
         let select = |spotify| {
-            let scroll = if spotify {
-                3120. - (1000. + 22. * 240.)
-            } else {
-                3120. - (1000. + 21. * 240.)
-            };
+            let scroll = if spotify { 1060. } else { 812. };
             rect(list, scroll, 64., 6184., 232.)
         };
         let [label, song, artist] = mw.fields;
@@ -586,13 +583,14 @@ mod tests {
 
     #[test]
     fn unverified_or_other_blank_wheel_cell_cannot_overwrite_shared_labels() {
+        let _guard = TEST_LOCK.lock().unwrap();
         clear_memory();
         WRITTEN.with(|w| *w.borrow_mut() = [None, None, None]);
         WRITES.with(|w| w.borrow_mut().clear());
         let mut s = registry_services();
         s.memory.call_win64 = call;
         let context = 0xa00000000;
-        let mw = mount_wheel(&s, context, 24, 22, Some(23), true);
+        let mw = mount_wheel(&s, context, 24, 23, 22, Some(23), true);
         put(context + 0x12e4, &(mw.count as u32).to_le_bytes());
         put(context + 0x12e8, &(mw.slots as u64).to_le_bytes());
         let [label, song, artist] = mw.fields;
@@ -604,8 +602,6 @@ mod tests {
         info.artist[..7].copy_from_slice(b"Artist\0");
         let on = crate::backend::VALID | crate::backend::SELECTED | crate::backend::POWERED;
         publish(Some(info), on);
-        let other_scroll = 3120. - (1000. + 23. * 240.);
-        rect(mw.list, other_scroll, 64., 6184., 232.);
         WRITES.with(|w| w.borrow_mut().clear());
         refresh(&s, context).unwrap();
         assert_eq!(
@@ -616,24 +612,14 @@ mod tests {
         assert_eq!(text(&s, label).unwrap(), b"Other\0");
         assert_eq!(text(&s, song).unwrap(), b"Other track\0");
         assert_eq!(text(&s, artist).unwrap(), b"Other artist\0");
-        let ours_scroll = 3120. - (1000. + 22. * 240.);
-        rect(mw.list, ours_scroll, 64., 6184., 232.);
-        refresh(&s, context).unwrap();
-        assert_eq!(
-            crate::wheel::ownership(&s, context),
-            crate::wheel::Ownership::Selected
-        );
-        assert_eq!(text(&s, label).unwrap(), b"Spotify\0");
-        assert_eq!(text(&s, song).unwrap(), b"Track - Artist\0");
-        assert_eq!(text(&s, artist).unwrap(), b" \0");
-        let duplicate = context + 0x20000 + 82 * 0x400;
+        let duplicate = context + 0x20000 + mw.spare * 0x400;
         put(duplicate, &[0; 0x220]);
-        put(mw.slots + 82 * 8, &(duplicate as u64).to_le_bytes());
+        put(mw.slots + mw.spare * 8, &(duplicate as u64).to_le_bytes());
         put(duplicate, &((s.host.base + 0x619dba0) as u64).to_le_bytes());
         put(duplicate + 0x80, &0x2c790e9cu32.to_le_bytes());
-        put(duplicate + 0x130, &82u32.to_le_bytes());
+        put(duplicate + 0x130, &(mw.spare as u32).to_le_bytes());
         put(duplicate + 0x134, &0xfdfa48e7u32.to_le_bytes());
-        put(duplicate + 0x70, &(mw.contents[22] as u64).to_le_bytes());
+        put(duplicate + 0x70, &(mw.contents[2] as u64).to_le_bytes());
         crate::wheel::reset_cache();
         raw(label, b"Native station\0");
         raw(song, b"Native song\0");

@@ -2,7 +2,7 @@ use super::*;
 use pengvin_mod::hud::Panel;
 use std::{cell::RefCell, collections::BTreeMap, mem::MaybeUninit};
 thread_local! {static MEMORY:RefCell<BTreeMap<usize,u8>>=RefCell::default();}
-static TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(super) static TEST_LOCK: Mutex<()> = Mutex::new(());
 const BASE: usize = 0x140000000;
 unsafe extern "C" fn read(address: usize, out: *mut u8, len: usize) -> bool {
     MEMORY.with(|m| {
@@ -536,18 +536,28 @@ pub(super) struct MountedWheel {
     pub images: Vec<usize>,
     pub contents: Vec<usize>,
     pub cells: Vec<usize>,
+    pub spare: usize,
+}
+pub(super) fn slots_for_rank(unlocked: usize, selected: usize, rank: usize) -> Vec<usize> {
+    (0..unlocked + 2)
+        .filter(|slot| (selected + slot + 2 * unlocked - 3) % unlocked == rank)
+        .collect()
 }
 pub(super) fn mount_wheel(
     s: &Services,
     context: usize,
     unlocked: usize,
+    selected_rank: usize,
     ours_rank: usize,
     other_unbound: Option<usize>,
     reverse_discovery: bool,
 ) -> MountedWheel {
+    assert!(selected_rank < unlocked && ours_rank < unlocked);
     put_identity(unlocked, ours_rank, other_unbound);
+    crate::title::set_current_station_index(selected_rank as u32);
     let slots = context + 0x10000;
-    let count = 12 + unlocked * 3 + 4;
+    let total_slots = unlocked + 2;
+    let count = 12 + total_slots * 3 + 8;
     put(slots, &vec![0; count * 8]);
     let word = |at: usize, v: usize| put(at, &(v as u64).to_le_bytes());
     let number = |at: usize, v: u32| put(at, &v.to_le_bytes());
@@ -581,18 +591,19 @@ pub(super) fn mount_wheel(
     let viewport = make(5, 0x6311690, 0x36f95c45);
     word(list + 0x70, viewport);
     word(viewport + 0x70, root);
-    number(list + 0x1c4, (unlocked + 2) as u32);
+    number(list + 0x1c4, total_slots as u32);
     rect(viewport, 1308., 64., 1224., 232.);
-    let mut images = vec![0; unlocked];
-    let mut contents = vec![0; unlocked];
-    let mut cells = vec![0; unlocked];
+    let mut images = vec![0; total_slots];
+    let mut contents = vec![0; total_slots];
+    let mut cells = vec![0; total_slots];
     let mut next = 6;
-    let ranks: Vec<usize> = if reverse_discovery {
-        (0..unlocked).rev().collect()
+    let slot_order: Vec<usize> = if reverse_discovery {
+        (0..total_slots).rev().collect()
     } else {
-        (0..unlocked).collect()
+        (0..total_slots).collect()
     };
-    for rank in ranks {
+    for slot in slot_order {
+        let station_rank = (selected_rank + slot + 2 * unlocked - 3) % unlocked;
         let cell = make(next, 0x6310470, 1);
         let content = make(next + 1, 0x6310470, 0x9b7884f6);
         let image = make(next + 2, 0x619dba0, 0xfdfa48e7);
@@ -600,26 +611,19 @@ pub(super) fn mount_wheel(
         word(image + 0x70, content);
         word(content + 0x70, cell);
         word(cell + 0x70, list);
-        rect(content, 1000. + rank as f32 * 240., 72., 216., 216.);
-        let texture = if rank == ours_rank || Some(rank) == other_unbound {
+        rect(content, 1316. + slot as f32 * 248., 72., 216., 216.);
+        let texture = if station_rank == ours_rank || Some(station_rank) == other_unbound {
             0
         } else {
-            42
+            0x1000_0000 + station_rank as usize
         };
         word(image + 0x178, texture);
-        images[rank] = image;
-        contents[rank] = content;
-        cells[rank] = cell;
+        images[slot] = image;
+        contents[slot] = content;
+        cells[slot] = cell;
     }
-    for _ in 0..2 {
-        let cell = make(next, 0x6310470, 0x7777);
-        let content = make(next + 1, 0x6310470, 0x8888);
-        next += 2;
-        word(content + 0x70, cell);
-        word(cell + 0x70, list);
-    }
-    let scroll_x = 3120. - (1000. + ours_rank as f32 * 240.);
-    rect(list, scroll_x, 64., 6184., 232.);
+    let spare = next;
+    rect(list, 1060., 64., 6184., 232.);
     MountedWheel {
         slots,
         count,
@@ -630,6 +634,7 @@ pub(super) fn mount_wheel(
         images,
         contents,
         cells,
+        spare,
     }
 }
 #[test]
